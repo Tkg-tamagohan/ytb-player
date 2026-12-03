@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+*.sock
+*.log
+/tmp
+/.ffmpeg-cache
+/test-output
