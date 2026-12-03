@@ -33,3 +33,20 @@ winit の再作成イベント、Windows のウィンドウ破棄、HDR 出力 f
 Ubuntu CI は headless 環境を前提にし、wgpu fallback adapter と Lavapipe を使う。
 Windows CI は Direct3D 12 または利用可能なソフトウェア fallback を使う。
 GPU 機種差を Phase 0 の正確な色評価へ混入させないため、許容誤差を設けて代表ピクセルを比較する。
+
+
+## Phase 2 の採用構成
+
+Phase 2 では **オフスクリーン中心案** を採用する。
+device/queue は `render` ドメインの `GpuYuvRenderer` が所有し、surface の有無や再構成から独立させる。
+winit イベントループ側の `window` ドメインは `Window` と `Surface` を所有し、present だけをイベントループ上で行う。
+`GpuYuvRenderer::new_for_surface` は device/queue を surface 互換性の確認に使うが、surface 自体の所有権は受け取らない。
+
+この構成を採用した理由は、Phase 0 のオフスクリーン readback 検証と同じ renderer を headless CI と実ウィンドウの双方で使えること、surface の `Outdated`/`Lost` を window 側で再 configure しても device/queue の寿命を維持できることである。
+
+## 却下した構成
+
+**surface 中心案**は却下する。
+この案では window lifecycle が renderer 初期化へ侵入し、Windows のウィンドウ破棄や再作成時に surface 参照と device/queue 共有の順序を結び直す必要がある。
+Phase 2 の実装では surface を `Arc<Window>` から安全に作成できるため、window が surface を所有し続けても render が device/queue を所有できる。
+したがって、HDR format 交渉がしやすいという利点より、オフスクリーン検証との共有と再構成時の所有境界の単純さを優先する。

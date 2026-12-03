@@ -17,6 +17,8 @@ pub struct PlayerOptions {
     pub volume: f64,
     pub speed: f64,
     pub audio_device: String,
+    pub force_window: bool,
+    pub title: String,
 }
 
 /// mpv 互換起動引数のうち Phase 1 が使う範囲を解釈する。
@@ -40,6 +42,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut volume = 100.0;
     let mut speed = 1.0;
     let mut audio_device = "auto".to_string();
+    let mut force_window = false;
+    let mut title = "ytb-player".to_string();
     for arg in args.iter().skip(1) {
         if let Some(value) = arg.strip_prefix("--input-ipc-server=") {
             ipc_server = Some(PathBuf::from(value));
@@ -51,6 +55,10 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
             speed = parse_finite(value, "--speed")?;
         } else if let Some(value) = arg.strip_prefix("--audio-device=") {
             audio_device = value.to_string();
+        } else if let Some(value) = arg.strip_prefix("--force-window=") {
+            force_window = parse_yes(value);
+        } else if let Some(value) = arg.strip_prefix("--title=") {
+            title = value.to_string();
         } else if is_known_phase0_argument(arg) {
             // Phase 0 で受理済みの引数はこの Phase では状態だけ保持し、動作への反映は後続 Phase に委ねる。
         } else {
@@ -66,6 +74,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         volume,
         speed,
         audio_device,
+        force_window,
+        title,
     }))
 }
 

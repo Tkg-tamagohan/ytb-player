@@ -38,6 +38,18 @@ impl AudioClock {
         }
     }
 
+    /// 絶対位置へシークする。PCM 配列の index と同じ絶対サンプル位置として保持する。
+    pub fn seek_to(&self, seconds: f64, total_frames: u64) -> u64 {
+        let frame = if seconds.is_finite() && seconds > 0.0 {
+            (seconds * f64::from(self.spec.sample_rate)) as u64
+        } else {
+            0
+        };
+        let frame = frame.min(total_frames);
+        self.consumed_frames.store(frame, Ordering::SeqCst);
+        frame
+    }
+
     pub fn position_seconds(&self, duration: f64) -> f64 {
         let position =
             self.base_seconds + self.consumed_frames() as f64 / f64::from(self.spec.sample_rate);

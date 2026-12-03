@@ -1,4 +1,6 @@
-use ytb_player::cli::{parse_args, CliMode};
+use std::thread;
+
+use ytb_player::cli::{parse_args, CliMode, PlayerOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -36,29 +38,75 @@ fn main() {
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
                 )
                 .init();
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime を構築できること");
-            let exit_code = runtime.block_on(async move {
-                let sink = ytb_player::audio::select_audio_sink();
-                let session = ytb_player::session::PlayerSession::new(
-                    sink,
-                    options.keep_open,
-                    options.volume,
-                    options.speed,
-                    options.audio_device,
-                );
-                session.start_position_notifier();
-                match ytb_player::ipc::run_ipc_server(&options.ipc_server, session).await {
-                    Ok(()) => 0,
-                    Err(error) => {
-                        eprintln!("{error}");
-                        1
-                    }
-                }
-            });
+            let exit_code = if options.force_window {
+                run_windowed_player(options)
+            } else {
+                run_ipc_only_player(options)
+            };
             std::process::exit(exit_code);
         }
     }
+}
+
+fn run_ipc_only_player(options: PlayerOptions) -> i32 {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime を構築できること");
+    runtime.block_on(async move {
+        let sink = ytb_player::audio::select_audio_sink();
+        let session = ytb_player::session::PlayerSession::new(
+            sink,
+            options.keep_open,
+            options.volume,
+            options.speed,
+            options.audio_device,
+        );
+        session.start_position_notifier();
+        match ytb_player::ipc::run_ipc_server(&options.ipc_server, session).await {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        }
+    })
+}
+
+fn run_windowed_player(options: PlayerOptions) -> i32 {
+    let sink = ytb_player::audio::select_audio_sink();
+    let session = ytb_player::session::PlayerSession::new(
+        sink,
+        options.keep_open,
+        options.volume,
+        options.speed,
+        options.audio_device,
+    );
+    let window_link = session.window_link();
+    let endpoint = options.ipc_server.clone();
+    let server_session = std::sync::Arc::clone(&session);
+    let server_thread = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime を構築できること");
+        runtime.block_on(async move {
+            server_session.start_position_notifier();
+            match ytb_player::ipc::run_ipc_server(&endpoint, server_session).await {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        })
+    });
+    let window_result = ytb_player::window::run_player_window(window_link, options.title);
+    session.request_shutdown();
+    let server_exit = server_thread.join().unwrap_or(1);
+    if let Err(error) = window_result {
+        eprintln!("{error}");
+        return 1;
+    }
+    server_exit
 }

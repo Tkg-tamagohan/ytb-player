@@ -17,3 +17,12 @@ pub fn open_audio_input(path: &Path) -> Result<(Input, usize), YtbError> {
         .index();
     Ok((ictx, stream_index))
 }
+
+/// 単一ファイルに音声ストリームと映像ストリームがあるかを返す。
+pub fn probe_stream_types(path: &Path) -> Result<(bool, bool), YtbError> {
+    ffmpeg::init()?;
+    let ictx = ffmpeg::format::input(path)?;
+    let has_audio = ictx.streams().best(Type::Audio).is_some();
+    let has_video = ictx.streams().best(Type::Video).is_some();
+    Ok((has_audio, has_video))
+}
