@@ -136,11 +136,11 @@ def main() -> int:
             extract_dir.mkdir()
             extract_archive(archive, extract_dir)
             install_root = find_install_root(extract_dir)
+            inspection = inspect_ffmpeg(install_root)
             if target.exists():
                 shutil.rmtree(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(install_root), target)
-            inspection = inspect_ffmpeg(target)
             marker.write_text(asset["sha256"] + "\n", encoding="utf-8")
     manifest = {
         "ffmpeg_series": "9.1",

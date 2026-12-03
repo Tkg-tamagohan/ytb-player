@@ -42,10 +42,12 @@ pub fn decode_first_yuv420_frame(path: &Path) -> Result<Yuv420Frame, YtbError> {
 
 fn receive_first_frame(decoder: &mut ffmpeg::decoder::Video) -> Result<Option<Video>, YtbError> {
     let mut decoded = Video::empty();
-    if decoder.receive_frame(&mut decoded).is_ok() {
-        return Ok(Some(decoded));
+    match decoder.receive_frame(&mut decoded) {
+        Ok(()) => Ok(Some(decoded)),
+        Err(ffmpeg::Error::Eof) => Ok(None),
+        Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    Ok(None)
 }
 
 fn frame_from_video(frame: &Video) -> Result<Yuv420Frame, YtbError> {

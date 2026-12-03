@@ -191,11 +191,18 @@ async fn render_yuv420_offscreen_async(frame: &Yuv420Frame) -> Result<RgbaFrame,
         pass.draw(0..3, 0..1);
     }
 
-    let bytes_per_row = width * 4;
-    let padded_bytes_per_row = bytes_per_row.div_ceil(256) * 256;
+    let bytes_per_row = width
+        .checked_mul(4)
+        .ok_or_else(|| YtbError::InvalidInput("RGBA 行バイト数が u32 に収まりません".into()))?;
+    let padded_bytes_per_row_u64 = u64::from(bytes_per_row).div_ceil(256) * 256;
+    let padded_bytes_per_row = u32::try_from(padded_bytes_per_row_u64)
+        .map_err(|_| YtbError::InvalidInput("RGBA 行バイト数が大きすぎます".into()))?;
+    let output_buffer_size = padded_bytes_per_row_u64
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| YtbError::InvalidInput("RGBA 出力寸法が大きすぎます".into()))?;
     let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("rgba-readback-buffer"),
-        size: u64::from(padded_bytes_per_row) * u64::from(height),
+        size: output_buffer_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -234,9 +241,17 @@ async fn render_yuv420_offscreen_async(frame: &Yuv420Frame) -> Result<RgbaFrame,
     let mapped = slice
         .get_mapped_range()
         .map_err(|e| YtbError::Render(format!("readback buffer の範囲を取得できません: {e}")))?;
-    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    let pixel_len_u64 = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| YtbError::InvalidInput("RGBA ピクセル数が大きすぎます".into()))?;
+    let pixel_len = usize::try_from(pixel_len_u64)
+        .map_err(|_| YtbError::InvalidInput("RGBA ピクセル数が usize に収まりません".into()))?;
+    let mut pixels = Vec::with_capacity(pixel_len);
     for row in 0..height {
-        let start = (row * padded_bytes_per_row) as usize;
+        let start = usize::try_from(u64::from(row) * padded_bytes_per_row_u64).map_err(|_| {
+            YtbError::InvalidInput("RGBA readback 位置が usize に収まりません".into())
+        })?;
         let end = start + bytes_per_row as usize;
         pixels.extend_from_slice(&mapped[start..end]);
     }
@@ -326,6 +341,18 @@ pub fn write_png(frame: &RgbaFrame, path: &std::path::Path) -> Result<(), YtbErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_zero_dimension_frame_before_creating_texture() {
+        let frame = Yuv420Frame {
+            width: 0,
+            height: 0,
+            y: vec![],
+            u: vec![],
+            v: vec![],
+        };
+        assert!(render_yuv420_offscreen(&frame).is_err());
+    }
 
     #[test]
     fn renders_primary_red_offscreen() {

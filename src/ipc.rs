@@ -19,7 +19,7 @@ pub fn ipc_endpoint(_socket_dir: &Path, instance_id: u32) -> PathBuf {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 
     #[tokio::test]
@@ -50,28 +50,31 @@ mod tests {
         let client_task = tokio::spawn({
             let pipe_name = pipe_name.clone();
             async move {
-                let mut client = ClientOptions::new().open(pipe_name).unwrap();
+                let mut client = BufReader::new(ClientOptions::new().open(pipe_name).unwrap());
                 client
                     .write_all(br#"{"command":["get_property","mpv-version"],"request_id":1}"#)
                     .await
                     .unwrap();
                 client.write_all(b"\n").await.unwrap();
-                let mut response = [0_u8; 64];
-                let n = client.read(&mut response).await.unwrap();
-                String::from_utf8(response[..n].to_vec()).unwrap()
+                let mut response = String::new();
+                client.read_line(&mut response).await.unwrap();
+                response
             }
         });
 
         listening.connect().await.unwrap();
-        let mut server = listening;
-        let mut request = vec![0_u8; 68];
-        let n = server.read(&mut request).await.unwrap();
+        let mut server = BufReader::new(listening);
+        let mut request = String::new();
+        server.read_line(&mut request).await.unwrap();
         assert_eq!(
-            &request[..n],
-            br#"{"command":["get_property","mpv-version"],"request_id":1}"#.as_slice()
+            request.trim_end_matches(['\r', '\n']),
+            r#"{"command":["get_property","mpv-version"],"request_id":1}"#
         );
         server
-            .write_all(br#"{"data":"ytb-player 0.1.0","error":"success","request_id":1}"#)
+            .write_all(
+                br#"{"data":"ytb-player 0.1.0","error":"success","request_id":1}
+"#,
+            )
             .await
             .unwrap();
         let response = client_task.await.unwrap();
