@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 
 UPPER = {"main", "lib", "cli", "ipc", "session"}
+DOMAIN = {"demux", "decode", "clock", "audio", "render", "subtitle", "window", "ytdl", "ffmpeg"}
 SHARED = {"model", "protocol", "ringbuf", "error"}
 
 

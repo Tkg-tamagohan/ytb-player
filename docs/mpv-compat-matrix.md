@@ -1,0 +1,83 @@
+# mpv 互換マトリクス初版
+
+この文書は、yt-browser が現在使用している mpv の起動引数、コマンド、プロパティ、イベントの互換範囲を固定する。
+互換対象は mpv 全体ではなく、yt-browser の観測可能な使用面に限定する。
+
+## 起動引数
+
+| ID | 引数 | 互換方針 | Phase 0 |
+| --- | --- | --- | --- |
+| P0-ARG-001 | `--idle=yes` | 終了後も待機状態を維持する。 | 受理のみ |
+| P0-ARG-002 | `--input-ipc-server=<path>` | Unix socket または Windows 名前付きパイプを開く。 | 受理のみ |
+| P0-ARG-003 | `--ytdl=yes` | 内部で yt-dlp を呼ぶ互換挙動へ写像する。 | 受理のみ |
+| P0-ARG-004 | `--ytdl-format=<expr>` | format expression を保持し後続解決へ渡す。 | 受理のみ |
+| P0-ARG-005 | `--hr-seek=yes` | 高精度 seek を有効化する。 | 受理のみ |
+| P0-ARG-006 | `--cache=yes` | パケットキャッシュを有効化する。 | 受理のみ |
+| P0-ARG-007 | `--hwdec=<mode>` | 値を保持する。ハードウェア decode は後続 Phase。 | 受理のみ |
+| P0-ARG-008 | `--keep-open=yes` | EOF で停止せず最終フレームを保持する。 | 受理のみ |
+| P0-ARG-009 | `--auto-window-resize=no` | 映像サイズでウィンドウを自動変更しない。 | 受理のみ |
+| P0-ARG-010 | `--force-window=yes` | 再生前でも映像ウィンドウを保持する。 | 受理のみ |
+| P0-ARG-011 | `--speed=<value>` `--volume=<value>` `--title=<value>` | 初期状態へ反映する。 | 受理のみ |
+| P0-ARG-012 | `--stream-lavf-o-append=timeout=<us>` | yt-dlp が返す HTTP URL へ引き継ぐ。 | 受理のみ |
+| P0-ARG-013 | `--log-file=<path>` | ログファイル出力へ反映する。 | 受理のみ |
+| P0-ARG-014 | `--script-opts=<opts>` `--ytdl-raw-options=<opts>` | yt-dlp 呼び出しに必要な値を保持する。 | 受理のみ |
+| P0-ARG-015 | `--screen` `--ontop` `--border` `--geometry` | ウィンドウ状態へ反映する。 | 受理のみ |
+| P0-ARG-016 | `--audio-device=help` | 音声デバイス一覧を返す。 | 未実装 |
+| P0-ARG-017 | `--script=<wheel.lua>` | Lua 実装は持たないが、ホイール操作をネイティブ実装へ移すため受理して無視する。 | 警告対象 |
+| P0-ARG-018 | HDR 関連引数 | HDR Phase まで警告して受理する。 | 警告対象 |
+| P0-ARG-019 | 不明な追加引数 | 起動失敗にせず警告する。実験的な暫定措置として統合前に開示する。 | 警告対象 |
+
+## コマンド
+
+| ID | コマンド | 互換方針 | 備考 |
+| --- | --- | --- | --- |
+| P0-CMD-001 | `loadfile url replace -1 options` | URL と per-file options を受理する。 | 新形式 |
+| P0-CMD-002 | `loadfile url replace options` | 新形式が `invalid parameter` になった場合の旧形式を受理する。 | yt-browser フォールバック |
+| P0-CMD-003 | `get_property` | 対応プロパティを返す。 | `error` は mpv の語彙を使う |
+| P0-CMD-004 | `set_property` | 対応プロパティを更新し property-change event を出す。 | Phase 1 以降 |
+| P0-CMD-005 | `observe_property` | 登録 ID ごとの property-change event を出す。 | Phase 1 以降 |
+| P0-CMD-006 | `seek seconds absolute` | 秒数を映像時刻として解釈する。 | Phase 1 以降 |
+| P0-CMD-007 | `frame-step` `frame-back-step` | 表示コマへ進退する。 | Phase 2 以降 |
+| P0-CMD-008 | `script-message yb_frame_step` `script-message yb_frame_back_step` | wheel.lua 相当の操作をネイティブ実装へ写像する。 | Phase 2 以降 |
+| P0-CMD-009 | `screenshot-to-file <path>` | 現在フレームを PNG 出力する。 | Phase 2 以降 |
+| P0-CMD-010 | `show-text` `print-text` `expand-text` | ログ互換として受理する。 | Phase 1 以降 |
+| P0-CMD-011 | `change-list ytdl-raw-options append verbose=` | yt-dlp へ verbose を追加する。 | Phase 1 以降 |
+| P0-CMD-012 | `quit` | ワーカーを終了する。 | Phase 1 以降 |
+
+## プロパティ
+
+| ID | プロパティ | 互換方針 |
+| --- | --- | --- |
+| P0-PROP-001 | `mpv-version` | `ytb-player` の互換実装名とバージョンを返す。 |
+| P0-PROP-002 | `time-pos` | 現在表示位置を秒で返す。 |
+| P0-PROP-003 | `duration` | 入力の長さを秒で返す。 |
+| P0-PROP-004 | `pause` | 一時停止状態を返す。 |
+| P0-PROP-005 | `eof-reached` | `--keep-open=yes` 下の終端到達を示す終端シグナルとする。 |
+| P0-PROP-006 | `paused-for-cache` | キャッシュ待ちの一時停止を返す。 |
+| P0-PROP-007 | `media-title` | 入力タイトルまたはファイル名を返す。 |
+| P0-PROP-008 | `video-params` | 映像幅、高さ、pixelformat 等を返す。 |
+| P0-PROP-009 | `volume` `speed` `audio-device` | 音声と再生速度の状態を返す。 |
+| P0-PROP-010 | `track-list` `sid` | 字幕トラック一覧と選択状態を返す。 |
+| P0-PROP-011 | `fullscreen` `window-maximized` `window-id` | ウィンドウ状態と HWND を返す。 |
+| P0-PROP-012 | `ytdl-format` `ab-loop-a` `ab-loop-b` | format expression とループ範囲を返す。 |
+| P0-PROP-013 | `geometry` `ontop` `border` | ウィンドウ配置と装飾状態を返す。 |
+
+## IPC 応答と EOF
+
+成功時の `error` は `success` とする。
+失敗時は少なくとも `invalid parameter` と `property unavailable` を mpv と同じ語彙で返す。
+`--keep-open=yes` 下では `eof-reached=true` を主な終端シグナルとする。
+`end-file` は EOF 以外に停止またはアンロードでも発生し得るため、yt-browser の連続再生判定へそのまま使わない。
+
+Windows では yt-browser がパイプ存在確認のため一度接続してすぐ切断する。
+サーバーは接続済みインスタンスを受け取った後も次の listening instance を先に作り、逐次接続を受け続ける必要がある。
+
+## Phase 0 の検証 ID
+
+- `P0-CI-001`: Ubuntu CI が緑である。
+- `P0-CI-002`: Windows CI が緑である。
+- `P0-FF-001`: FFmpeg 9.1 系 `lgpl-shared` の URL と SHA-256 が固定されている。
+- `P0-FF-002`: configure 文字列に `--enable-gpl` と `--enable-nonfree` がない。
+- `P0-PIPE-001`: Windows 名前付きパイプで probe 接続と実接続を逐次処理できる。
+- `P0-PIPE-002`: MSVC toolchain でビルドできる。
+- `P0-REN-001`: 生成したカラーパターン MP4 を decode し、wgpu 変換後の代表ピクセルが許容誤差内である。
