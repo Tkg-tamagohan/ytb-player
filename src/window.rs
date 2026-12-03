@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,8 @@ use crate::render::{GpuYuvRenderer, SurfaceDrawResult};
 pub struct WindowPlaybackLink {
     video: Mutex<Option<Arc<VideoPlaybackShared>>>,
     audio: Mutex<Option<Arc<PlaybackShared>>>,
-    fallback_clock: Mutex<Option<(Instant, f64, bool)>>,
+    fallback_clock: Mutex<Option<(Instant, f64, bool, f64)>>,
+    generation: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -28,6 +29,7 @@ impl WindowPlaybackLink {
             video: Mutex::new(None),
             audio: Mutex::new(None),
             fallback_clock: Mutex::new(None),
+            generation: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -37,30 +39,35 @@ impl WindowPlaybackLink {
         video: Option<Arc<VideoPlaybackShared>>,
         audio: Option<Arc<PlaybackShared>>,
         start_seconds: f64,
+        duration_seconds: f64,
+        generation: u64,
     ) {
         *self.video.lock().expect("window video link poisoned") = video;
         *self.audio.lock().expect("window audio link poisoned") = audio;
-        *self
+        let mut clock = self
             .fallback_clock
             .lock()
-            .expect("window fallback clock poisoned") =
-            Some((Instant::now(), start_seconds, false));
+            .expect("window fallback clock poisoned");
+        self.generation.store(generation, Ordering::Release);
+        *clock = Some((Instant::now(), start_seconds, false, duration_seconds));
     }
 
-    pub fn notify_seek(&self, seconds: f64) {
-        if let Some((instant, base, _)) = self
+    pub fn notify_seek(&self, seconds: f64, generation: u64) {
+        let mut clock = self
             .fallback_clock
             .lock()
-            .expect("window fallback clock poisoned")
-            .as_mut()
-        {
+            .expect("window fallback clock poisoned");
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if let Some((instant, base, _, duration)) = clock.as_mut() {
             *instant = Instant::now();
-            *base = seconds;
+            *base = clamp_media_seconds(seconds, *duration);
         }
     }
 
     pub fn set_paused(&self, paused: bool) {
-        if let Some((instant, base, current)) = self
+        if let Some((instant, base, current, duration)) = self
             .fallback_clock
             .lock()
             .expect("window fallback clock poisoned")
@@ -70,7 +77,7 @@ impl WindowPlaybackLink {
                 return;
             }
             if paused {
-                *base += instant.elapsed().as_secs_f64();
+                *base = clamp_media_seconds(*base + instant.elapsed().as_secs_f64(), *duration);
             } else {
                 *instant = Instant::now();
             }
@@ -82,12 +89,13 @@ impl WindowPlaybackLink {
         self.fallback_clock
             .lock()
             .expect("window fallback clock poisoned")
-            .map(|(instant, base, paused)| {
-                if paused {
+            .map(|(instant, base, paused, duration)| {
+                let position = if paused {
                     base
                 } else {
                     base + instant.elapsed().as_secs_f64()
-                }
+                };
+                clamp_media_seconds(position, duration)
             })
             .unwrap_or(0.0)
     }
@@ -111,7 +119,12 @@ impl WindowPlaybackLink {
     }
 
     pub fn clear_playback(&self) {
-        self.set_playback(None, None, 0.0);
+        *self.video.lock().expect("window video link poisoned") = None;
+        *self.audio.lock().expect("window audio link poisoned") = None;
+        *self
+            .fallback_clock
+            .lock()
+            .expect("window fallback clock poisoned") = None;
     }
 
     pub fn request_shutdown(&self) {
@@ -120,6 +133,14 @@ impl WindowPlaybackLink {
 
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
+    }
+}
+
+fn clamp_media_seconds(seconds: f64, duration: f64) -> f64 {
+    if duration.is_finite() && duration > 0.0 {
+        seconds.min(duration)
+    } else {
+        seconds
     }
 }
 
@@ -206,6 +227,7 @@ impl PlayerWindowApp {
             view_formats: vec![],
         };
         surface.configure(renderer.device(), &config);
+        let _ = renderer.clear_surface(&surface);
         self.window = Some(window);
         self.instance = Some(instance);
         self.surface = Some(surface);
@@ -238,14 +260,19 @@ impl PlayerWindowApp {
         };
         let (video, audio) = self.link.playback();
         let Some(video) = video else {
-            self.current_frame = None;
-            self.current_video_key = None;
+            let had_frame =
+                self.current_frame.take().is_some() || self.current_video_key.take().is_some();
+            if had_frame {
+                let _ = renderer.clear_surface(surface);
+            }
             return;
         };
         let video_key = Arc::as_ptr(&video) as usize;
         if self.current_video_key != Some(video_key) {
             self.current_video_key = Some(video_key);
-            self.current_frame = None;
+            if self.current_frame.take().is_some() {
+                let _ = renderer.clear_surface(surface);
+            }
         }
         if let Some(error) = video.error() {
             tracing::warn!(%error, "映像 decode スレッドでエラー");
@@ -307,6 +334,9 @@ impl ApplicationHandler for PlayerWindowApp {
                         config.width = size.width;
                         config.height = size.height;
                         surface.configure(renderer.device(), config);
+                        if self.current_frame.is_none() {
+                            let _ = renderer.clear_surface(surface);
+                        }
                     }
                 }
             }
@@ -354,7 +384,7 @@ mod tests {
     #[test]
     fn p2_sync_002_video_only_fallback_clock_pauses_and_resumes() {
         let link = WindowPlaybackLink::new();
-        link.set_playback(None, None, 0.2);
+        link.set_playback(None, None, 0.2, 1.0, 1);
         std::thread::sleep(Duration::from_millis(10));
         link.set_paused(true);
         let paused = link.fallback_seconds();

@@ -332,6 +332,7 @@ fn decode_video_stream(
     }
 
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
+    let mut seek_edge = SeekEdgeFrame::default();
     for (stream, packet) in ictx.packets() {
         if cancel.load(Ordering::Acquire) {
             return Ok(());
@@ -347,6 +348,7 @@ fn decode_video_stream(
             shared,
             cancel,
             &mut scaler_state,
+            &mut seek_edge,
         )?;
     }
     if cancel.load(Ordering::Acquire) {
@@ -360,11 +362,26 @@ fn decode_video_stream(
         shared,
         cancel,
         &mut scaler_state,
+        &mut seek_edge,
     )?;
     if !cancel.load(Ordering::Acquire) {
+        if !seek_edge.pushed_any
+            && seek_edge.latest_skipped.is_some()
+            && wait_for_queue_space(shared, cancel)
+        {
+            if let Some(frame) = seek_edge.latest_skipped.take() {
+                shared.push_frame(frame);
+            }
+        }
         shared.set_eof();
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct SeekEdgeFrame {
+    latest_skipped: Option<TimedYuv420Frame>,
+    pushed_any: bool,
 }
 
 fn drain_video_frames(
@@ -374,6 +391,7 @@ fn drain_video_frames(
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    seek_edge: &mut SeekEdgeFrame,
 ) -> Result<(), YtbError> {
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -394,10 +412,14 @@ fn drain_video_frames(
                 } else {
                     shared.params().frame_interval()
                 };
+                let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
                 if pts_seconds + frame_duration < start_seconds {
+                    seek_edge.latest_skipped = Some(TimedYuv420Frame {
+                        pts_seconds,
+                        frame: yuv,
+                    });
                     continue;
                 }
-                let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
                 if !wait_for_queue_space(shared, cancel) {
                     return Ok(());
                 }
@@ -405,6 +427,7 @@ fn drain_video_frames(
                     pts_seconds,
                     frame: yuv,
                 });
+                seek_edge.pushed_any = true;
             }
             Err(ffmpeg::Error::Eof) => return Ok(()),
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {

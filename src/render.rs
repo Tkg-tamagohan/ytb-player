@@ -335,6 +335,53 @@ impl GpuYuvRenderer {
         }
     }
 
+    /// 現在の surface texture を黒でクリアして present する。
+    pub fn clear_surface(&self, surface: &wgpu::Surface<'_>) -> SurfaceDrawResult {
+        let surface_texture = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return SurfaceDrawResult::Skipped
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => return SurfaceDrawResult::Outdated,
+            wgpu::CurrentSurfaceTexture::Lost => return SurfaceDrawResult::Lost,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return SurfaceDrawResult::Failed(
+                    "surface texture の取得で validation error".into(),
+                )
+            }
+        };
+        let view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("surface-clear-encoder"),
+            });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("surface-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(surface_texture);
+        SurfaceDrawResult::Presented
+    }
+
     fn frame_resources(
         &self,
         frame: &Yuv420Frame,

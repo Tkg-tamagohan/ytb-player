@@ -17,6 +17,7 @@ pub struct PlaybackShared {
     pub clock: AudioClock,
     control: Mutex<PlaybackControl>,
     ready: AtomicBool,
+    eof_notified: AtomicBool,
 }
 
 impl PlaybackShared {
@@ -27,6 +28,7 @@ impl PlaybackShared {
             clock: AudioClock::new(spec, start_seconds),
             control: Mutex::new(control),
             ready: AtomicBool::new(false),
+            eof_notified: AtomicBool::new(false),
         })
     }
 
@@ -66,6 +68,16 @@ impl PlaybackShared {
 
     pub fn is_eof(&self) -> bool {
         self.clock.consumed_frames() >= self.track.frame_count()
+    }
+
+    pub fn reset_eof_notification(&self) {
+        self.eof_notified.store(false, Ordering::Release);
+    }
+
+    pub fn claim_eof_notification(&self) -> bool {
+        self.eof_notified
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 
@@ -127,7 +139,6 @@ impl AudioSink for NullAudioSink {
 }
 
 fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn() + Send>) {
-    let mut eof_notified = false;
     let mut last = Instant::now();
     let mut fractional_frames = 0.0;
     loop {
@@ -156,12 +167,8 @@ fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn() + Send>) {
         let consumed = playback
             .clock
             .advance_up_to(frames, playback.track.frame_count());
-        if consumed < playback.track.frame_count() {
-            eof_notified = false;
-        }
-        if consumed >= playback.track.frame_count() && !eof_notified {
+        if consumed >= playback.track.frame_count() && playback.claim_eof_notification() {
             on_eof();
-            eof_notified = true;
         }
     }
 }
@@ -292,19 +299,13 @@ fn build_cpal_stream<T>(
 where
     T: SizedSample + Sample + FromSample<f32>,
 {
-    let mut eof_notified = false;
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let reached_eof = fill_output(data, &playback);
-                if reached_eof {
-                    if !eof_notified {
-                        on_eof();
-                        eof_notified = true;
-                    }
-                } else {
-                    eof_notified = false;
+                if reached_eof && playback.claim_eof_notification() {
+                    on_eof();
                 }
             },
             move |error| {

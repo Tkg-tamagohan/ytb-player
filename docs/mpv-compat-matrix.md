@@ -55,7 +55,7 @@
 | P0-PROP-005 | `eof-reached` | `--keep-open=yes` 下の終端到達を示す終端シグナルとする。 |
 | P0-PROP-006 | `paused-for-cache` | キャッシュ待ちの一時停止を返す。 |
 | P0-PROP-007 | `media-title` | 入力タイトルまたはファイル名を返す。 |
-| P0-PROP-008 | `video-params` | 映像幅、高さ、pixelformat 等を返す。 |
+| P0-PROP-008 | `video-params` | 映像幅、高さ、pixelformat 等を返す。Phase 2 では描画入力へ統一した `yuv420p` を返し、非正方ピクセルの SAR 反映は後続 Phase とする。 |
 | P0-PROP-009 | `volume` `speed` `audio-device` | 音声と再生速度の状態を返す。 |
 | P0-PROP-010 | `track-list` `sid` | 字幕トラック一覧と選択状態を返す。 |
 | P0-PROP-011 | `fullscreen` `window-maximized` `window-id` | ウィンドウ状態と HWND を返す。 |
@@ -95,8 +95,12 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P2-DEC-002`: ローカル WebM の映像を PTS 付き YUV420P へ decode できる。
 - `P2-SEEK-001`: 映像 decode スレッドを再開し、絶対シーク後に目標時刻以降のフレームを decode できる。
 - `P2-SEEK-002`: 並列シークと停止が競合しても decode スレッドを二重起動または再起動しない。
+- `P2-SEEK-003`: 終端を超える絶対シークでも最終映像フレームを保持し、シーク前の古いフレームを残さない。
 - `P2-SYNC-001`: 音声マスタークロックより遅れた未表示フレームだけを落とし、音声パケットの破棄に依存しない。
 - `P2-SYNC-002`: 映像-only 入力で pause 中はフォールバッククロックを止め、再開後は停止位置から進める。
 - `P2-IPC-001`: IPC で `video-params`、`duration`、`seek seconds absolute`、`time-pos` を往復でき、映像-only 入力でも `time-pos` を返せる。duration 超過シークはクランプされ、映像-only の `time-pos` observer 通知も継続する。
+- `P2-EOF-001`: 音声付き入力で初回 EOF 後に終端直前へシークして再開した場合も、`eof-reached=true` と `end-file reason=eof` を再通知する。
+- `P2-EOF-002`: 映像-only 入力でも再生時間が duration へ達した時点で `eof-reached=true`、`pause=true`、`end-file reason=eof` を通知する。
 - `P2-WIN-001`: Windows 実ウィンドウでローカル MP4 の映像が連続表示される。
 - `P2-WIN-002`: Windows 実ウィンドウで基本シーク後の映像表示が更新される。
+- `P2-WIN-003`: 再生前待機・音声-only 再生・停止後に黒画面を present し、前動画のフレームを残さない。

@@ -235,6 +235,29 @@ fn p2_seek_002_parallel_seek_and_stop_do_not_restart_decoder() {
     }
 }
 
+#[test]
+fn p2_seek_003_seek_past_end_keeps_final_video_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("av.mp4");
+    generate_mp4_av(&input);
+    let playback = VideoPlaybackHandle::start(&input, 0.0).unwrap();
+    let shared = playback.shared();
+    wait_until(
+        || shared.queue_len() > 0,
+        "初期映像フレームが decode されません",
+    );
+    playback.seek(999.0);
+    wait_until(
+        || shared.queue_len() > 0,
+        "終端超過シークで最終映像フレームが保持されません",
+    );
+    let frame = shared
+        .take_due_frame(999.0)
+        .expect("終端超過シーク後に最終フレームがあること");
+    assert!(frame.pts_seconds > 0.5, "pts={}", frame.pts_seconds);
+    playback.stop();
+}
+
 fn endpoint(temp: &Path) -> PathBuf {
     #[cfg(unix)]
     {
@@ -393,6 +416,35 @@ where
     panic!("期待した time-pos event がありません");
 }
 
+async fn wait_event_collecting<R>(
+    reader: &mut R,
+    events: &mut Vec<Value>,
+    event_name: &str,
+) -> Value
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    if let Some(index) = events
+        .iter()
+        .position(|value| value.get("event").and_then(Value::as_str) == Some(event_name))
+    {
+        return events.remove(index);
+    }
+    for _ in 0..100 {
+        let value = read_json_line(reader, events, "IPC event がタイムアウト").await;
+        if value.get("event").and_then(Value::as_str) == Some(event_name) {
+            if let Some(index) = events
+                .iter()
+                .rposition(|event| event.get("event").and_then(Value::as_str) == Some(event_name))
+            {
+                events.remove(index);
+            }
+            return value;
+        }
+    }
+    panic!("{event_name} event がありません");
+}
+
 async fn run_video_ipc_scenario<S>(stream: S, media: &Path, video_only: &Path)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -416,6 +468,7 @@ where
     assert_eq!(response["error"], "success");
     assert_eq!(response["data"]["w"], 64);
     assert_eq!(response["data"]["h"], 48);
+    assert_eq!(response["data"]["pixelformat"], "yuv420p");
 
     send_command(
         &mut writer,
@@ -467,6 +520,45 @@ where
     })
     .await;
     assert!(clamped <= duration + 0.001);
+    wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    send_command(
+        &mut writer,
+        json!({"command":["get_property","eof-reached"],"request_id":22}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 22).await["data"],
+        true
+    );
+
+    send_command(
+        &mut writer,
+        json!({"command":["seek",duration - 0.001,"absolute"],"request_id":23}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 23).await["error"],
+        "success"
+    );
+    send_command(
+        &mut writer,
+        json!({"command":["set_property","pause",false],"request_id":24}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 24).await["error"],
+        "success"
+    );
+    wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    send_command(
+        &mut writer,
+        json!({"command":["get_property","eof-reached"],"request_id":25}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 25).await["data"],
+        true
+    );
 
     send_command(
         &mut writer,
@@ -494,6 +586,25 @@ where
     let first = wait_time_pos_event(&mut reader, &mut events, |_| true).await;
     let second = wait_time_pos_event(&mut reader, &mut events, |position| position > first).await;
     assert!(second > first, "first={first}, second={second}");
+    wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    send_command(
+        &mut writer,
+        json!({"command":["get_property","eof-reached"],"request_id":31}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 31).await["data"],
+        true
+    );
+    send_command(
+        &mut writer,
+        json!({"command":["get_property","pause"],"request_id":32}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 32).await["data"],
+        true
+    );
 
     send_command(&mut writer, json!({"command":["quit"],"request_id":8})).await;
     assert_eq!(wait_response(&mut reader, 8).await["error"], "success");

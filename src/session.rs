@@ -78,6 +78,7 @@ pub struct PlayerSession {
     sink: Arc<dyn AudioSink>,
     keep_open: bool,
     window_link: Arc<WindowPlaybackLink>,
+    playback_operation: Mutex<()>,
     next_client_id: AtomicU64,
 }
 
@@ -114,6 +115,7 @@ impl PlayerSession {
             sink,
             keep_open,
             window_link: Arc::new(WindowPlaybackLink::new()),
+            playback_operation: Mutex::new(()),
             next_client_id: AtomicU64::new(1),
         })
     }
@@ -376,8 +378,13 @@ impl PlayerSession {
             core.fallback_base = start;
             core.fallback_started = Instant::now();
         }
-        self.window_link
-            .set_playback(video_shared, playback.clone(), start);
+        self.window_link.set_playback(
+            video_shared,
+            playback.clone(),
+            start,
+            media.duration,
+            generation,
+        );
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
             "duration",
@@ -409,24 +416,40 @@ impl PlayerSession {
         if !self.is_current_generation(generation) {
             return;
         }
-        let playback = {
+        let (playback, position) = {
             let core = self.core.lock().expect("session core poisoned");
-            core.playback.clone()
-        };
-        let Some(playback) = playback else {
-            return;
+            if core.eof_reached {
+                return;
+            }
+            let playback = core.playback.clone();
+            let position = if let Some(playback) = &playback {
+                playback.position_seconds()
+            } else if core.video.is_some() {
+                fallback_position(&core)
+            } else {
+                return;
+            };
+            (playback, position)
         };
         if self.keep_open {
-            playback.set_paused(true);
+            if let Some(playback) = &playback {
+                playback.set_paused(true);
+            }
+            self.window_link.set_paused(true);
         }
         let mut events = Vec::new();
         {
             let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation {
+                return;
+            }
             core.eof_reached = true;
             if self.keep_open {
                 core.pause = true;
+                core.fallback_base = position;
+                core.fallback_started = Instant::now();
             }
-            core.last_time_pos = Some(playback.position_seconds());
+            core.last_time_pos = Some(position);
         }
         if let Some(value) = self.property_value("eof-reached") {
             events.extend(self.observer_events("eof-reached", value));
@@ -452,6 +475,10 @@ impl PlayerSession {
     }
 
     fn stop_current_playback(&self) -> bool {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
         let (playback, mut handle, video) = {
             let mut core = self.core.lock().expect("session core poisoned");
             let playback = core.playback.take();
@@ -512,6 +539,7 @@ impl PlayerSession {
                     "dh": params.height,
                     "aspect": params.width as f64 / params.height.max(1) as f64,
                     "fps": params.fps,
+                    "pixelformat": "yuv420p",
                 })
             }),
             _ => None,
@@ -552,6 +580,10 @@ impl PlayerSession {
         if !seconds.is_finite() || seconds < 0.0 {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
         let (generation, playback, video, has_media, duration) = {
             let core = self.core.lock().expect("session core poisoned");
             (
@@ -570,6 +602,7 @@ impl PlayerSession {
             .map_or(seconds, |duration| seconds.min(duration));
         if let Some(playback) = &playback {
             playback.clock.seek_to(target, playback.track.frame_count());
+            playback.reset_eof_notification();
         }
         if let Some(video) = &video {
             video.seek(target);
@@ -584,7 +617,7 @@ impl PlayerSession {
             core.fallback_base = target;
             core.fallback_started = Instant::now();
         }
-        self.window_link.notify_seek(target);
+        self.window_link.notify_seek(target, generation);
         let mut events = Vec::new();
         events.extend(self.observer_events("eof-reached", Value::Bool(false)));
         events.extend(self.observer_events("time-pos", serde_json::json!(target)));
@@ -672,6 +705,7 @@ impl PlayerSession {
     }
 
     fn emit_time_position_if_changed(&self) {
+        let mut video_eof_generation = None;
         let position = {
             let mut core = self.core.lock().expect("session core poisoned");
             let position = if let Some(playback) = &core.playback {
@@ -681,9 +715,18 @@ impl PlayerSession {
             } else {
                 return;
             };
+            let video_eof = core.playback.is_none()
+                && core.video.is_some()
+                && core
+                    .duration
+                    .is_some_and(|duration| position + 0.005 >= duration);
+            if video_eof && !core.eof_reached {
+                video_eof_generation = Some(core.generation);
+            }
             if core
                 .last_time_pos
                 .is_some_and(|last| (last - position).abs() < 0.01)
+                && video_eof_generation.is_none()
             {
                 return;
             }
@@ -692,6 +735,9 @@ impl PlayerSession {
         };
         let events = self.observer_events("time-pos", serde_json::json!(position));
         self.emit_events(events);
+        if let Some(generation) = video_eof_generation {
+            self.on_eof(generation);
+        }
     }
 }
 
