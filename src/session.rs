@@ -38,6 +38,7 @@ pub enum SessionEvent {
 pub struct CommandOutcome {
     pub response: CommandResponse,
     pub events: Vec<SessionEvent>,
+    pub shutdown: bool,
 }
 
 struct SessionCore {
@@ -140,6 +141,10 @@ impl PlayerSession {
         });
     }
 
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
     pub fn emit_events(&self, events: Vec<SessionEvent>) {
         for event in events {
             let _ = self.event_tx.send(event);
@@ -185,9 +190,13 @@ impl PlayerSession {
                 self.observe_property(client_id, id, property, request_id)
             }
             "quit" => {
+                self.core.lock().expect("session core poisoned").generation += 1;
                 self.stop_current_playback();
-                let _ = self.shutdown_tx.send(true);
-                outcome(CommandResponse::success(None, request_id))
+                CommandOutcome {
+                    response: CommandResponse::success(None, request_id),
+                    events: Vec::new(),
+                    shutdown: true,
+                }
             }
             _ => outcome(CommandResponse::invalid_parameter(request_id)),
         }
@@ -260,19 +269,12 @@ impl PlayerSession {
             return;
         }
         let initial = PlaybackControl::new(false, self.current_volume());
-        let playback = PlaybackShared::new(track, initial, start);
+        let playback = PlaybackShared::new(track, initial, 0.0);
         if start > 0.0 {
             let frames = (start * f64::from(playback.track.spec.sample_rate)) as u64;
-            playback.clock.advance(frames);
-        }
-        {
-            let mut core = self.core.lock().expect("session core poisoned");
-            core.pause = false;
-            core.eof_reached = false;
-            core.duration = Some(playback.track.duration);
-            core.title = Some(playback.track.title.clone());
-            core.playback = Some(playback.clone());
-            core.last_time_pos = None;
+            playback
+                .clock
+                .advance_up_to(frames, playback.track.frame_count());
         }
         let weak: Weak<PlayerSession> = Arc::downgrade(self);
         let on_eof = Box::new(move || {
@@ -280,14 +282,28 @@ impl PlayerSession {
                 session.on_eof(generation);
             }
         });
-        match self.sink.start(playback.clone(), on_eof) {
-            Ok(handle) => {
-                self.core.lock().expect("session core poisoned").sink_handle = Some(handle);
-            }
+        let mut handle = match self.sink.start(playback.clone(), on_eof) {
+            Ok(handle) => handle,
             Err(error) => {
                 self.fail_load(generation, error.to_string());
                 return;
             }
+        };
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation {
+                drop(core);
+                playback.request_stop();
+                handle.stop_and_join();
+                return;
+            }
+            core.pause = false;
+            core.eof_reached = false;
+            core.duration = Some(playback.track.duration);
+            core.title = Some(playback.track.title.clone());
+            core.playback = Some(playback.clone());
+            core.sink_handle = Some(handle);
+            core.last_time_pos = None;
         }
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
@@ -430,6 +446,7 @@ impl PlayerSession {
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
+            shutdown: false,
         }
     }
 
@@ -482,6 +499,7 @@ impl PlayerSession {
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
+            shutdown: false,
         }
     }
 
@@ -526,6 +544,7 @@ fn outcome(response: CommandResponse) -> CommandOutcome {
     CommandOutcome {
         response,
         events: Vec::new(),
+        shutdown: false,
     }
 }
 
@@ -593,5 +612,26 @@ mod tests {
             },
         );
         assert_eq!(outcome.response.error, "property unavailable");
+    }
+
+    #[test]
+    fn loadfile_start_offset_is_not_counted_twice() {
+        let session = session();
+        let spec = session.sink.spec();
+        let frames = (spec.sample_rate as usize) / 5;
+        let track = crate::model::AudioTrack {
+            spec,
+            samples: vec![0.0; frames * usize::from(spec.channels)],
+            duration: 0.2,
+            title: "start-test".to_string(),
+        };
+        session.finish_load(0, track, 0.1);
+        let position = session
+            .property_value("time-pos")
+            .and_then(|value| value.as_f64())
+            .expect("time-pos が取得できること");
+        assert!((0.09..0.14).contains(&position), "position={position}");
+        assert!(position < 0.15, "position={position}");
+        session.stop_current_playback();
     }
 }

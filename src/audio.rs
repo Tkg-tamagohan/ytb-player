@@ -1,3 +1,4 @@
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -199,12 +200,23 @@ impl AudioSink for CpalAudioSink {
         let device = self.device.clone();
         let spec = self.spec;
         let sample_format = self.sample_format;
+        let (startup_tx, startup_rx) = sync_channel(1);
         let join = thread::spawn(move || {
-            if let Err(error) = run_cpal_sink(device, spec, sample_format, playback, on_eof) {
-                tracing::warn!(%error, "cpal 音声出力スレッドが失敗");
-            }
+            run_cpal_sink(device, spec, sample_format, playback, on_eof, startup_tx);
         });
-        Ok(AudioSinkHandle { join: Some(join) })
+        match startup_rx.recv() {
+            Ok(Ok(())) => Ok(AudioSinkHandle { join: Some(join) }),
+            Ok(Err(error)) => {
+                let _ = join.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(YtbError::InvalidInput(
+                    "音声出力スレッドが開始前に終了しました".to_string(),
+                ))
+            }
+        }
     }
 }
 
@@ -214,7 +226,8 @@ fn run_cpal_sink(
     sample_format: OutputSampleFormat,
     playback: Arc<PlaybackShared>,
     on_eof: Box<dyn FnOnce() + Send>,
-) -> Result<(), YtbError> {
+    startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
+) {
     let config = cpal::StreamConfig {
         channels: spec.channels,
         sample_rate: spec.sample_rate,
@@ -230,14 +243,25 @@ fn run_cpal_sink(
         OutputSampleFormat::U16 => {
             build_cpal_stream::<u16>(&device, config, playback.clone(), on_eof)
         }
-    }?;
-    stream
-        .play()
-        .map_err(|error| YtbError::InvalidInput(format!("音声出力を開始できません: {error}")))?;
+    };
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = startup_tx.send(Err(error));
+            return;
+        }
+    };
+    if let Err(error) = stream.play() {
+        let _ = startup_tx.send(Err(YtbError::InvalidInput(format!(
+            "音声出力を開始できません: {error}"
+        ))));
+        return;
+    }
+    let _ = startup_tx.send(Ok(()));
     loop {
         if playback.control().stop {
             drop(stream);
-            return Ok(());
+            return;
         }
         thread::sleep(Duration::from_millis(10));
     }

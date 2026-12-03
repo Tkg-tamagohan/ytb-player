@@ -120,18 +120,24 @@ where
                             Err(_) => crate::session::CommandOutcome {
                                 response: crate::protocol::CommandResponse::invalid_parameter(None),
                                 events: Vec::new(),
+                                shutdown: false,
                             },
                         };
                         if write_response(&mut writer, &outcome.response).await.is_err() {
                             break;
                         }
+                        let shutdown = outcome.shutdown;
                         for event in outcome.events {
                             if !event_targets_client(&event, client_id) {
+                                session.emit_events(vec![event]);
                                 continue;
                             }
                             if write_event(&mut writer, event_value(event)).await.is_err() {
                                 break;
                             }
+                        }
+                        if shutdown {
+                            session.request_shutdown();
                         }
                     }
                     Ok(None) | Err(_) => break,
