@@ -1,0 +1,422 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+
+use crate::clock::AudioClock;
+use crate::error::YtbError;
+use crate::model::{AudioSpec, AudioTrack, OutputSampleFormat, PlaybackControl};
+
+/// 音声トラック、消費クロック、制御状態をまとめた再生単位。
+pub struct PlaybackShared {
+    pub track: AudioTrack,
+    pub clock: AudioClock,
+    control: Mutex<PlaybackControl>,
+    ready: AtomicBool,
+}
+
+impl PlaybackShared {
+    pub fn new(track: AudioTrack, control: PlaybackControl, start_seconds: f64) -> Arc<Self> {
+        let spec = track.spec;
+        Arc::new(Self {
+            track,
+            clock: AudioClock::new(spec, start_seconds),
+            control: Mutex::new(control),
+            ready: AtomicBool::new(false),
+        })
+    }
+
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn control(&self) -> PlaybackControl {
+        *self.control.lock().expect("playback control poisoned")
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.control
+            .lock()
+            .expect("playback control poisoned")
+            .paused = paused;
+    }
+
+    pub fn set_volume(&self, volume: f64) {
+        self.control
+            .lock()
+            .expect("playback control poisoned")
+            .volume = volume;
+    }
+
+    pub fn request_stop(&self) {
+        self.control.lock().expect("playback control poisoned").stop = true;
+    }
+
+    pub fn position_seconds(&self) -> f64 {
+        self.clock.position_seconds(self.track.duration)
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.clock.consumed_frames() >= self.track.frame_count()
+    }
+}
+
+/// 音声出力バックエンドの共通境界。
+pub trait AudioSink: Send + Sync {
+    fn spec(&self) -> AudioSpec;
+    fn start(
+        &self,
+        playback: Arc<PlaybackShared>,
+        on_eof: Box<dyn FnOnce() + Send>,
+    ) -> Result<AudioSinkHandle, YtbError>;
+}
+
+/// スレッド終了待ちだけを持つ音声シンクハンドル。
+pub struct AudioSinkHandle {
+    join: Option<JoinHandle<()>>,
+}
+
+impl AudioSinkHandle {
+    pub fn stop_and_join(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// 実デバイスを使わず、時間経過で音声消費を進めるヘッドレス検証用シンク。
+pub struct NullAudioSink {
+    spec: AudioSpec,
+}
+
+impl NullAudioSink {
+    pub fn new() -> Self {
+        Self {
+            spec: AudioSpec::null_default(),
+        }
+    }
+}
+
+impl Default for NullAudioSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioSink for NullAudioSink {
+    fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    fn start(
+        &self,
+        playback: Arc<PlaybackShared>,
+        on_eof: Box<dyn FnOnce() + Send>,
+    ) -> Result<AudioSinkHandle, YtbError> {
+        let join = thread::spawn(move || run_null_sink(playback, on_eof));
+        Ok(AudioSinkHandle { join: Some(join) })
+    }
+}
+
+fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn FnOnce() + Send>) {
+    let mut on_eof = Some(on_eof);
+    let mut last = Instant::now();
+    let mut fractional_frames = 0.0;
+    loop {
+        thread::sleep(Duration::from_millis(5));
+        let control = playback.control();
+        if control.stop {
+            return;
+        }
+        if !playback.is_ready() {
+            continue;
+        }
+        let elapsed = last.elapsed();
+        if elapsed < Duration::from_millis(5) {
+            continue;
+        }
+        last = Instant::now();
+        if control.paused {
+            continue;
+        }
+        fractional_frames += elapsed.as_secs_f64() * f64::from(playback.track.spec.sample_rate);
+        let frames = fractional_frames.floor() as u64;
+        fractional_frames -= frames as f64;
+        if frames == 0 {
+            continue;
+        }
+        let consumed = playback
+            .clock
+            .advance_up_to(frames, playback.track.frame_count());
+        if consumed >= playback.track.frame_count() {
+            if let Some(callback) = on_eof.take() {
+                callback();
+            }
+        }
+    }
+}
+
+/// cpal の既定出力デバイスを使うシンク。
+pub struct CpalAudioSink {
+    device: cpal::Device,
+    spec: AudioSpec,
+    sample_format: OutputSampleFormat,
+}
+
+impl CpalAudioSink {
+    pub fn new() -> Result<Self, YtbError> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or_else(|| {
+            YtbError::InvalidInput("既定音声出力デバイスがありません".to_string())
+        })?;
+        let supported = device.default_output_config().map_err(|error| {
+            YtbError::InvalidInput(format!("音声出力形式を取得できません: {error}"))
+        })?;
+        let sample_format = match supported.sample_format() {
+            SampleFormat::F32 => OutputSampleFormat::F32,
+            SampleFormat::I16 => OutputSampleFormat::I16,
+            SampleFormat::U16 => OutputSampleFormat::U16,
+            other => {
+                return Err(YtbError::InvalidInput(format!(
+                    "対応していない音声出力 sample format です: {other:?}"
+                )))
+            }
+        };
+        Ok(Self {
+            device,
+            spec: AudioSpec {
+                sample_rate: supported.sample_rate(),
+                channels: supported.channels(),
+            },
+            sample_format,
+        })
+    }
+}
+
+impl AudioSink for CpalAudioSink {
+    fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    fn start(
+        &self,
+        playback: Arc<PlaybackShared>,
+        on_eof: Box<dyn FnOnce() + Send>,
+    ) -> Result<AudioSinkHandle, YtbError> {
+        let device = self.device.clone();
+        let spec = self.spec;
+        let sample_format = self.sample_format;
+        let (startup_tx, startup_rx) = sync_channel(1);
+        let join = thread::spawn(move || {
+            run_cpal_sink(device, spec, sample_format, playback, on_eof, startup_tx);
+        });
+        match startup_rx.recv() {
+            Ok(Ok(())) => Ok(AudioSinkHandle { join: Some(join) }),
+            Ok(Err(error)) => {
+                let _ = join.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(YtbError::InvalidInput(
+                    "音声出力スレッドが開始前に終了しました".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn run_cpal_sink(
+    device: cpal::Device,
+    spec: AudioSpec,
+    sample_format: OutputSampleFormat,
+    playback: Arc<PlaybackShared>,
+    on_eof: Box<dyn FnOnce() + Send>,
+    startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
+) {
+    let config = cpal::StreamConfig {
+        channels: spec.channels,
+        sample_rate: spec.sample_rate,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let stream = match sample_format {
+        OutputSampleFormat::F32 => {
+            build_cpal_stream::<f32>(&device, config, playback.clone(), on_eof)
+        }
+        OutputSampleFormat::I16 => {
+            build_cpal_stream::<i16>(&device, config, playback.clone(), on_eof)
+        }
+        OutputSampleFormat::U16 => {
+            build_cpal_stream::<u16>(&device, config, playback.clone(), on_eof)
+        }
+    };
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = startup_tx.send(Err(error));
+            return;
+        }
+    };
+    if let Err(error) = stream.play() {
+        let _ = startup_tx.send(Err(YtbError::InvalidInput(format!(
+            "音声出力を開始できません: {error}"
+        ))));
+        return;
+    }
+    let _ = startup_tx.send(Ok(()));
+    loop {
+        if playback.control().stop {
+            drop(stream);
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn build_cpal_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    playback: Arc<PlaybackShared>,
+    on_eof: Box<dyn FnOnce() + Send>,
+) -> Result<cpal::Stream, YtbError>
+where
+    T: SizedSample + Sample + FromSample<f32>,
+{
+    let mut on_eof = Some(on_eof);
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let reached_eof = fill_output(data, &playback);
+                if reached_eof {
+                    if let Some(callback) = on_eof.take() {
+                        callback();
+                    }
+                }
+            },
+            move |error| {
+                tracing::warn!(%error, "cpal 出力コールバックエラー");
+            },
+            None,
+        )
+        .map_err(|error| YtbError::InvalidInput(format!("音声出力ストリームを作れません: {error}")))
+}
+
+fn fill_output<T>(data: &mut [T], playback: &Arc<PlaybackShared>) -> bool
+where
+    T: Sample + FromSample<f32>,
+{
+    let control = playback.control();
+    for sample in data.iter_mut() {
+        *sample = T::from_sample(0.0_f32);
+    }
+    if !playback.is_ready() {
+        return false;
+    }
+    if control.paused {
+        return playback.is_eof();
+    }
+    let channels = usize::from(playback.track.spec.channels);
+    if channels == 0 {
+        return true;
+    }
+    let output_frames = data.len() / channels;
+    if output_frames == 0 {
+        return playback.is_eof();
+    }
+    let start_frame = playback.clock.consumed_frames();
+    let total_frames = playback.track.frame_count();
+    let copy_frames = (total_frames.saturating_sub(start_frame) as usize).min(output_frames);
+    let volume = (control.volume / 100.0) as f32;
+    for frame in 0..copy_frames {
+        let source_frame = (start_frame as usize) + frame;
+        for channel in 0..channels {
+            let source = playback.track.samples[source_frame * channels + channel] * volume;
+            data[frame * channels + channel] = T::from_sample(source);
+        }
+    }
+    if copy_frames > 0 {
+        playback.clock.advance(copy_frames as u64);
+    }
+    playback.is_eof()
+}
+
+/// 自動選択または環境変数指定に応じた音声シンクを作る。
+pub fn select_audio_sink() -> Arc<dyn AudioSink> {
+    if std::env::var("YTB_PLAYER_AUDIO").ok().as_deref() == Some("null") {
+        return Arc::new(NullAudioSink::new());
+    }
+    match CpalAudioSink::new() {
+        Ok(sink) => Arc::new(sink),
+        Err(error) => {
+            tracing::warn!(%error, "実音声デバイスを使えないため NullAudioSink へ退避");
+            Arc::new(NullAudioSink::new())
+        }
+    }
+}
+
+/// mpv `--audio-device=help` 互換の列挙文字列を返す。
+pub fn audio_device_help() -> String {
+    let mut output =
+        String::from("List of detected audio devices:\n  'auto' (Autoselect device)\n");
+    let host = cpal::default_host();
+    if let Ok(devices) = host.output_devices() {
+        for device in devices {
+            let name = device.to_string().replace('\'', "_");
+            output.push_str(&format!("  '{name}' ({name})\n"));
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_track(frames: usize) -> AudioTrack {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        AudioTrack {
+            spec,
+            samples: vec![0.5; frames * 2],
+            duration: frames as f64 / 48_000.0,
+            title: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn fill_output_advances_clock_and_reports_eof() {
+        let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        let mut data = [0.0_f32; 8];
+        assert!(fill_output(&mut data, &playback));
+        assert_eq!(playback.clock.consumed_frames(), 4);
+        assert!(data.iter().all(|sample| *sample == 0.5));
+    }
+
+    #[test]
+    fn fill_output_does_not_advance_while_paused() {
+        let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(true, 100.0), 0.0);
+        playback.mark_ready();
+        let mut data = [1.0_f32; 8];
+        assert!(!fill_output(&mut data, &playback));
+        assert_eq!(playback.clock.consumed_frames(), 0);
+        assert!(data.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn audio_device_help_uses_mpv_line_shape() {
+        let help = audio_device_help();
+        assert!(help.lines().any(|line| line.trim().starts_with("'auto' (")));
+    }
+}

@@ -45,6 +45,29 @@ impl CommandResponse {
     }
 }
 
+/// observe_property に対応する mpv 互換イベントを作る。
+pub fn property_change_event(id: u64, name: &str, data: Value) -> Value {
+    serde_json::json!({
+        "event": "property-change",
+        "id": id,
+        "name": name,
+        "data": data,
+    })
+}
+
+/// 名前だけの mpv 互換イベントを作る。
+pub fn simple_event(name: &str) -> Value {
+    serde_json::json!({ "event": name })
+}
+
+/// end-file イベントを作る。
+pub fn end_file_event(reason: &str) -> Value {
+    serde_json::json!({
+        "event": "end-file",
+        "reason": reason,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+use crate::error::YtbError;
+use crate::protocol::CommandRequest;
+use crate::session::{PlayerSession, SessionEvent};
 
 /// OS ごとの mpv 互換 IPC エンドポイントを返す。
 /// Unix はソケットファイル、Windows は名前付きパイプ名を使う。
@@ -15,6 +23,181 @@ pub fn ipc_endpoint(_socket_dir: &Path, instance_id: u32) -> PathBuf {
         r"\\.\pipe\ytb-player-{instance_id}-{}",
         std::process::id()
     ))
+}
+
+/// mpv 互換 JSON Lines IPC サーバーを実行する。
+pub async fn run_ipc_server(endpoint: &Path, session: Arc<PlayerSession>) -> Result<(), YtbError> {
+    #[cfg(unix)]
+    {
+        run_unix_server(endpoint, session).await
+    }
+    #[cfg(windows)]
+    {
+        run_windows_pipe_server(endpoint, session).await
+    }
+}
+
+#[cfg(unix)]
+async fn run_unix_server(endpoint: &Path, session: Arc<PlayerSession>) -> Result<(), YtbError> {
+    let listener = tokio::net::UnixListener::bind(endpoint)?;
+    let mut shutdown = session.shutdown_receiver();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let client_id = session.register_client();
+                        tokio::spawn(handle_client(stream, Arc::clone(&session), client_id));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(endpoint);
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn run_windows_pipe_server(
+    endpoint: &Path,
+    session: Arc<PlayerSession>,
+) -> Result<(), YtbError> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let pipe_name = endpoint.to_string_lossy().to_string();
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)?;
+    let mut shutdown = session.shutdown_receiver();
+    loop {
+        tokio::select! {
+            connected = server.connect() => {
+                connected?;
+                let connected_server = server;
+                server = ServerOptions::new().create(&pipe_name)?;
+                let client_id = session.register_client();
+                tokio::spawn(handle_client(connected_server, Arc::clone(&session), client_id));
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_client<S>(stream: S, session: Arc<PlayerSession>, client_id: u64)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut lines = BufReader::new(reader).lines();
+    let mut events = session.subscribe();
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                match line {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let outcome = match serde_json::from_str::<CommandRequest>(&line) {
+                            Ok(request) => session.handle_command(client_id, request),
+                            Err(_) => crate::session::CommandOutcome {
+                                response: crate::protocol::CommandResponse::invalid_parameter(None),
+                                events: Vec::new(),
+                                shutdown: false,
+                            },
+                        };
+                        if write_response(&mut writer, &outcome.response).await.is_err() {
+                            break;
+                        }
+                        let shutdown = outcome.shutdown;
+                        for event in outcome.events {
+                            if !event_targets_client(&event, client_id) {
+                                session.emit_events(vec![event]);
+                                continue;
+                            }
+                            if write_event(&mut writer, event_value(event)).await.is_err() {
+                                break;
+                            }
+                        }
+                        if shutdown {
+                            session.request_shutdown();
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            event = events.recv() => {
+                match event {
+                    Ok(event) => {
+                        if !event_targets_client(&event, client_id) {
+                            continue;
+                        }
+                        if write_event(&mut writer, event_value(event)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+    session.unregister_client(client_id);
+}
+
+fn event_targets_client(event: &SessionEvent, client_id: u64) -> bool {
+    match event {
+        SessionEvent::Broadcast(_) => true,
+        SessionEvent::Targeted {
+            client_id: target, ..
+        } => *target == client_id,
+    }
+}
+
+fn event_value(event: SessionEvent) -> Value {
+    match event {
+        SessionEvent::Broadcast(value) | SessionEvent::Targeted { value, .. } => value,
+    }
+}
+
+async fn write_response<W>(
+    writer: &mut W,
+    response: &crate::protocol::CommandResponse,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut encoded = serde_json::to_vec(response)?;
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await?;
+    writer.flush().await
+}
+
+async fn write_event<W>(writer: &mut W, event: Value) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut encoded = serde_json::to_vec(&event)?;
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await?;
+    writer.flush().await
 }
 
 #[cfg(all(test, windows))]

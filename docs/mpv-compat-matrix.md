@@ -22,7 +22,7 @@
 | P0-ARG-013 | `--log-file=<path>` | ログファイル出力へ反映する。 | 受理のみ |
 | P0-ARG-014 | `--script-opts=<opts>` `--ytdl-raw-options=<opts>` | yt-dlp 呼び出しに必要な値を保持する。 | 受理のみ |
 | P0-ARG-015 | `--screen` `--ontop` `--border` `--geometry` | ウィンドウ状態へ反映する。 | 受理のみ |
-| P0-ARG-016 | `--audio-device=help` | 音声デバイス一覧を返す。 | 未実装 |
+| P0-ARG-016 | `--audio-device=help` | 音声デバイス一覧を返す。 | Phase 1 で実装 |
 | P0-ARG-017 | `--script=<wheel.lua>` | Lua 実装は持たないが、ホイール操作をネイティブ実装へ移すため受理して無視する。 | 警告対象 |
 | P0-ARG-018 | HDR 関連引数 | HDR Phase まで警告して受理する。 | 警告対象 |
 | P0-ARG-019 | 不明な追加引数 | 起動失敗にせず警告する。実験的な暫定措置として統合前に開示する。 | 警告対象 |
@@ -81,3 +81,10 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P0-PIPE-001`: Windows 名前付きパイプで probe 接続と実接続を逐次処理できる。
 - `P0-PIPE-002`: MSVC toolchain でビルドできる。
 - `P0-REN-001`: 生成したカラーパターン MP4 を decode し、wgpu 変換後の代表ピクセルが許容誤差内である。
+
+## Phase 1 の検証 ID
+
+- `P1-DEC-001`: 単一ファイルの PCM WAV と AAC/M4A を demux/decode し、インターリーブ f32 PCM へ変換できる。
+- `P1-ARG-001`: `--audio-device=help` が先頭空白付きの `'name' (description)` 行を出力する。
+- `P1-IPC-001`: Unix socket または Windows 名前付きパイプで `mpv-version`、`observe_property`、`loadfile`、`duration`、`time-pos`、`pause`、`volume`、`eof-reached`、`quit` を往復できる。
+- `P1-EOF-001`: `--keep-open=yes` 下で EOF 到達時に `eof-reached=true` を通知し、`end-file` の `reason` が `eof` となり、再生状態は `pause=true` へ残る。

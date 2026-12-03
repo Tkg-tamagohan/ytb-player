@@ -14,7 +14,8 @@
 
 ## 開発状況
 
-Phase 0 では mpv 互換マトリクス初版、FFmpeg 9.1 系 `lgpl-shared` の固定取得、LGPL 構成検査、wgpu オフスクリーン描画、Ubuntu と Windows の CI を整えます。
+Phase 0 では mpv 互換マトリクス初版、FFmpeg 9.1 系 `lgpl-shared` の固定取得、LGPL 構成検査、wgpu オフスクリーン描画、Ubuntu と Windows の CI を整えました。
+Phase 1 では単一ファイルの音声 demux/decode、cpal 出力、NullAudioSink、AudioClock、最小 JSON IPC を実装しています。
 
 ## ローカル検証
 
