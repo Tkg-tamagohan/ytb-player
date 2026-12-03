@@ -6,7 +6,11 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-ffmpeg-next = { version = "9.1.0", default-features = false, features = ["format"] }
+cpal = "0.18.2"
+ffmpeg-next = { version = "9.1.0", default-features = false, features = [
+  "format",
+  "software-resampling",
+] }
 png = "0.18"
 pollster = "1"
 serde = { version = "1", features = ["derive"] }

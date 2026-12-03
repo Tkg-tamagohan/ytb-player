@@ -55,6 +55,66 @@ impl Yuv420Frame {
     }
 }
 
+/// 出力先に合わせた PCM 音声の形式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSpec {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl AudioSpec {
+    pub fn null_default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            channels: 2,
+        }
+    }
+}
+
+/// cpal 出力へ渡すサンプル形式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputSampleFormat {
+    F32,
+    I16,
+    U16,
+}
+
+/// インターリーブ済み f32 PCM の音声トラック。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTrack {
+    pub spec: AudioSpec,
+    pub samples: Vec<f32>,
+    pub duration: f64,
+    pub title: String,
+}
+
+impl AudioTrack {
+    pub fn frame_count(&self) -> u64 {
+        if self.spec.channels == 0 {
+            return 0;
+        }
+        (self.samples.len() / usize::from(self.spec.channels)) as u64
+    }
+}
+
+/// 音声スレッドと IPC 制御が共有する再生制御状態。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaybackControl {
+    pub paused: bool,
+    pub volume: f64,
+    pub stop: bool,
+}
+
+impl PlaybackControl {
+    pub fn new(paused: bool, volume: f64) -> Self {
+        Self {
+            paused,
+            volume,
+            stop: false,
+        }
+    }
+}
+
 /// RGBA8 の映像フレーム。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaFrame {
