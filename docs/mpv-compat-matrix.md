@@ -16,8 +16,8 @@
 | P0-ARG-007 | `--hwdec=<mode>` | 値を保持する。ハードウェア decode は後続 Phase。 | 受理のみ |
 | P0-ARG-008 | `--keep-open=yes` | EOF で停止せず最終フレームを保持する。 | 受理のみ |
 | P0-ARG-009 | `--auto-window-resize=no` | 映像サイズでウィンドウを自動変更しない。 | 受理のみ |
-| P0-ARG-010 | `--force-window=yes` | 再生前でも映像ウィンドウを保持する。 | 受理のみ |
-| P0-ARG-011 | `--speed=<value>` `--volume=<value>` `--title=<value>` | 初期状態へ反映する。 | 受理のみ |
+| P0-ARG-010 | `--force-window=yes` | 再生前でも映像ウィンドウを保持する。 | Phase 2 で実装 |
+| P0-ARG-011 | `--speed=<value>` `--volume=<value>` `--title=<value>` | 初期状態へ反映する。 | volume は Phase 1、title は Phase 2 で実装 |
 | P0-ARG-012 | `--stream-lavf-o-append=timeout=<us>` | yt-dlp が返す HTTP URL へ引き継ぐ。 | 受理のみ |
 | P0-ARG-013 | `--log-file=<path>` | ログファイル出力へ反映する。 | 受理のみ |
 | P0-ARG-014 | `--script-opts=<opts>` `--ytdl-raw-options=<opts>` | yt-dlp 呼び出しに必要な値を保持する。 | 受理のみ |
@@ -36,7 +36,7 @@
 | P0-CMD-003 | `get_property` | 対応プロパティを返す。 | `error` は mpv の語彙を使う |
 | P0-CMD-004 | `set_property` | 対応プロパティを更新し property-change event を出す。 | Phase 1 以降 |
 | P0-CMD-005 | `observe_property` | 登録 ID ごとの property-change event を出す。 | Phase 1 以降 |
-| P0-CMD-006 | `seek seconds absolute` | 秒数を映像時刻として解釈する。 | Phase 1 以降 |
+| P0-CMD-006 | `seek seconds absolute` | 秒数を映像時刻として解釈する。 | Phase 2 で実装 |
 | P0-CMD-007 | `frame-step` `frame-back-step` | 表示コマへ進退する。 | Phase 2 以降 |
 | P0-CMD-008 | `script-message yb_frame_step` `script-message yb_frame_back_step` | wheel.lua 相当の操作をネイティブ実装へ写像する。 | Phase 2 以降 |
 | P0-CMD-009 | `screenshot-to-file <path>` | 現在フレームを PNG 出力する。 | Phase 2 以降 |
@@ -88,3 +88,13 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P1-ARG-001`: `--audio-device=help` が先頭空白付きの `'name' (description)` 行を出力する。
 - `P1-IPC-001`: Unix socket または Windows 名前付きパイプで `mpv-version`、`observe_property`、`loadfile`、`duration`、`time-pos`、`pause`、`volume`、`eof-reached`、`quit` を往復できる。
 - `P1-EOF-001`: `--keep-open=yes` 下で EOF 到達時に `eof-reached=true` を通知し、`end-file` の `reason` が `eof` となり、再生状態は `pause=true` へ残る。
+
+## Phase 2 の検証 ID
+
+- `P2-DEC-001`: ローカル MP4 の映像を PTS 付き YUV420P へ decode し、wgpu オフスクリーン描画で非黒フレームを得られる。
+- `P2-DEC-002`: ローカル WebM の映像を PTS 付き YUV420P へ decode できる。
+- `P2-SEEK-001`: 映像 decode スレッドを再開し、絶対シーク後に目標時刻以降のフレームを decode できる。
+- `P2-SYNC-001`: 音声マスタークロックより遅れた未表示フレームだけを落とし、音声パケットの破棄に依存しない。
+- `P2-IPC-001`: IPC で `video-params`、`duration`、`seek seconds absolute`、`time-pos` を往復でき、映像-only 入力でも `time-pos` を返せる。
+- `P2-WIN-001`: Windows 実ウィンドウでローカル MP4 の映像が連続表示される。
+- `P2-WIN-002`: Windows 実ウィンドウで基本シーク後の映像表示が更新される。

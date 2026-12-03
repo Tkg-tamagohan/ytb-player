@@ -2,17 +2,20 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::decode_audio_file;
-use crate::model::PlaybackControl;
+use crate::demux::probe_stream_types;
+use crate::ffmpeg::{probe_video_file, VideoPlaybackHandle};
+use crate::model::{AudioTrack, PlaybackControl};
 use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
+use crate::window::WindowPlaybackLink;
 
 const OBSERVABLE_PROPERTIES: &[&str] = &[
     "mpv-version",
@@ -25,6 +28,7 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "speed",
     "paused-for-cache",
     "media-title",
+    "video-params",
 ];
 
 /// IPC クライアントへ配信する内部イベント。
@@ -41,10 +45,18 @@ pub struct CommandOutcome {
     pub shutdown: bool,
 }
 
+struct LoadedMedia {
+    audio_track: Option<AudioTrack>,
+    video: Option<Arc<VideoPlaybackHandle>>,
+    duration: f64,
+    title: String,
+}
+
 struct SessionCore {
     observers: HashMap<u64, Vec<(u64, String)>>,
     playback: Option<Arc<PlaybackShared>>,
     sink_handle: Option<AudioSinkHandle>,
+    video: Option<Arc<VideoPlaybackHandle>>,
     duration: Option<f64>,
     title: Option<String>,
     pause: bool,
@@ -54,6 +66,8 @@ struct SessionCore {
     eof_reached: bool,
     generation: u64,
     last_time_pos: Option<f64>,
+    fallback_base: f64,
+    fallback_started: Instant,
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -63,6 +77,7 @@ pub struct PlayerSession {
     shutdown_tx: watch::Sender<bool>,
     sink: Arc<dyn AudioSink>,
     keep_open: bool,
+    window_link: Arc<WindowPlaybackLink>,
     next_client_id: AtomicU64,
 }
 
@@ -81,6 +96,7 @@ impl PlayerSession {
                 observers: HashMap::new(),
                 playback: None,
                 sink_handle: None,
+                video: None,
                 duration: None,
                 title: None,
                 pause: false,
@@ -90,17 +106,24 @@ impl PlayerSession {
                 eof_reached: false,
                 generation: 0,
                 last_time_pos: None,
+                fallback_base: 0.0,
+                fallback_started: Instant::now(),
             }),
             event_tx,
             shutdown_tx,
             sink,
             keep_open,
+            window_link: Arc::new(WindowPlaybackLink::new()),
             next_client_id: AtomicU64::new(1),
         })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
         self.event_tx.subscribe()
+    }
+
+    pub fn window_link(&self) -> Arc<WindowPlaybackLink> {
+        Arc::clone(&self.window_link)
     }
 
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
@@ -142,6 +165,7 @@ impl PlayerSession {
     }
 
     pub fn request_shutdown(&self) {
+        self.window_link.request_shutdown();
         let _ = self.shutdown_tx.send(true);
     }
 
@@ -188,6 +212,24 @@ impl PlayerSession {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 };
                 self.observe_property(client_id, id, property, request_id)
+            }
+            "seek" => {
+                let Some(seconds) = request
+                    .command
+                    .get(1)
+                    .and_then(|value| value.as_f64().or_else(|| value.as_str()?.parse().ok()))
+                else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                let mode = request
+                    .command
+                    .get(2)
+                    .and_then(Value::as_str)
+                    .unwrap_or("absolute");
+                if mode != "absolute" {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                }
+                self.seek_to(seconds, request_id)
             }
             "quit" => {
                 self.core.lock().expect("session core poisoned").generation += 1;
@@ -256,55 +298,86 @@ impl PlayerSession {
         let session = Arc::clone(self);
         let spec = self.sink.spec();
         tokio::task::spawn_blocking(move || {
-            let result = decode_audio_file(Path::new(&url), spec);
+            let result = load_media_file(Path::new(&url), spec, start);
             match result {
-                Ok(track) => session.finish_load(generation, track, start),
+                Ok(media) => session.finish_media_load(generation, media, start),
                 Err(error) => session.fail_load(generation, error.to_string()),
             }
         });
     }
 
-    fn finish_load(self: &Arc<Self>, generation: u64, track: crate::model::AudioTrack, start: f64) {
+    #[cfg(test)]
+    fn finish_load(self: &Arc<Self>, generation: u64, track: AudioTrack, start: f64) {
+        let media = LoadedMedia {
+            duration: track.duration,
+            title: track.title.clone(),
+            audio_track: Some(track),
+            video: None,
+        };
+        self.finish_media_load(generation, media, start);
+    }
+
+    fn finish_media_load(self: &Arc<Self>, generation: u64, media: LoadedMedia, start: f64) {
         if !self.is_current_generation(generation) {
             return;
         }
-        let initial = PlaybackControl::new(false, self.current_volume());
-        let playback = PlaybackShared::new(track, initial, 0.0);
-        if start > 0.0 {
-            let frames = (start * f64::from(playback.track.spec.sample_rate)) as u64;
-            playback
-                .clock
-                .advance_up_to(frames, playback.track.frame_count());
+        let mut playback = None;
+        let mut sink_handle = None;
+        if let Some(track) = media.audio_track {
+            let initial = PlaybackControl::new(false, self.current_volume());
+            let audio_playback = PlaybackShared::new(track, initial, 0.0);
+            if start > 0.0 {
+                audio_playback
+                    .clock
+                    .seek_to(start, audio_playback.track.frame_count());
+            }
+            let weak: Weak<PlayerSession> = Arc::downgrade(self);
+            let on_eof: Box<dyn Fn() + Send> = Box::new(move || {
+                if let Some(session) = weak.upgrade() {
+                    session.on_eof(generation);
+                }
+            });
+            match self.sink.start(audio_playback.clone(), on_eof) {
+                Ok(handle) => {
+                    sink_handle = Some(handle);
+                    playback = Some(audio_playback);
+                }
+                Err(error) => {
+                    self.fail_load(generation, error.to_string());
+                    return;
+                }
+            }
         }
-        let weak: Weak<PlayerSession> = Arc::downgrade(self);
-        let on_eof = Box::new(move || {
-            if let Some(session) = weak.upgrade() {
-                session.on_eof(generation);
-            }
-        });
-        let mut handle = match self.sink.start(playback.clone(), on_eof) {
-            Ok(handle) => handle,
-            Err(error) => {
-                self.fail_load(generation, error.to_string());
-                return;
-            }
-        };
+        let video = media.video;
+        let video_shared = video.as_ref().map(|handle| handle.shared());
         {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.generation != generation {
                 drop(core);
-                playback.request_stop();
-                handle.stop_and_join();
+                if let Some(playback) = &playback {
+                    playback.request_stop();
+                }
+                if let Some(handle) = sink_handle.as_mut() {
+                    handle.stop_and_join();
+                }
+                if let Some(video) = video {
+                    video.stop();
+                }
                 return;
             }
             core.pause = false;
             core.eof_reached = false;
-            core.duration = Some(playback.track.duration);
-            core.title = Some(playback.track.title.clone());
-            core.playback = Some(playback.clone());
-            core.sink_handle = Some(handle);
+            core.duration = Some(media.duration);
+            core.title = Some(media.title.clone());
+            core.playback = playback.clone();
+            core.sink_handle = sink_handle;
+            core.video = video;
             core.last_time_pos = None;
+            core.fallback_base = start;
+            core.fallback_started = Instant::now();
         }
+        self.window_link
+            .set_playback(video_shared, playback.clone(), start);
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
             "duration",
@@ -312,13 +385,16 @@ impl PlayerSession {
             "pause",
             "eof-reached",
             "media-title",
+            "video-params",
         ] {
             if let Some(value) = self.property_value(property) {
                 events.extend(self.observer_events(property, value));
             }
         }
         self.emit_events(events);
-        playback.mark_ready();
+        if let Some(playback) = playback {
+            playback.mark_ready();
+        }
     }
 
     fn fail_load(&self, generation: u64, error: String) {
@@ -376,23 +452,28 @@ impl PlayerSession {
     }
 
     fn stop_current_playback(&self) -> bool {
-        let (playback, mut handle) = {
+        let (playback, mut handle, video) = {
             let mut core = self.core.lock().expect("session core poisoned");
             let playback = core.playback.take();
             let handle = core.sink_handle.take();
+            let video = core.video.take();
             core.duration = None;
             core.title = None;
             core.eof_reached = false;
             core.last_time_pos = None;
-            (playback, handle)
+            (playback, handle, video)
         };
+        self.window_link.clear_playback();
         if let Some(playback) = &playback {
             playback.request_stop();
         }
         if let Some(handle) = handle.as_mut() {
             handle.stop_and_join();
         }
-        playback.is_some()
+        if let Some(video) = &video {
+            video.stop();
+        }
+        playback.is_some() || video.is_some()
     }
 
     fn property_value(&self, property: &str) -> Option<Value> {
@@ -405,7 +486,12 @@ impl PlayerSession {
             "time-pos" => core
                 .playback
                 .as_ref()
-                .map(|playback| serde_json::json!(playback.position_seconds())),
+                .map(|playback| serde_json::json!(playback.position_seconds()))
+                .or_else(|| {
+                    core.video
+                        .as_ref()
+                        .map(|_| serde_json::json!(fallback_position(&core)))
+                }),
             "duration" => core.duration.map(serde_json::Value::from),
             "pause" => Some(Value::Bool(core.pause)),
             "volume" => Some(serde_json::json!(core.volume)),
@@ -417,6 +503,17 @@ impl PlayerSession {
                 .title
                 .as_ref()
                 .map(|title| Value::String(title.clone())),
+            "video-params" => core.video.as_ref().map(|video| {
+                let params = video.shared().params();
+                serde_json::json!({
+                    "w": params.width,
+                    "h": params.height,
+                    "dw": params.width,
+                    "dh": params.height,
+                    "aspect": params.width as f64 / params.height.max(1) as f64,
+                    "fps": params.fps,
+                })
+            }),
             _ => None,
         }
     }
@@ -451,6 +548,47 @@ impl PlayerSession {
         }
     }
 
+    fn seek_to(&self, seconds: f64, request_id: Option<u64>) -> CommandOutcome {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return outcome(CommandResponse::invalid_parameter(request_id));
+        }
+        let (playback, video, has_media) = {
+            let core = self.core.lock().expect("session core poisoned");
+            (
+                core.playback.clone(),
+                core.video.clone(),
+                core.playback.is_some() || core.video.is_some(),
+            )
+        };
+        if !has_media {
+            return outcome(CommandResponse::success(None, request_id));
+        }
+        if let Some(playback) = &playback {
+            playback
+                .clock
+                .seek_to(seconds, playback.track.frame_count());
+        }
+        if let Some(video) = &video {
+            video.seek(seconds);
+        }
+        self.window_link.notify_seek(seconds);
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            core.eof_reached = false;
+            core.last_time_pos = Some(seconds);
+            core.fallback_base = seconds;
+            core.fallback_started = Instant::now();
+        }
+        let mut events = Vec::new();
+        events.extend(self.observer_events("eof-reached", Value::Bool(false)));
+        events.extend(self.observer_events("time-pos", serde_json::json!(seconds)));
+        CommandOutcome {
+            response: CommandResponse::success(None, request_id),
+            events,
+            shutdown: false,
+        }
+    }
+
     fn set_property(
         &self,
         property: &str,
@@ -461,6 +599,12 @@ impl PlayerSession {
             "pause" => value.as_bool().map(|pause| {
                 let playback = {
                     let mut core = self.core.lock().expect("session core poisoned");
+                    if pause && !core.pause {
+                        core.fallback_base = fallback_position(&core);
+                    }
+                    if !pause && core.pause {
+                        core.fallback_started = Instant::now();
+                    }
                     core.pause = pause;
                     core.playback.clone()
                 };
@@ -539,6 +683,68 @@ impl PlayerSession {
         let events = self.observer_events("time-pos", serde_json::json!(position));
         self.emit_events(events);
     }
+}
+
+fn fallback_position(core: &SessionCore) -> f64 {
+    let elapsed = if core.pause {
+        0.0
+    } else {
+        core.fallback_started.elapsed().as_secs_f64()
+    };
+    (core.fallback_base + elapsed).min(core.duration.unwrap_or(f64::MAX))
+}
+
+fn load_media_file(
+    path: &Path,
+    output_spec: crate::model::AudioSpec,
+    start: f64,
+) -> Result<LoadedMedia, crate::error::YtbError> {
+    let (has_audio, has_video) = probe_stream_types(path)?;
+    if !has_audio && !has_video {
+        return Err(crate::error::YtbError::InvalidInput(format!(
+            "音声ストリームと映像ストリームがありません: {}",
+            path.display()
+        )));
+    }
+    let audio_track = if has_audio {
+        Some(decode_audio_file(path, output_spec)?)
+    } else {
+        None
+    };
+    let video_probe = if has_video {
+        Some(probe_video_file(path)?)
+    } else {
+        None
+    };
+    let video = if has_video {
+        Some(Arc::new(VideoPlaybackHandle::start(path, start)?))
+    } else {
+        None
+    };
+    let audio_duration = audio_track
+        .as_ref()
+        .map(|track| track.duration)
+        .unwrap_or(0.0);
+    let video_duration = video_probe
+        .as_ref()
+        .map(|probe| probe.duration_seconds)
+        .unwrap_or(0.0);
+    let title = audio_track
+        .as_ref()
+        .map(|track| track.title.clone())
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    Ok(LoadedMedia {
+        audio_track,
+        video,
+        duration: audio_duration.max(video_duration),
+        title,
+    })
 }
 
 fn outcome(response: CommandResponse) -> CommandOutcome {

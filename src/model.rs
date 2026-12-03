@@ -115,6 +115,67 @@ impl PlaybackControl {
     }
 }
 
+/// PTS を付けた 8bit YUV420P 映像フレーム。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedYuv420Frame {
+    pub pts_seconds: f64,
+    pub frame: Yuv420Frame,
+}
+
+/// 映像ストリームの表示に必要な基本情報。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoParams {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+}
+
+impl VideoParams {
+    pub fn frame_interval(&self) -> f64 {
+        if self.fps.is_finite() && self.fps > 0.0 {
+            1.0 / self.fps
+        } else {
+            1.0 / 30.0
+        }
+    }
+}
+
+/// 音声マスタークロックに追いつくために選ばれた映像フレーム。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DueFrameSelection {
+    pub frame: TimedYuv420Frame,
+    pub dropped_before_present: usize,
+}
+
+/// 表示期限を過ぎたフレームだけを取り出し、表示しない古いフレームを落とす。
+/// まだ表示時刻に達していないフレームはキューへ残す。
+pub fn select_due_frame(
+    queue: &mut std::collections::VecDeque<TimedYuv420Frame>,
+    master_seconds: f64,
+    frame_interval: f64,
+) -> Option<DueFrameSelection> {
+    let tolerance = (frame_interval * 0.5).max(0.001);
+    if queue
+        .front()
+        .is_none_or(|frame| frame.pts_seconds > master_seconds + tolerance)
+    {
+        return None;
+    }
+    let mut selected = None;
+    let mut popped = 0_usize;
+    while let Some(frame) = queue.front() {
+        if frame.pts_seconds > master_seconds + tolerance {
+            break;
+        }
+        selected = queue.pop_front();
+        popped += 1;
+    }
+    selected.map(|frame| DueFrameSelection {
+        frame,
+        dropped_before_present: popped.saturating_sub(1),
+    })
+}
+
 /// RGBA8 の映像フレーム。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaFrame {

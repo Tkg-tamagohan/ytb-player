@@ -75,7 +75,7 @@ pub trait AudioSink: Send + Sync {
     fn start(
         &self,
         playback: Arc<PlaybackShared>,
-        on_eof: Box<dyn FnOnce() + Send>,
+        on_eof: Box<dyn Fn() + Send>,
     ) -> Result<AudioSinkHandle, YtbError>;
 }
 
@@ -119,15 +119,15 @@ impl AudioSink for NullAudioSink {
     fn start(
         &self,
         playback: Arc<PlaybackShared>,
-        on_eof: Box<dyn FnOnce() + Send>,
+        on_eof: Box<dyn Fn() + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
         let join = thread::spawn(move || run_null_sink(playback, on_eof));
         Ok(AudioSinkHandle { join: Some(join) })
     }
 }
 
-fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn FnOnce() + Send>) {
-    let mut on_eof = Some(on_eof);
+fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn() + Send>) {
+    let mut eof_notified = false;
     let mut last = Instant::now();
     let mut fractional_frames = 0.0;
     loop {
@@ -156,10 +156,12 @@ fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn FnOnce() + Send>
         let consumed = playback
             .clock
             .advance_up_to(frames, playback.track.frame_count());
-        if consumed >= playback.track.frame_count() {
-            if let Some(callback) = on_eof.take() {
-                callback();
-            }
+        if consumed < playback.track.frame_count() {
+            eof_notified = false;
+        }
+        if consumed >= playback.track.frame_count() && !eof_notified {
+            on_eof();
+            eof_notified = true;
         }
     }
 }
@@ -209,7 +211,7 @@ impl AudioSink for CpalAudioSink {
     fn start(
         &self,
         playback: Arc<PlaybackShared>,
-        on_eof: Box<dyn FnOnce() + Send>,
+        on_eof: Box<dyn Fn() + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
         let device = self.device.clone();
         let spec = self.spec;
@@ -239,7 +241,7 @@ fn run_cpal_sink(
     spec: AudioSpec,
     sample_format: OutputSampleFormat,
     playback: Arc<PlaybackShared>,
-    on_eof: Box<dyn FnOnce() + Send>,
+    on_eof: Box<dyn Fn() + Send>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
 ) {
     let config = cpal::StreamConfig {
@@ -285,21 +287,24 @@ fn build_cpal_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     playback: Arc<PlaybackShared>,
-    on_eof: Box<dyn FnOnce() + Send>,
+    on_eof: Box<dyn Fn() + Send>,
 ) -> Result<cpal::Stream, YtbError>
 where
     T: SizedSample + Sample + FromSample<f32>,
 {
-    let mut on_eof = Some(on_eof);
+    let mut eof_notified = false;
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let reached_eof = fill_output(data, &playback);
                 if reached_eof {
-                    if let Some(callback) = on_eof.take() {
-                        callback();
+                    if !eof_notified {
+                        on_eof();
+                        eof_notified = true;
                     }
+                } else {
+                    eof_notified = false;
                 }
             },
             move |error| {

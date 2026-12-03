@@ -1,4 +1,9 @@
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ffmpeg::format::Pixel;
 use ffmpeg::media::Type;
@@ -6,7 +11,10 @@ use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 
 use crate::error::YtbError;
-use crate::model::Yuv420Frame;
+use crate::model::{select_due_frame, TimedYuv420Frame, VideoParams, Yuv420Frame};
+
+const VIDEO_QUEUE_CAPACITY: usize = 8;
+const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 
 /// 入力ファイルから最初の映像フレームを YUV420P として取り出す。
 /// Phase 0 では生成テスト映像で使う 8bit YUV420P だけを対象にする。
@@ -57,6 +65,10 @@ fn frame_from_video(frame: &Video) -> Result<Yuv420Frame, YtbError> {
             frame.format()
         )));
     }
+    copy_yuv420_frame(frame)
+}
+
+fn copy_yuv420_frame(frame: &Video) -> Result<Yuv420Frame, YtbError> {
     let width = frame.width();
     let height = frame.height();
     let result = Yuv420Frame {
@@ -82,9 +94,357 @@ fn copy_plane(frame: &Video, plane: usize, width: u32, height: u32) -> Vec<u8> {
     output
 }
 
+/// 映像ストリームの基本情報。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoStreamProbe {
+    pub params: VideoParams,
+    pub duration_seconds: f64,
+}
+
+/// 映像ストリームの寸法、fps、長さを調べる。
+pub fn probe_video_file(path: &Path) -> Result<VideoStreamProbe, YtbError> {
+    ffmpeg::init()?;
+    let ictx = ffmpeg::format::input(path)?;
+    let input = ictx
+        .streams()
+        .best(Type::Video)
+        .ok_or(ffmpeg::Error::StreamNotFound)?;
+    let stream_duration = input.duration();
+    let time_base = input.time_base();
+    let rate = input.avg_frame_rate();
+    let fallback_rate = input.rate();
+    let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
+    let decoder = context_decoder.decoder().video()?;
+    let fps =
+        rational_seconds_per_frame(rate).or_else(|| rational_seconds_per_frame(fallback_rate));
+    let duration = if ictx.duration() > 0 {
+        ictx.duration() as f64 / AV_TIME_BASE_SECONDS
+    } else if stream_duration > 0 {
+        stream_duration as f64 * f64::from(time_base)
+    } else {
+        0.0
+    };
+    Ok(VideoStreamProbe {
+        params: VideoParams {
+            width: decoder.width(),
+            height: decoder.height(),
+            fps: fps.unwrap_or(30.0),
+        },
+        duration_seconds: duration,
+    })
+}
+
+fn rational_seconds_per_frame(rate: ffmpeg::Rational) -> Option<f64> {
+    if rate.denominator() == 0 || rate.numerator() <= 0 {
+        return None;
+    }
+    let fps = f64::from(rate.numerator()) / f64::from(rate.denominator());
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+/// decode 済み映像フレームの有界キューと EOF 状態。
+pub struct VideoPlaybackShared {
+    queue: Mutex<VecDeque<TimedYuv420Frame>>,
+    params: VideoParams,
+    eof_reached: AtomicBool,
+    dropped_frames: AtomicU64,
+    error: Mutex<Option<String>>,
+}
+
+impl VideoPlaybackShared {
+    fn new(params: VideoParams) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            params,
+            eof_reached: AtomicBool::new(false),
+            dropped_frames: AtomicU64::new(0),
+            error: Mutex::new(None),
+        }
+    }
+
+    pub fn params(&self) -> VideoParams {
+        self.params
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.queue.lock().expect("video queue poisoned").len()
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof_reached.load(Ordering::Acquire)
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Acquire)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().expect("video error poisoned").clone()
+    }
+
+    /// 音声マスタークロックに追いついた最新フレームを取り出す。
+    /// 表示できなかった古いフレーム数を dropped_frames へ加算する。
+    pub fn take_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
+        let selection = {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            select_due_frame(&mut queue, master_seconds, self.params.frame_interval())
+        }?;
+        if selection.dropped_before_present > 0 {
+            self.dropped_frames
+                .fetch_add(selection.dropped_before_present as u64, Ordering::AcqRel);
+        }
+        Some(selection.frame)
+    }
+
+    fn push_frame(&self, frame: TimedYuv420Frame) {
+        self.queue
+            .lock()
+            .expect("video queue poisoned")
+            .push_back(frame);
+    }
+
+    fn clear(&self) {
+        self.queue.lock().expect("video queue poisoned").clear();
+        self.eof_reached.store(false, Ordering::Release);
+        *self.error.lock().expect("video error poisoned") = None;
+    }
+
+    fn set_eof(&self) {
+        self.eof_reached.store(true, Ordering::Release);
+    }
+
+    fn set_error(&self, error: String) {
+        *self.error.lock().expect("video error poisoned") = Some(error);
+    }
+}
+
+struct DecodeTask {
+    cancel: Arc<AtomicBool>,
+    join: JoinHandle<()>,
+}
+
+/// シークに対応する映像 decode スレッドのハンドル。
+/// Phase 2 ではシーク時に decode を停止し、目標位置から decode を再開する。
+pub struct VideoPlaybackHandle {
+    path: PathBuf,
+    shared: Arc<VideoPlaybackShared>,
+    task: Mutex<Option<DecodeTask>>,
+}
+
+impl VideoPlaybackHandle {
+    pub fn start(path: &Path, start_seconds: f64) -> Result<Self, YtbError> {
+        let probe = probe_video_file(path)?;
+        let handle = Self {
+            path: path.to_path_buf(),
+            shared: Arc::new(VideoPlaybackShared::new(probe.params)),
+            task: Mutex::new(None),
+        };
+        handle.spawn_decoder(start_seconds);
+        Ok(handle)
+    }
+
+    pub fn shared(&self) -> Arc<VideoPlaybackShared> {
+        Arc::clone(&self.shared)
+    }
+
+    pub fn seek(&self, seconds: f64) {
+        self.stop_task();
+        self.shared.clear();
+        self.spawn_decoder(seconds);
+    }
+
+    pub fn stop(&self) {
+        self.stop_task();
+    }
+
+    fn spawn_decoder(&self, start_seconds: f64) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let join = thread::spawn({
+            let path = self.path.clone();
+            let shared = Arc::clone(&self.shared);
+            let cancel = Arc::clone(&cancel);
+            move || run_video_decoder(path, start_seconds, shared, cancel)
+        });
+        *self.task.lock().expect("video task poisoned") = Some(DecodeTask { cancel, join });
+    }
+
+    fn stop_task(&self) {
+        let task = self.task.lock().expect("video task poisoned").take();
+        if let Some(task) = task {
+            task.cancel.store(true, Ordering::Release);
+            let _ = task.join.join();
+        }
+    }
+}
+
+impl Drop for VideoPlaybackHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_video_decoder(
+    path: PathBuf,
+    start_seconds: f64,
+    shared: Arc<VideoPlaybackShared>,
+    cancel: Arc<AtomicBool>,
+) {
+    if let Err(error) = decode_video_stream(&path, start_seconds, &shared, &cancel) {
+        if !cancel.load(Ordering::Acquire) {
+            shared.set_error(error.to_string());
+        }
+    }
+}
+
+fn decode_video_stream(
+    path: &Path,
+    start_seconds: f64,
+    shared: &Arc<VideoPlaybackShared>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), YtbError> {
+    ffmpeg::init()?;
+    let mut ictx = ffmpeg::format::input(path)?;
+    let input = ictx
+        .streams()
+        .best(Type::Video)
+        .ok_or(ffmpeg::Error::StreamNotFound)?;
+    let video_stream_index = input.index();
+    let time_base = input.time_base();
+    let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
+    let mut decoder = context_decoder.decoder().video()?;
+    if start_seconds > 0.0 {
+        let timestamp = (start_seconds * AV_TIME_BASE_SECONDS) as i64;
+        ictx.seek(timestamp, ..)?;
+        decoder.flush();
+    }
+
+    let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
+    for (stream, packet) in ictx.packets() {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if stream.index() != video_stream_index {
+            continue;
+        }
+        decoder.send_packet(&packet)?;
+        drain_video_frames(
+            &mut decoder,
+            time_base,
+            start_seconds,
+            shared,
+            cancel,
+            &mut scaler_state,
+        )?;
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    decoder.send_eof()?;
+    drain_video_frames(
+        &mut decoder,
+        time_base,
+        start_seconds,
+        shared,
+        cancel,
+        &mut scaler_state,
+    )?;
+    if !cancel.load(Ordering::Acquire) {
+        shared.set_eof();
+    }
+    Ok(())
+}
+
+fn drain_video_frames(
+    decoder: &mut ffmpeg::decoder::Video,
+    time_base: ffmpeg::Rational,
+    start_seconds: f64,
+    shared: &Arc<VideoPlaybackShared>,
+    cancel: &Arc<AtomicBool>,
+    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+) -> Result<(), YtbError> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut decoded = Video::empty();
+        match decoder.receive_frame(&mut decoded) {
+            Ok(()) => {
+                let pts_seconds = decoded
+                    .timestamp()
+                    .or_else(|| decoded.pts())
+                    .map(|pts| pts as f64 * f64::from(time_base));
+                let Some(pts_seconds) = pts_seconds else {
+                    continue;
+                };
+                let frame_duration = if decoded.duration() > 0 {
+                    decoded.duration() as f64 * f64::from(time_base)
+                } else {
+                    shared.params().frame_interval()
+                };
+                if pts_seconds + frame_duration < start_seconds {
+                    continue;
+                }
+                let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
+                if !wait_for_queue_space(shared, cancel) {
+                    return Ok(());
+                }
+                shared.push_frame(TimedYuv420Frame {
+                    pts_seconds,
+                    frame: yuv,
+                });
+            }
+            Err(ffmpeg::Error::Eof) => return Ok(()),
+            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
+                return Ok(())
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn convert_frame_to_yuv420(
+    frame: &Video,
+    scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+) -> Result<Yuv420Frame, YtbError> {
+    if frame.format() == Pixel::YUV420P {
+        return copy_yuv420_frame(frame);
+    }
+    let key = (frame.format(), frame.width(), frame.height());
+    if scaler_state
+        .as_ref()
+        .is_none_or(|(format, width, height, _)| (*format, *width, *height) != key)
+    {
+        let scaler = ffmpeg::software::converter(
+            (frame.width(), frame.height()),
+            frame.format(),
+            Pixel::YUV420P,
+        )?;
+        *scaler_state = Some((frame.format(), frame.width(), frame.height(), scaler));
+    }
+    let (_, _, _, scaler) = scaler_state
+        .as_mut()
+        .expect("scaler は直前に初期化されていること");
+    let mut converted = Video::empty();
+    scaler.run(frame, &mut converted)?;
+    copy_yuv420_frame(&converted)
+}
+
+fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        if shared.queue_len() < VIDEO_QUEUE_CAPACITY {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::select_due_frame;
 
     #[test]
     fn copy_plane_removes_stride_padding() {
@@ -96,5 +456,42 @@ mod tests {
         padded[stride..stride + 4].copy_from_slice(&[5, 6, 7, 8]);
         frame.data_mut(0)[..padded.len()].copy_from_slice(&padded);
         assert_eq!(copy_plane(&frame, 0, 4, 2), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn due_frame_selection_drops_only_undisplayed_old_frames() {
+        let make = |pts_seconds| TimedYuv420Frame {
+            pts_seconds,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![128; 1],
+                v: vec![128; 1],
+            },
+        };
+        let mut queue = VecDeque::from([make(0.0), make(0.1), make(0.2), make(1.0)]);
+        let selected = select_due_frame(&mut queue, 0.21, 0.1).expect("due frame");
+        assert_eq!(selected.frame.pts_seconds, 0.2);
+        assert_eq!(selected.dropped_before_present, 2);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.front().unwrap().pts_seconds, 1.0);
+    }
+
+    #[test]
+    fn due_frame_selection_keeps_future_frame() {
+        let make = |pts_seconds| TimedYuv420Frame {
+            pts_seconds,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![128; 1],
+                v: vec![128; 1],
+            },
+        };
+        let mut queue = VecDeque::from([make(1.0)]);
+        assert!(select_due_frame(&mut queue, 0.2, 0.1).is_none());
+        assert_eq!(queue.len(), 1);
     }
 }
