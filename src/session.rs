@@ -318,6 +318,7 @@ impl PlayerSession {
             }
         }
         self.emit_events(events);
+        playback.mark_ready();
     }
 
     fn fail_load(&self, generation: u64, error: String) {

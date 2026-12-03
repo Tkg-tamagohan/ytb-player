@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,6 +16,7 @@ pub struct PlaybackShared {
     pub track: AudioTrack,
     pub clock: AudioClock,
     control: Mutex<PlaybackControl>,
+    ready: AtomicBool,
 }
 
 impl PlaybackShared {
@@ -24,7 +26,16 @@ impl PlaybackShared {
             track,
             clock: AudioClock::new(spec, start_seconds),
             control: Mutex::new(control),
+            ready: AtomicBool::new(false),
         })
+    }
+
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     pub fn control(&self) -> PlaybackControl {
@@ -124,6 +135,9 @@ fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn FnOnce() + Send>
         let control = playback.control();
         if control.stop {
             return;
+        }
+        if !playback.is_ready() {
+            continue;
         }
         let elapsed = last.elapsed();
         if elapsed < Duration::from_millis(5) {
@@ -304,6 +318,9 @@ where
     for sample in data.iter_mut() {
         *sample = T::from_sample(0.0_f32);
     }
+    if !playback.is_ready() {
+        return false;
+    }
     if control.paused {
         return playback.is_eof();
     }
@@ -380,6 +397,7 @@ mod tests {
     #[test]
     fn fill_output_advances_clock_and_reports_eof() {
         let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
         let mut data = [0.0_f32; 8];
         assert!(fill_output(&mut data, &playback));
         assert_eq!(playback.clock.consumed_frames(), 4);
@@ -389,6 +407,7 @@ mod tests {
     #[test]
     fn fill_output_does_not_advance_while_paused() {
         let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(true, 100.0), 0.0);
+        playback.mark_ready();
         let mut data = [1.0_f32; 8];
         assert!(!fill_output(&mut data, &playback));
         assert_eq!(playback.clock.consumed_frames(), 0);
