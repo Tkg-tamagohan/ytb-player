@@ -14,7 +14,28 @@
 
 ## 開発状況
 
-初期骨格を整備した段階です。Phase 0 では mpv 互換マトリクス初版、FFmpeg 9.1 系 `lgpl-shared` の固定取得、LGPL 構成検査、wgpu オフスクリーン描画、Ubuntu と Windows の CI を整えます。
+Phase 0 では mpv 互換マトリクス初版、FFmpeg 9.1 系 `lgpl-shared` の固定取得、LGPL 構成検査、wgpu オフスクリーン描画、Ubuntu と Windows の CI を整えます。
+
+## ローカル検証
+
+FFmpeg の固定成果物は次のコマンドで取得して検査できます。
+
+```bash
+python scripts/download_ffmpeg.py
+```
+
+Windows で Rust ビルドを行う場合は Visual Studio Build Tools の MSVC 環境を有効化し、`FFMPEG_DIR` に `.ffmpeg-cache/windows/ffmpeg` を設定してください。
+bindgen が参照する `libclang.dll` も必要です。
+Linux では `FFMPEG_DIR` と `LD_LIBRARY_PATH` に `.ffmpeg-cache/linux/ffmpeg` 配下のパスを設定してください。
+
+検証は次のコマンドで行います。
+
+```bash
+python scripts/check_consistency.py
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+```
 
 ## ライセンス
 

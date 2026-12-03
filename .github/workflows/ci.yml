@@ -21,18 +21,62 @@ jobs:
       - run: python3 -m py_compile scripts/*.py
       - run: python3 scripts/check_consistency.py
 
+  ffmpeg-lgpl:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and inspect pinned FFmpeg
+        shell: bash
+        run: python scripts/download_ffmpeg.py
+
   rust:
     strategy:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
       - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev libvulkan1 mesa-vulkan-drivers
+      - name: Install LLVM on Windows when missing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) {
+            choco install llvm --yes --no-progress
+          }
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Download and inspect pinned FFmpeg
+        shell: bash
+        run: python scripts/download_ffmpeg.py
+      - name: Configure Linux FFmpeg environment
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "FFMPEG_DIR=$PWD/.ffmpeg-cache/linux/ffmpeg" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/.ffmpeg-cache/linux/ffmpeg/lib" >> "$GITHUB_ENV"
+          echo "$PWD/.ffmpeg-cache/linux/ffmpeg/bin" >> "$GITHUB_PATH"
+      - name: Configure Windows FFmpeg environment
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          win_root="$(cygpath -w "$PWD/.ffmpeg-cache/windows/ffmpeg")"
+          echo "FFMPEG_DIR=$win_root" >> "$GITHUB_ENV"
+          echo "$(cygpath -w "$PWD/.ffmpeg-cache/windows/ffmpeg/bin")" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
