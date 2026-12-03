@@ -520,7 +520,8 @@ where
     })
     .await;
     assert!(clamped <= duration + 0.001);
-    wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    assert_eq!(end_file["reason"], "eof");
     send_command(
         &mut writer,
         json!({"command":["get_property","eof-reached"],"request_id":22}),
@@ -549,7 +550,8 @@ where
         wait_response_collecting(&mut reader, &mut events, 24).await["error"],
         "success"
     );
-    wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    assert_eq!(end_file["reason"], "eof");
     send_command(
         &mut writer,
         json!({"command":["get_property","eof-reached"],"request_id":25}),
@@ -586,7 +588,8 @@ where
     let first = wait_time_pos_event(&mut reader, &mut events, |_| true).await;
     let second = wait_time_pos_event(&mut reader, &mut events, |position| position > first).await;
     assert!(second > first, "first={first}, second={second}");
-    wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    assert_eq!(end_file["reason"], "eof");
     send_command(
         &mut writer,
         json!({"command":["get_property","eof-reached"],"request_id":31}),
@@ -603,6 +606,43 @@ where
     .await;
     assert_eq!(
         wait_response_collecting(&mut reader, &mut events, 32).await["data"],
+        true
+    );
+
+    send_command(
+        &mut writer,
+        json!({"command":["get_property","duration"],"request_id":33}),
+    )
+    .await;
+    let response = wait_response_collecting(&mut reader, &mut events, 33).await;
+    let video_duration = response["data"].as_f64().unwrap();
+    send_command(
+        &mut writer,
+        json!({"command":["seek",video_duration - 0.001,"absolute"],"request_id":34}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 34).await["error"],
+        "success"
+    );
+    send_command(
+        &mut writer,
+        json!({"command":["set_property","pause",false],"request_id":35}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 35).await["error"],
+        "success"
+    );
+    let end_file = wait_event_collecting(&mut reader, &mut events, "end-file").await;
+    assert_eq!(end_file["reason"], "eof");
+    send_command(
+        &mut writer,
+        json!({"command":["get_property","eof-reached"],"request_id":36}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 36).await["data"],
         true
     );
 

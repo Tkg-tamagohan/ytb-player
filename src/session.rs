@@ -68,6 +68,8 @@ struct SessionCore {
     last_time_pos: Option<f64>,
     fallback_base: f64,
     fallback_started: Instant,
+    seek_seq: u64,
+    seek_in_progress: bool,
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -109,6 +111,8 @@ impl PlayerSession {
                 last_time_pos: None,
                 fallback_base: 0.0,
                 fallback_started: Instant::now(),
+                seek_seq: 0,
+                seek_in_progress: false,
             }),
             event_tx,
             shutdown_tx,
@@ -234,8 +238,7 @@ impl PlayerSession {
                 self.seek_to(seconds, request_id)
             }
             "quit" => {
-                self.core.lock().expect("session core poisoned").generation += 1;
-                self.stop_current_playback();
+                self.stop_current_playback(true);
                 CommandOutcome {
                     response: CommandResponse::success(None, request_id),
                     events: Vec::new(),
@@ -283,12 +286,7 @@ impl PlayerSession {
                 }
             }
         }
-        let generation = {
-            let mut core = self.core.lock().expect("session core poisoned");
-            core.generation += 1;
-            core.generation
-        };
-        let had_file = self.stop_current_playback();
+        let (had_file, generation) = self.stop_current_playback(true);
         if had_file {
             self.emit_events(vec![SessionEvent::Broadcast(end_file_event("stop"))]);
         }
@@ -320,6 +318,10 @@ impl PlayerSession {
     }
 
     fn finish_media_load(self: &Arc<Self>, generation: u64, media: LoadedMedia, start: f64) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
         if !self.is_current_generation(generation) {
             return;
         }
@@ -334,9 +336,9 @@ impl PlayerSession {
                     .seek_to(start, audio_playback.track.frame_count());
             }
             let weak: Weak<PlayerSession> = Arc::downgrade(self);
-            let on_eof: Box<dyn Fn() + Send> = Box::new(move || {
+            let on_eof: Box<dyn Fn(u64) + Send> = Box::new(move |eof_epoch| {
                 if let Some(session) = weak.upgrade() {
-                    session.on_eof(generation);
+                    session.on_eof(generation, Some(eof_epoch));
                 }
             });
             match self.sink.start(audio_playback.clone(), on_eof) {
@@ -412,35 +414,52 @@ impl PlayerSession {
         self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
     }
 
-    fn on_eof(&self, generation: u64) {
+    fn on_eof(&self, generation: u64, audio_epoch: Option<u64>) {
         if !self.is_current_generation(generation) {
             return;
         }
-        let (playback, position) = {
+        let (playback, position, seek_seq) = {
             let core = self.core.lock().expect("session core poisoned");
-            if core.eof_reached {
+            if core.eof_reached || core.seek_in_progress {
                 return;
             }
             let playback = core.playback.clone();
+            if let (Some(playback), Some(epoch)) = (&playback, audio_epoch) {
+                if playback.seek_epoch() != epoch || !playback.is_eof() {
+                    return;
+                }
+            }
             let position = if let Some(playback) = &playback {
+                if !playback.is_eof() {
+                    return;
+                }
                 playback.position_seconds()
             } else if core.video.is_some() {
+                if !video_eof_reached(&core) {
+                    return;
+                }
                 fallback_position(&core)
             } else {
                 return;
             };
-            (playback, position)
+            (playback, position, core.seek_seq)
         };
-        if self.keep_open {
-            if let Some(playback) = &playback {
-                playback.set_paused(true);
-            }
-            self.window_link.set_paused(true);
-        }
         let mut events = Vec::new();
         {
             let mut core = self.core.lock().expect("session core poisoned");
-            if core.generation != generation {
+            if core.generation != generation
+                || core.eof_reached
+                || core.seek_in_progress
+                || core.seek_seq != seek_seq
+            {
+                return;
+            }
+            if let (Some(playback), Some(epoch)) = (&playback, audio_epoch) {
+                if playback.seek_epoch() != epoch || !playback.is_eof() {
+                    return;
+                }
+            }
+            if playback.is_none() && !video_eof_reached(&core) {
                 return;
             }
             core.eof_reached = true;
@@ -450,6 +469,12 @@ impl PlayerSession {
                 core.fallback_started = Instant::now();
             }
             core.last_time_pos = Some(position);
+        }
+        if self.keep_open {
+            if let Some(playback) = &playback {
+                playback.set_paused(true);
+            }
+            self.window_link.set_paused(true);
         }
         if let Some(value) = self.property_value("eof-reached") {
             events.extend(self.observer_events("eof-reached", value));
@@ -474,13 +499,16 @@ impl PlayerSession {
         self.core.lock().expect("session core poisoned").volume
     }
 
-    fn stop_current_playback(&self) -> bool {
+    fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
         let _operation = self
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let (playback, mut handle, video) = {
+        let (playback, mut handle, video, generation) = {
             let mut core = self.core.lock().expect("session core poisoned");
+            if advance_generation {
+                core.generation += 1;
+            }
             let playback = core.playback.take();
             let handle = core.sink_handle.take();
             let video = core.video.take();
@@ -488,9 +516,10 @@ impl PlayerSession {
             core.title = None;
             core.eof_reached = false;
             core.last_time_pos = None;
-            (playback, handle, video)
+            core.seek_in_progress = false;
+            (playback, handle, video, core.generation)
         };
-        self.window_link.clear_playback();
+        self.window_link.clear_playback(generation);
         if let Some(playback) = &playback {
             playback.request_stop();
         }
@@ -500,7 +529,7 @@ impl PlayerSession {
         if let Some(video) = &video {
             video.stop();
         }
-        playback.is_some() || video.is_some()
+        (playback.is_some() || video.is_some(), generation)
     }
 
     fn property_value(&self, property: &str) -> Option<Value> {
@@ -600,9 +629,13 @@ impl PlayerSession {
         let target = duration
             .filter(|duration| duration.is_finite() && *duration > 0.0)
             .map_or(seconds, |duration| seconds.min(duration));
-        if let Some(playback) = &playback {
-            playback.clock.seek_to(target, playback.track.frame_count());
-            playback.reset_eof_notification();
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            core.seek_seq = core.seek_seq.wrapping_add(1);
+            core.seek_in_progress = true;
+            if let Some(playback) = &playback {
+                playback.begin_seek();
+            }
         }
         if let Some(video) = &video {
             video.seek(target);
@@ -610,12 +643,20 @@ impl PlayerSession {
         {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.generation != generation {
+                core.seek_in_progress = false;
+                if let Some(playback) = &playback {
+                    playback.finish_seek(target);
+                }
                 return outcome(CommandResponse::success(None, request_id));
             }
             core.eof_reached = false;
             core.last_time_pos = Some(target);
             core.fallback_base = target;
             core.fallback_started = Instant::now();
+            core.seek_in_progress = false;
+        }
+        if let Some(playback) = &playback {
+            playback.finish_seek(target);
         }
         self.window_link.notify_seek(target, generation);
         let mut events = Vec::new();
@@ -715,11 +756,7 @@ impl PlayerSession {
             } else {
                 return;
             };
-            let video_eof = core.playback.is_none()
-                && core.video.is_some()
-                && core
-                    .duration
-                    .is_some_and(|duration| position + 0.005 >= duration);
+            let video_eof = core.playback.is_none() && video_eof_reached(&core);
             if video_eof && !core.eof_reached {
                 video_eof_generation = Some(core.generation);
             }
@@ -736,8 +773,23 @@ impl PlayerSession {
         let events = self.observer_events("time-pos", serde_json::json!(position));
         self.emit_events(events);
         if let Some(generation) = video_eof_generation {
-            self.on_eof(generation);
+            self.on_eof(generation, None);
         }
+    }
+}
+
+fn video_eof_reached(core: &SessionCore) -> bool {
+    if core.pause {
+        return false;
+    }
+    let Some(video) = core.video.as_ref() else {
+        return false;
+    };
+    match core.duration {
+        Some(duration) if duration.is_finite() && duration > 0.0 => {
+            fallback_position(core) >= duration
+        }
+        _ => video.shared().is_eof() && video.shared().queue_len() == 0,
     }
 }
 
@@ -747,7 +799,11 @@ fn fallback_position(core: &SessionCore) -> f64 {
     } else {
         core.fallback_started.elapsed().as_secs_f64()
     };
-    (core.fallback_base + elapsed).min(core.duration.unwrap_or(f64::MAX))
+    let position = core.fallback_base + elapsed;
+    match core.duration {
+        Some(duration) if duration.is_finite() && duration > 0.0 => position.min(duration),
+        _ => position,
+    }
 }
 
 fn load_media_file(
@@ -895,6 +951,6 @@ mod tests {
             .expect("time-pos が取得できること");
         assert!((0.09..0.14).contains(&position), "position={position}");
         assert!(position < 0.15, "position={position}");
-        session.stop_current_playback();
+        session.stop_current_playback(false);
     }
 }

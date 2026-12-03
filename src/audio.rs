@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,6 +18,8 @@ pub struct PlaybackShared {
     control: Mutex<PlaybackControl>,
     ready: AtomicBool,
     eof_notified: AtomicBool,
+    seek_epoch: AtomicU64,
+    seek_in_progress: AtomicBool,
 }
 
 impl PlaybackShared {
@@ -29,6 +31,8 @@ impl PlaybackShared {
             control: Mutex::new(control),
             ready: AtomicBool::new(false),
             eof_notified: AtomicBool::new(false),
+            seek_epoch: AtomicU64::new(0),
+            seek_in_progress: AtomicBool::new(false),
         })
     }
 
@@ -70,14 +74,30 @@ impl PlaybackShared {
         self.clock.consumed_frames() >= self.track.frame_count()
     }
 
-    pub fn reset_eof_notification(&self) {
-        self.eof_notified.store(false, Ordering::Release);
+    pub fn begin_seek(&self) {
+        self.seek_in_progress.store(true, Ordering::Release);
+        self.seek_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub fn claim_eof_notification(&self) -> bool {
+    pub fn finish_seek(&self, seconds: f64) {
+        self.clock.seek_to(seconds, self.track.frame_count());
+        self.eof_notified.store(false, Ordering::Release);
+        self.seek_in_progress.store(false, Ordering::Release);
+    }
+
+    pub fn seek_epoch(&self) -> u64 {
+        self.seek_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn claim_eof_notification(&self) -> Option<u64> {
+        if self.seek_in_progress.load(Ordering::Acquire) {
+            return None;
+        }
+        let epoch = self.seek_epoch();
         self.eof_notified
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .ok()
+            .map(|_| epoch)
     }
 }
 
@@ -87,7 +107,7 @@ pub trait AudioSink: Send + Sync {
     fn start(
         &self,
         playback: Arc<PlaybackShared>,
-        on_eof: Box<dyn Fn() + Send>,
+        on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError>;
 }
 
@@ -131,14 +151,14 @@ impl AudioSink for NullAudioSink {
     fn start(
         &self,
         playback: Arc<PlaybackShared>,
-        on_eof: Box<dyn Fn() + Send>,
+        on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
         let join = thread::spawn(move || run_null_sink(playback, on_eof));
         Ok(AudioSinkHandle { join: Some(join) })
     }
 }
 
-fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn() + Send>) {
+fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn(u64) + Send>) {
     let mut last = Instant::now();
     let mut fractional_frames = 0.0;
     loop {
@@ -167,8 +187,10 @@ fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn() + Send>) {
         let consumed = playback
             .clock
             .advance_up_to(frames, playback.track.frame_count());
-        if consumed >= playback.track.frame_count() && playback.claim_eof_notification() {
-            on_eof();
+        if consumed >= playback.track.frame_count() {
+            if let Some(epoch) = playback.claim_eof_notification() {
+                on_eof(epoch);
+            }
         }
     }
 }
@@ -218,7 +240,7 @@ impl AudioSink for CpalAudioSink {
     fn start(
         &self,
         playback: Arc<PlaybackShared>,
-        on_eof: Box<dyn Fn() + Send>,
+        on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
         let device = self.device.clone();
         let spec = self.spec;
@@ -248,7 +270,7 @@ fn run_cpal_sink(
     spec: AudioSpec,
     sample_format: OutputSampleFormat,
     playback: Arc<PlaybackShared>,
-    on_eof: Box<dyn Fn() + Send>,
+    on_eof: Box<dyn Fn(u64) + Send>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
 ) {
     let config = cpal::StreamConfig {
@@ -294,7 +316,7 @@ fn build_cpal_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     playback: Arc<PlaybackShared>,
-    on_eof: Box<dyn Fn() + Send>,
+    on_eof: Box<dyn Fn(u64) + Send>,
 ) -> Result<cpal::Stream, YtbError>
 where
     T: SizedSample + Sample + FromSample<f32>,
@@ -304,8 +326,10 @@ where
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let reached_eof = fill_output(data, &playback);
-                if reached_eof && playback.claim_eof_notification() {
-                    on_eof();
+                if reached_eof {
+                    if let Some(epoch) = playback.claim_eof_notification() {
+                        on_eof(epoch);
+                    }
                 }
             },
             move |error| {
@@ -328,7 +352,7 @@ where
         return false;
     }
     if control.paused {
-        return playback.is_eof();
+        return false;
     }
     let channels = usize::from(playback.track.spec.channels);
     if channels == 0 {
@@ -418,6 +442,19 @@ mod tests {
         assert!(!fill_output(&mut data, &playback));
         assert_eq!(playback.clock.consumed_frames(), 0);
         assert!(data.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn fill_output_does_not_report_eof_while_paused() {
+        let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        playback
+            .clock
+            .seek_to(4.0 / 48_000.0, playback.track.frame_count());
+        playback.set_paused(true);
+        let mut data = [1.0_f32; 8];
+        assert!(!fill_output(&mut data, &playback));
+        assert!(playback.is_eof());
     }
 
     #[test]

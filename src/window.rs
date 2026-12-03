@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,22 +14,28 @@ use crate::ffmpeg::VideoPlaybackShared;
 use crate::model::TimedYuv420Frame;
 use crate::render::{GpuYuvRenderer, SurfaceDrawResult};
 
+struct WindowPlaybackState {
+    video: Option<Arc<VideoPlaybackShared>>,
+    audio: Option<Arc<PlaybackShared>>,
+    fallback_clock: Option<(Instant, f64, bool, f64)>,
+    generation: u64,
+}
+
 /// IPC セッションと winit イベントループの間で再生対象を受け渡す共有状態。
 pub struct WindowPlaybackLink {
-    video: Mutex<Option<Arc<VideoPlaybackShared>>>,
-    audio: Mutex<Option<Arc<PlaybackShared>>>,
-    fallback_clock: Mutex<Option<(Instant, f64, bool, f64)>>,
-    generation: AtomicU64,
+    state: Mutex<WindowPlaybackState>,
     shutdown: AtomicBool,
 }
 
 impl WindowPlaybackLink {
     pub fn new() -> Self {
         Self {
-            video: Mutex::new(None),
-            audio: Mutex::new(None),
-            fallback_clock: Mutex::new(None),
-            generation: AtomicU64::new(0),
+            state: Mutex::new(WindowPlaybackState {
+                video: None,
+                audio: None,
+                fallback_clock: None,
+                generation: 0,
+            }),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -42,25 +48,22 @@ impl WindowPlaybackLink {
         duration_seconds: f64,
         generation: u64,
     ) {
-        *self.video.lock().expect("window video link poisoned") = video;
-        *self.audio.lock().expect("window audio link poisoned") = audio;
-        let mut clock = self
-            .fallback_clock
-            .lock()
-            .expect("window fallback clock poisoned");
-        self.generation.store(generation, Ordering::Release);
-        *clock = Some((Instant::now(), start_seconds, false, duration_seconds));
+        let mut state = self.state.lock().expect("window playback state poisoned");
+        if generation < state.generation {
+            return;
+        }
+        state.generation = generation;
+        state.video = video;
+        state.audio = audio;
+        state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds));
     }
 
     pub fn notify_seek(&self, seconds: f64, generation: u64) {
-        let mut clock = self
-            .fallback_clock
-            .lock()
-            .expect("window fallback clock poisoned");
-        if self.generation.load(Ordering::Acquire) != generation {
+        let mut state = self.state.lock().expect("window playback state poisoned");
+        if generation != state.generation {
             return;
         }
-        if let Some((instant, base, _, duration)) = clock.as_mut() {
+        if let Some((instant, base, _, duration)) = state.fallback_clock.as_mut() {
             *instant = Instant::now();
             *base = clamp_media_seconds(seconds, *duration);
         }
@@ -68,9 +71,10 @@ impl WindowPlaybackLink {
 
     pub fn set_paused(&self, paused: bool) {
         if let Some((instant, base, current, duration)) = self
-            .fallback_clock
+            .state
             .lock()
-            .expect("window fallback clock poisoned")
+            .expect("window playback state poisoned")
+            .fallback_clock
             .as_mut()
         {
             if paused == *current {
@@ -86,9 +90,10 @@ impl WindowPlaybackLink {
     }
 
     pub fn fallback_seconds(&self) -> f64 {
-        self.fallback_clock
+        self.state
             .lock()
-            .expect("window fallback clock poisoned")
+            .expect("window playback state poisoned")
+            .fallback_clock
             .map(|(instant, base, paused, duration)| {
                 let position = if paused {
                     base
@@ -105,26 +110,18 @@ impl WindowPlaybackLink {
     ) -> (
         Option<Arc<VideoPlaybackShared>>,
         Option<Arc<PlaybackShared>>,
+        u64,
     ) {
-        (
-            self.video
-                .lock()
-                .expect("window video link poisoned")
-                .clone(),
-            self.audio
-                .lock()
-                .expect("window audio link poisoned")
-                .clone(),
-        )
+        let state = self.state.lock().expect("window playback state poisoned");
+        (state.video.clone(), state.audio.clone(), state.generation)
     }
 
-    pub fn clear_playback(&self) {
-        *self.video.lock().expect("window video link poisoned") = None;
-        *self.audio.lock().expect("window audio link poisoned") = None;
-        *self
-            .fallback_clock
-            .lock()
-            .expect("window fallback clock poisoned") = None;
+    pub fn clear_playback(&self, generation: u64) {
+        let mut state = self.state.lock().expect("window playback state poisoned");
+        state.generation = state.generation.max(generation);
+        state.video = None;
+        state.audio = None;
+        state.fallback_clock = None;
     }
 
     pub fn request_shutdown(&self) {
@@ -159,7 +156,8 @@ struct PlayerWindowApp {
     surface_config: Option<wgpu::SurfaceConfiguration>,
     renderer: Option<GpuYuvRenderer>,
     current_frame: Option<TimedYuv420Frame>,
-    current_video_key: Option<usize>,
+    current_generation: Option<u64>,
+    surface_cleared: bool,
     init_error: Option<String>,
 }
 
@@ -174,7 +172,8 @@ impl PlayerWindowApp {
             surface_config: None,
             renderer: None,
             current_frame: None,
-            current_video_key: None,
+            current_generation: None,
+            surface_cleared: false,
             init_error: None,
         }
     }
@@ -227,7 +226,8 @@ impl PlayerWindowApp {
             view_formats: vec![],
         };
         surface.configure(renderer.device(), &config);
-        let _ = renderer.clear_surface(&surface);
+        let cleared = renderer.clear_surface(&surface);
+        self.surface_cleared = matches!(cleared, SurfaceDrawResult::Presented);
         self.window = Some(window);
         self.instance = Some(instance);
         self.surface = Some(surface);
@@ -247,31 +247,54 @@ impl PlayerWindowApp {
         surface.configure(renderer.device(), config);
     }
 
-    fn redraw(&mut self) {
-        if self.link.is_shutdown() {
-            return;
+    fn handle_clear_result(&mut self, result: SurfaceDrawResult) {
+        match result {
+            SurfaceDrawResult::Presented => self.surface_cleared = true,
+            SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
+                self.surface_cleared = false;
+                self.reconfigure_surface();
+            }
+            SurfaceDrawResult::Skipped => self.surface_cleared = false,
+            SurfaceDrawResult::Failed(error) => {
+                self.surface_cleared = false;
+                tracing::warn!(%error, "surface の黒画面クリアに失敗");
+            }
         }
-        let (Some(renderer), Some(surface), Some(config)) = (
-            self.renderer.as_ref(),
-            self.surface.as_ref(),
-            self.surface_config.as_ref(),
-        ) else {
+    }
+
+    fn clear_surface_once(&mut self) {
+        let (Some(renderer), Some(surface)) = (self.renderer.as_ref(), self.surface.as_ref())
+        else {
             return;
         };
-        let (video, audio) = self.link.playback();
+        let result = renderer.clear_surface(surface);
+        self.handle_clear_result(result);
+    }
+
+    fn redraw(&mut self) {
+        if self.link.is_shutdown()
+            || self.renderer.is_none()
+            || self.surface.is_none()
+            || self.surface_config.is_none()
+        {
+            return;
+        }
+        let (video, audio, generation) = self.link.playback();
         let Some(video) = video else {
             let had_frame =
-                self.current_frame.take().is_some() || self.current_video_key.take().is_some();
+                self.current_frame.take().is_some() || self.current_generation.take().is_some();
             if had_frame {
-                let _ = renderer.clear_surface(surface);
+                self.surface_cleared = false;
+            }
+            if !self.surface_cleared {
+                self.clear_surface_once();
             }
             return;
         };
-        let video_key = Arc::as_ptr(&video) as usize;
-        if self.current_video_key != Some(video_key) {
-            self.current_video_key = Some(video_key);
+        if self.current_generation != Some(generation) {
+            self.current_generation = Some(generation);
             if self.current_frame.take().is_some() {
-                let _ = renderer.clear_surface(surface);
+                self.surface_cleared = false;
             }
         }
         if let Some(error) = video.error() {
@@ -285,10 +308,21 @@ impl PlayerWindowApp {
             self.current_frame = Some(frame);
         }
         let Some(frame) = self.current_frame.as_ref() else {
+            if !self.surface_cleared {
+                self.clear_surface_once();
+            }
+            return;
+        };
+        let (Some(renderer), Some(surface), Some(config)) = (
+            self.renderer.as_ref(),
+            self.surface.as_ref(),
+            self.surface_config.as_ref(),
+        ) else {
             return;
         };
         match renderer.render_to_surface(&frame.frame, surface, config) {
-            SurfaceDrawResult::Presented | SurfaceDrawResult::Skipped => {}
+            SurfaceDrawResult::Presented => self.surface_cleared = false,
+            SurfaceDrawResult::Skipped => {}
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => self.reconfigure_surface(),
             SurfaceDrawResult::Failed(error) => {
                 tracing::warn!(%error, "surface への映像描画に失敗");
@@ -334,9 +368,10 @@ impl ApplicationHandler for PlayerWindowApp {
                         config.width = size.width;
                         config.height = size.height;
                         surface.configure(renderer.device(), config);
-                        if self.current_frame.is_none() {
-                            let _ = renderer.clear_surface(surface);
-                        }
+                    }
+                    if self.current_frame.is_none() {
+                        self.surface_cleared = false;
+                        self.clear_surface_once();
                     }
                 }
             }
