@@ -76,12 +76,13 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
 
 fn run_windowed_player(options: PlayerOptions) -> i32 {
     let sink = ytb_player::audio::select_audio_sink();
-    let session = ytb_player::session::PlayerSession::new(
+    let session = ytb_player::session::PlayerSession::new_with_ytdl(
         sink,
         options.keep_open,
         options.volume,
         options.speed,
-        options.audio_device,
+        options.audio_device.clone(),
+        options.ytdl_options.clone(),
     );
     let window_link = session.window_link();
     let endpoint = options.ipc_server.clone();
