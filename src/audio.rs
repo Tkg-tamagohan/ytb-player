@@ -9,11 +9,14 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 
 use crate::clock::AudioClock;
 use crate::error::YtbError;
-use crate::model::{AudioSpec, AudioTrack, OutputSampleFormat, PlaybackControl};
+use crate::model::{
+    AudioSpec, AudioTrack, OutputSampleFormat, PlaybackControl, StreamingPcmBuffer,
+};
 
 /// 音声トラック、消費クロック、制御状態をまとめた再生単位。
 pub struct PlaybackShared {
     pub track: AudioTrack,
+    stream: Option<Arc<StreamingPcmBuffer>>,
     pub clock: AudioClock,
     control: Mutex<PlaybackControl>,
     ready: AtomicBool,
@@ -24,9 +27,28 @@ pub struct PlaybackShared {
 
 impl PlaybackShared {
     pub fn new(track: AudioTrack, control: PlaybackControl, start_seconds: f64) -> Arc<Self> {
+        Self::with_stream(track, control, start_seconds, None)
+    }
+
+    pub fn new_streaming(
+        track: AudioTrack,
+        control: PlaybackControl,
+        start_seconds: f64,
+        stream: Arc<StreamingPcmBuffer>,
+    ) -> Arc<Self> {
+        Self::with_stream(track, control, start_seconds, Some(stream))
+    }
+
+    fn with_stream(
+        track: AudioTrack,
+        control: PlaybackControl,
+        start_seconds: f64,
+        stream: Option<Arc<StreamingPcmBuffer>>,
+    ) -> Arc<Self> {
         let spec = track.spec;
         Arc::new(Self {
             track,
+            stream,
             clock: AudioClock::new(spec, start_seconds),
             control: Mutex::new(control),
             ready: AtomicBool::new(false),
@@ -70,7 +92,26 @@ impl PlaybackShared {
         self.clock.position_seconds(self.track.duration)
     }
 
+    pub fn total_frames(&self) -> u64 {
+        if self.stream.is_some() {
+            (self.track.duration * f64::from(self.track.spec.sample_rate)).round() as u64
+        } else {
+            self.track.frame_count()
+        }
+    }
+
+    pub fn streaming_buffer(&self) -> Option<Arc<StreamingPcmBuffer>> {
+        self.stream.as_ref().map(Arc::clone)
+    }
+
+    pub fn stream_error(&self) -> Option<String> {
+        self.stream.as_ref().and_then(|stream| stream.error())
+    }
+
     pub fn is_eof(&self) -> bool {
+        if let Some(stream) = &self.stream {
+            return stream.is_eof() && stream.buffered_frames() == 0;
+        }
         self.clock.consumed_frames() >= self.track.frame_count()
     }
 
@@ -80,7 +121,7 @@ impl PlaybackShared {
     }
 
     pub fn finish_seek(&self, seconds: f64) {
-        self.clock.seek_to(seconds, self.track.frame_count());
+        self.clock.seek_to(seconds, self.total_frames());
         self.eof_notified.store(false, Ordering::Release);
         self.seek_in_progress.store(false, Ordering::Release);
     }
@@ -184,10 +225,16 @@ fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn(u64) + Send>)
         if frames == 0 {
             continue;
         }
-        let consumed = playback
-            .clock
-            .advance_up_to(frames, playback.track.frame_count());
-        if consumed >= playback.track.frame_count() {
+        if let Some(stream) = playback.streaming_buffer() {
+            let requested = usize::try_from(frames).unwrap_or(usize::MAX);
+            let consumed = stream.discard_frames(requested as u64);
+            playback.clock.advance(consumed);
+        } else {
+            playback
+                .clock
+                .advance_up_to(frames, playback.total_frames());
+        }
+        if playback.is_eof() {
             if let Some(epoch) = playback.claim_eof_notification() {
                 on_eof(epoch);
             }
@@ -362,20 +409,32 @@ where
     if output_frames == 0 {
         return playback.is_eof();
     }
-    let start_frame = playback.clock.consumed_frames();
-    let total_frames = playback.track.frame_count();
-    let copy_frames = (total_frames.saturating_sub(start_frame) as usize).min(output_frames);
     let volume = (control.volume / 100.0) as f32;
-    for frame in 0..copy_frames {
-        let source_frame = (start_frame as usize) + frame;
-        for channel in 0..channels {
-            let source = playback.track.samples[source_frame * channels + channel] * volume;
-            data[frame * channels + channel] = T::from_sample(source);
+    let copy_frames = if let Some(stream) = playback.streaming_buffer() {
+        let copied = stream.pop_frames(output_frames, |index, source| {
+            data[index] = T::from_sample(source * volume);
+        });
+        if copied > 0 {
+            playback.clock.advance(copied as u64);
         }
-    }
-    if copy_frames > 0 {
-        playback.clock.advance(copy_frames as u64);
-    }
+        copied
+    } else {
+        let start_frame = playback.clock.consumed_frames();
+        let total_frames = playback.track.frame_count();
+        let copy_frames = (total_frames.saturating_sub(start_frame) as usize).min(output_frames);
+        for frame in 0..copy_frames {
+            let source_frame = (start_frame as usize) + frame;
+            for channel in 0..channels {
+                let source = playback.track.samples[source_frame * channels + channel] * volume;
+                data[frame * channels + channel] = T::from_sample(source);
+            }
+        }
+        if copy_frames > 0 {
+            playback.clock.advance(copy_frames as u64);
+        }
+        copy_frames
+    };
+    let _ = copy_frames;
     playback.is_eof()
 }
 

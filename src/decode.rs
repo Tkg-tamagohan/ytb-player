@@ -1,75 +1,58 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use ffmpeg::format::sample::{Sample, Type as SampleType};
 use ffmpeg::util::frame::Audio;
 use ffmpeg::ChannelLayout;
 use ffmpeg_next as ffmpeg;
 
-use crate::demux::open_audio_input;
+use crate::demux::{open_audio_input, open_media_input_with_cancel};
 use crate::error::YtbError;
-use crate::model::{AudioSpec, AudioTrack};
+use crate::model::{AudioSpec, AudioTrack, MediaInput, StreamingPcmBuffer};
+
+const STREAMING_PCM_CAPACITY_SECONDS: f64 = 12.0;
+const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 
 /// 単一ファイル入力の音声ストリームを demux/decode し、出力形式へ resample する。
-/// Phase 1 はメモリ上のインターリーブ PCM へ正規化する最小実装とする。
+/// ローカル音声入力では従来どおりメモリ上のインターリーブ PCM へ正規化する。
 pub fn decode_audio_file(path: &Path, output_spec: AudioSpec) -> Result<AudioTrack, YtbError> {
-    let (mut ictx, audio_stream_index) = open_audio_input(path)?;
-    let input = ictx
+    decode_audio_input(&MediaInput::local(path), output_spec)
+}
+
+/// 入力全体をメモリ上の PCM へ decode する。短いローカルファイルと既存 Phase 1/2 経路に使う。
+pub fn decode_audio_input(
+    input: &MediaInput,
+    output_spec: AudioSpec,
+) -> Result<AudioTrack, YtbError> {
+    let (ictx, audio_stream_index) = open_audio_input(input)?;
+    let stream = ictx
         .streams()
         .best(ffmpeg::media::Type::Audio)
         .ok_or(ffmpeg::Error::StreamNotFound)?;
-    let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
-    let mut decoder = context_decoder.decoder().audio()?;
-    let input_rate = decoder.rate();
-    let input_channels = decoder.channels();
-    if input_rate == 0 || input_channels == 0 {
-        return Err(YtbError::InvalidInput(
-            "音声ストリームの sample rate または channel 数が不正です".to_string(),
-        ));
-    }
-    let input_layout = decoder.channel_layout();
-    let input_layout = if input_layout.is_empty() {
-        ChannelLayout::default(i32::from(input_channels))
-    } else {
-        input_layout
-    };
-    let output_layout = ChannelLayout::default(i32::from(output_spec.channels));
-    let output_format = Sample::F32(SampleType::Packed);
-    let mut resampler = ffmpeg::software::resampler(
-        (decoder.format(), input_layout, input_rate),
-        (output_format, output_layout, output_spec.sample_rate),
+    let stream_time_base = stream.time_base();
+    let stream_start_time = stream.start_time();
+    let context_decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+    let decoder = context_decoder.decoder().audio()?;
+    let mut prepared = PreparedAudioDecoder::new(
+        ictx,
+        audio_stream_index,
+        decoder,
+        output_spec,
+        stream_time_base,
+        stream_start_time,
     )?;
 
     let mut samples = Vec::new();
-    for (stream, packet) in ictx.packets() {
-        if stream.index() != audio_stream_index {
-            continue;
-        }
-        decoder.send_packet(&packet)?;
-        drain_decoder(
-            &mut decoder,
-            &mut resampler,
-            output_spec,
-            output_layout,
-            input_layout,
-            input_rate,
-            &mut samples,
-        )?;
-    }
-    decoder.send_eof()?;
-    drain_decoder(
-        &mut decoder,
-        &mut resampler,
-        output_spec,
-        output_layout,
-        input_layout,
-        input_rate,
-        &mut samples,
-    )?;
-    flush_resampler(&mut resampler, output_spec, output_layout, &mut samples)?;
+    decode_prepared_audio(&mut prepared, 0.0, &mut |chunk| {
+        samples.extend_from_slice(&chunk);
+        Ok(())
+    })?;
 
     let frame_count = samples.len() / usize::from(output_spec.channels);
     let duration = frame_count as f64 / f64::from(output_spec.sample_rate);
-    let title = path
+    let title = Path::new(&input.location)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or_default()
@@ -82,33 +65,212 @@ pub fn decode_audio_file(path: &Path, output_spec: AudioSpec) -> Result<AudioTra
     })
 }
 
-fn drain_decoder(
-    decoder: &mut ffmpeg::decoder::Audio,
-    resampler: &mut ffmpeg::software::resampling::Context,
+struct AudioDecoderCore {
+    decoder: ffmpeg::decoder::Audio,
+    resampler: ffmpeg::software::resampling::Context,
     output_spec: AudioSpec,
     output_layout: ChannelLayout,
     input_layout: ChannelLayout,
     input_rate: u32,
-    output: &mut Vec<f32>,
+    stream_time_base: ffmpeg::Rational,
+    stream_start_time: i64,
+}
+
+struct PreparedAudioDecoder {
+    ictx: ffmpeg::format::context::Input,
+    stream_index: usize,
+    core: AudioDecoderCore,
+}
+
+// PreparedAudioDecoder は生成スレッドから decode スレッドへ一度だけ所有権を移し、
+// 以後は単一スレッドだけが FFmpeg context へ触れる。ChannelLayout が内部に持つ
+// raw pointer 起因で自動 Send にならないため、移譲用途へ限定して Send を明示する。
+unsafe impl Send for PreparedAudioDecoder {}
+
+impl PreparedAudioDecoder {
+    fn new(
+        ictx: ffmpeg::format::context::Input,
+        stream_index: usize,
+        decoder: ffmpeg::decoder::Audio,
+        output_spec: AudioSpec,
+        stream_time_base: ffmpeg::Rational,
+        stream_start_time: i64,
+    ) -> Result<Self, YtbError> {
+        let input_rate = decoder.rate();
+        let input_channels = decoder.channels();
+        if input_rate == 0 || input_channels == 0 {
+            return Err(YtbError::InvalidInput(
+                "音声ストリームの sample rate または channel 数が不正です".to_string(),
+            ));
+        }
+        let input_layout = decoder.channel_layout();
+        let input_layout = if input_layout.is_empty() {
+            ChannelLayout::default(i32::from(input_channels))
+        } else {
+            input_layout
+        };
+        let output_layout = ChannelLayout::default(i32::from(output_spec.channels));
+        let output_format = Sample::F32(SampleType::Packed);
+        let resampler = ffmpeg::software::resampler(
+            (decoder.format(), input_layout, input_rate),
+            (output_format, output_layout, output_spec.sample_rate),
+        )?;
+        Ok(Self {
+            ictx,
+            stream_index,
+            core: AudioDecoderCore {
+                decoder,
+                resampler,
+                output_spec,
+                output_layout,
+                input_layout,
+                input_rate,
+                stream_time_base,
+                stream_start_time,
+            },
+        })
+    }
+
+    fn seek(&mut self, seconds: f64) -> Result<(), YtbError> {
+        if seconds <= 0.0 {
+            return Ok(());
+        }
+        let timestamp = (seconds * AV_TIME_BASE_SECONDS) as i64;
+        self.ictx.seek(timestamp, ..)?;
+        self.core.decoder.flush();
+        Ok(())
+    }
+}
+
+struct AudioTrimState {
+    target_seconds: f64,
+    reached_target: bool,
+}
+
+impl AudioTrimState {
+    fn new(target_seconds: f64) -> Self {
+        Self {
+            target_seconds,
+            reached_target: false,
+        }
+    }
+
+    fn trim_chunk(
+        &mut self,
+        decoded: &Audio,
+        mut chunk: Vec<f32>,
+        core: &AudioDecoderCore,
+    ) -> Vec<f32> {
+        if self.reached_target || chunk.is_empty() {
+            return chunk;
+        }
+        let Some(frame_start) = normalized_audio_pts_seconds(decoded, core) else {
+            self.reached_target = true;
+            return chunk;
+        };
+        let frame_duration = decoded.samples() as f64 / f64::from(core.input_rate.max(1));
+        if frame_start + frame_duration <= self.target_seconds {
+            return Vec::new();
+        }
+        if frame_start < self.target_seconds {
+            let channels = usize::from(core.output_spec.channels);
+            let output_frames = chunk.len() / channels.max(1);
+            let skip_seconds = self.target_seconds - frame_start;
+            let skip_frames =
+                (skip_seconds * f64::from(core.output_spec.sample_rate)).round() as usize;
+            if skip_frames >= output_frames {
+                return Vec::new();
+            }
+            let skip_values = skip_frames * channels.max(1);
+            chunk.drain(..skip_values);
+        }
+        self.reached_target = true;
+        chunk
+    }
+}
+
+fn normalized_audio_pts_seconds(decoded: &Audio, core: &AudioDecoderCore) -> Option<f64> {
+    decoded
+        .timestamp()
+        .or_else(|| decoded.pts())
+        .map(|pts| normalized_pts_seconds(pts, core.stream_time_base, core.stream_start_time))
+}
+
+fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, stream_start_time: i64) -> f64 {
+    let raw = pts as f64 * f64::from(time_base);
+    if stream_start_time == ffmpeg::ffi::AV_NOPTS_VALUE {
+        raw
+    } else {
+        raw - stream_start_time as f64 * f64::from(time_base)
+    }
+}
+
+fn decode_prepared_audio(
+    prepared: &mut PreparedAudioDecoder,
+    start_seconds: f64,
+    output: &mut dyn FnMut(Vec<f32>) -> Result<(), YtbError>,
+) -> Result<(), YtbError> {
+    prepared.seek(start_seconds)?;
+    let mut trim = AudioTrimState::new(start_seconds);
+    let stream_index = prepared.stream_index;
+    for (stream, packet) in prepared.ictx.packets() {
+        if stream.index() != stream_index {
+            continue;
+        }
+        prepared.core.decoder.send_packet(&packet)?;
+        drain_decoder(&mut prepared.core, &mut trim, output)?;
+    }
+    prepared.core.decoder.send_eof()?;
+    drain_decoder(&mut prepared.core, &mut trim, output)?;
+    flush_resampler(&mut prepared.core, output)
+}
+
+fn decode_prepared_audio_with_cancel(
+    prepared: &mut PreparedAudioDecoder,
+    start_seconds: f64,
+    cancel: &Arc<AtomicBool>,
+    output: &mut dyn FnMut(Vec<f32>) -> Result<(), YtbError>,
+) -> Result<(), YtbError> {
+    let mut trim = AudioTrimState::new(start_seconds);
+    let stream_index = prepared.stream_index;
+    for (stream, packet) in prepared.ictx.packets() {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if stream.index() != stream_index {
+            continue;
+        }
+        prepared.core.decoder.send_packet(&packet)?;
+        drain_decoder(&mut prepared.core, &mut trim, output)?;
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    prepared.core.decoder.send_eof()?;
+    drain_decoder(&mut prepared.core, &mut trim, output)?;
+    flush_resampler(&mut prepared.core, output)
+}
+
+fn drain_decoder(
+    core: &mut AudioDecoderCore,
+    trim: &mut AudioTrimState,
+    output: &mut dyn FnMut(Vec<f32>) -> Result<(), YtbError>,
 ) -> Result<(), YtbError> {
     loop {
         let mut decoded = Audio::empty();
-        match decoder.receive_frame(&mut decoded) {
+        match core.decoder.receive_frame(&mut decoded) {
             Ok(()) => {
                 if decoded.channel_layout().is_empty() {
-                    decoded.set_channel_layout(input_layout);
+                    decoded.set_channel_layout(core.input_layout);
                 }
                 if decoded.rate() == 0 {
-                    decoded.set_rate(input_rate);
+                    decoded.set_rate(core.input_rate);
                 }
-                append_resampled(
-                    &decoded,
-                    resampler,
-                    output_spec,
-                    output_layout,
-                    input_rate,
-                    output,
-                )?
+                let chunk = resample_frame(&decoded, core)?;
+                let chunk = trim.trim_chunk(&decoded, chunk, core);
+                if !chunk.is_empty() {
+                    output(chunk)?;
+                }
             }
             Err(ffmpeg::Error::Eof) => return Ok(()),
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {
@@ -119,56 +281,251 @@ fn drain_decoder(
     }
 }
 
-fn append_resampled(
-    decoded: &Audio,
-    resampler: &mut ffmpeg::software::resampling::Context,
-    output_spec: AudioSpec,
-    output_layout: ChannelLayout,
-    input_rate: u32,
-    output: &mut Vec<f32>,
-) -> Result<(), YtbError> {
+fn resample_frame(decoded: &Audio, core: &mut AudioDecoderCore) -> Result<Vec<f32>, YtbError> {
     if decoded.samples() == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let scaled = decoded.samples() as u64 * u64::from(output_spec.sample_rate)
-        / u64::from(input_rate.max(1));
+    let scaled = decoded.samples() as u64 * u64::from(core.output_spec.sample_rate)
+        / u64::from(core.input_rate.max(1));
     let capacity = usize::try_from(scaled)
         .map_err(|_| YtbError::InvalidInput("音声フレーム数が usize に収まりません".into()))?
         .saturating_add(128);
-    let mut converted = Audio::new(Sample::F32(SampleType::Packed), capacity, output_layout);
-    resampler.run(decoded, &mut converted)?;
-    append_converted_frame(&converted, output_spec, output);
-    Ok(())
+    let mut converted = Audio::new(
+        Sample::F32(SampleType::Packed),
+        capacity,
+        core.output_layout,
+    );
+    core.resampler.run(decoded, &mut converted)?;
+    Ok(converted_frame_samples(&converted, core.output_spec))
 }
 
 fn flush_resampler(
-    resampler: &mut ffmpeg::software::resampling::Context,
-    output_spec: AudioSpec,
-    output_layout: ChannelLayout,
-    output: &mut Vec<f32>,
+    core: &mut AudioDecoderCore,
+    output: &mut dyn FnMut(Vec<f32>) -> Result<(), YtbError>,
 ) -> Result<(), YtbError> {
     for _ in 0..16 {
-        let pending = resampler.delay().map(|delay| delay.output).unwrap_or(0);
+        let pending = core
+            .resampler
+            .delay()
+            .map(|delay| delay.output)
+            .unwrap_or(0);
         if pending <= 0 {
             break;
         }
         let capacity = usize::try_from(pending)
             .map_err(|_| YtbError::InvalidInput("resampler 遅延が usize に収まりません".into()))?
             .saturating_add(128);
-        let mut converted = Audio::new(Sample::F32(SampleType::Packed), capacity, output_layout);
-        resampler.flush(&mut converted)?;
+        let mut converted = Audio::new(
+            Sample::F32(SampleType::Packed),
+            capacity,
+            core.output_layout,
+        );
+        core.resampler.flush(&mut converted)?;
         if converted.samples() == 0 {
             break;
         }
-        append_converted_frame(&converted, output_spec, output);
+        let chunk = converted_frame_samples(&converted, core.output_spec);
+        if !chunk.is_empty() {
+            output(chunk)?;
+        }
     }
     Ok(())
 }
 
-fn append_converted_frame(frame: &Audio, spec: AudioSpec, output: &mut Vec<f32>) {
+fn converted_frame_samples(frame: &Audio, spec: AudioSpec) -> Vec<f32> {
     let frames = frame.samples();
     let values = frames * usize::from(spec.channels);
-    if values > 0 {
-        output.extend_from_slice(&frame.plane::<f32>(0)[..values]);
+    if values == 0 {
+        Vec::new()
+    } else {
+        frame.plane::<f32>(0)[..values].to_vec()
+    }
+}
+
+struct StreamingDecodeTask {
+    cancel: Arc<AtomicBool>,
+    join: JoinHandle<()>,
+}
+
+/// 音声 URL を逐次 demux/decode し、有界 PCM キューへ供給するハンドル。
+pub struct StreamingAudioDecodeHandle {
+    input: MediaInput,
+    output_spec: AudioSpec,
+    buffer: Arc<StreamingPcmBuffer>,
+    task: Mutex<Option<StreamingDecodeTask>>,
+    operation: Mutex<()>,
+    stopped: AtomicBool,
+}
+
+impl StreamingAudioDecodeHandle {
+    /// 入力を開いて音声 decoder 準備まで同期検証し、最初の decode スレッドを開始する。
+    pub fn start(
+        input: MediaInput,
+        output_spec: AudioSpec,
+        start_seconds: f64,
+    ) -> Result<Self, YtbError> {
+        let buffer = Arc::new(StreamingPcmBuffer::new(
+            output_spec,
+            STREAMING_PCM_CAPACITY_SECONDS,
+        ));
+        let handle = Self {
+            input,
+            output_spec,
+            buffer,
+            task: Mutex::new(None),
+            operation: Mutex::new(()),
+            stopped: AtomicBool::new(false),
+        };
+        handle.restart_decoder(start_seconds)?;
+        Ok(handle)
+    }
+
+    pub fn buffer(&self) -> Arc<StreamingPcmBuffer> {
+        Arc::clone(&self.buffer)
+    }
+
+    pub fn seek(&self, seconds: f64) -> Result<(), YtbError> {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.stop_task();
+        self.buffer.clear();
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.spawn_seek_decoder(seconds);
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        self.stopped.store(true, Ordering::Release);
+        self.stop_task();
+        self.buffer.wake_waiters();
+    }
+
+    fn restart_decoder(&self, start_seconds: f64) -> Result<(), YtbError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prepared = open_streaming_audio_decoder(
+            &self.input,
+            self.output_spec,
+            start_seconds,
+            Arc::clone(&cancel),
+        )?;
+        let join = thread::spawn({
+            let buffer = Arc::clone(&self.buffer);
+            let cancel = Arc::clone(&cancel);
+            move || run_streaming_audio_decoder(prepared, start_seconds, buffer, cancel)
+        });
+        *self.task.lock().expect("audio decode task poisoned") =
+            Some(StreamingDecodeTask { cancel, join });
+        Ok(())
+    }
+
+    fn spawn_seek_decoder(&self, start_seconds: f64) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let join = thread::spawn({
+            let input = self.input.clone();
+            let output_spec = self.output_spec;
+            let buffer = Arc::clone(&self.buffer);
+            let cancel = Arc::clone(&cancel);
+            let task_cancel = Arc::clone(&cancel);
+            move || {
+                let prepared = open_streaming_audio_decoder(
+                    &input,
+                    output_spec,
+                    start_seconds,
+                    Arc::clone(&task_cancel),
+                );
+                match prepared {
+                    Ok(prepared) => {
+                        run_streaming_audio_decoder(prepared, start_seconds, buffer, task_cancel)
+                    }
+                    Err(error) => {
+                        if !task_cancel.load(Ordering::Acquire) {
+                            buffer.set_error(error.to_string());
+                        }
+                    }
+                }
+            }
+        });
+        *self.task.lock().expect("audio decode task poisoned") =
+            Some(StreamingDecodeTask { cancel, join });
+    }
+
+    fn stop_task(&self) {
+        let task = self.task.lock().expect("audio decode task poisoned").take();
+        if let Some(task) = task {
+            task.cancel.store(true, Ordering::Release);
+            self.buffer.wake_waiters();
+            let _ = task.join.join();
+        }
+    }
+}
+
+impl Drop for StreamingAudioDecodeHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn open_streaming_audio_decoder(
+    input: &MediaInput,
+    output_spec: AudioSpec,
+    start_seconds: f64,
+    cancel: Arc<AtomicBool>,
+) -> Result<PreparedAudioDecoder, YtbError> {
+    let ictx = open_media_input_with_cancel(input, cancel)?;
+    let stream = ictx
+        .streams()
+        .best(ffmpeg::media::Type::Audio)
+        .ok_or(ffmpeg::Error::StreamNotFound)?;
+    let stream_index = stream.index();
+    let stream_time_base = stream.time_base();
+    let stream_start_time = stream.start_time();
+    let context_decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+    let decoder = context_decoder.decoder().audio()?;
+    let mut prepared = PreparedAudioDecoder::new(
+        ictx,
+        stream_index,
+        decoder,
+        output_spec,
+        stream_time_base,
+        stream_start_time,
+    )?;
+    prepared.seek(start_seconds)?;
+    Ok(prepared)
+}
+
+fn run_streaming_audio_decoder(
+    mut prepared: PreparedAudioDecoder,
+    start_seconds: f64,
+    buffer: Arc<StreamingPcmBuffer>,
+    cancel: Arc<AtomicBool>,
+) {
+    let result =
+        decode_prepared_audio_with_cancel(&mut prepared, start_seconds, &cancel, &mut |chunk| {
+            if buffer
+                .push_samples(&chunk, || cancel.load(Ordering::Acquire))
+                .is_err()
+            {
+                if cancel.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(YtbError::InvalidInput(
+                        "streaming PCM キューへの書き込みに失敗しました".to_string(),
+                    ))
+                }
+            } else {
+                Ok(())
+            }
+        });
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    match result {
+        Ok(()) => buffer.set_eof(),
+        Err(error) => buffer.set_error(error.to_string()),
     }
 }
