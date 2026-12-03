@@ -29,56 +29,13 @@ impl HttpServer {
             let stop = Arc::clone(&stop);
             move || {
                 while !stop.load(Ordering::Acquire) {
-                    let Ok((mut stream, _)) = listener.accept() else {
+                    let Ok((stream, _)) = listener.accept() else {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     };
-                    stream
-                        .set_read_timeout(Some(Duration::from_millis(300)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    let mut chunk = [0_u8; 1024];
-                    while request.len() < 16_384 {
-                        match stream.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(count) => {
-                                request.extend_from_slice(&chunk[..count]);
-                                if request.windows(4).any(|part| part == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let header_text = String::from_utf8_lossy(&request).to_string();
-                    requests
-                        .lock()
-                        .expect("http request log poisoned")
-                        .push(header_text.clone());
-                    let (status, start, end) = range_response(&header_text, body.len());
-                    let end = end.min(body.len().saturating_sub(1));
-                    let part = if start < body.len() {
-                        &body[start..=end]
-                    } else {
-                        &[]
-                    };
-                    let mut response = Vec::new();
-                    response.extend_from_slice(
-                        format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
-                            part.len()
-                        )
-                        .as_bytes(),
-                    );
-                    if status.starts_with("206") {
-                        response.extend_from_slice(
-                            format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len())
-                                .as_bytes(),
-                        );
-                    }
-                    response.extend_from_slice(b"\r\n");
-                    response.extend_from_slice(part);
-                    let _ = stream.write_all(&response);
+                    let body = body.clone();
+                    let requests = Arc::clone(&requests);
+                    std::thread::spawn(move || handle_http_connection(stream, body, requests));
                 }
             }
         });
@@ -105,6 +62,62 @@ impl Drop for HttpServer {
             let _ = join.join();
         }
     }
+}
+
+fn handle_http_connection(
+    mut stream: std::net::TcpStream,
+    body: Vec<u8>,
+    requests: Arc<Mutex<Vec<String>>>,
+) {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while request.len() < 16_384 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                request.extend_from_slice(&chunk[..count]);
+                if request.windows(4).any(|part| part == [13, 10, 13, 10]) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let header_text = String::from_utf8_lossy(&request).to_string();
+    requests
+        .lock()
+        .expect("http request log poisoned")
+        .push(header_text.clone());
+    let (status, start, end) = range_response(&header_text, body.len());
+    let end = end.min(body.len().saturating_sub(1));
+    let part = if start < body.len() {
+        &body[start..=end]
+    } else {
+        &[]
+    };
+    let mut response = Vec::new();
+    for line in [
+        format!("HTTP/1.1 {status}"),
+        format!("Content-Length: {}", part.len()),
+        "Content-Type: audio/wav".to_string(),
+        "Accept-Ranges: bytes".to_string(),
+        "Connection: close".to_string(),
+    ] {
+        response.extend_from_slice(line.as_bytes());
+        response.extend_from_slice(&[13, 10]);
+    }
+    if status.starts_with("206") {
+        response.extend_from_slice(
+            format!("Content-Range: bytes {start}-{end}/{}", body.len()).as_bytes(),
+        );
+        response.extend_from_slice(&[13, 10]);
+    }
+    response.extend_from_slice(&[13, 10]);
+    response.extend_from_slice(part);
+    let _ = stream.write_all(&response);
 }
 
 fn range_response(header: &str, body_len: usize) -> (&'static str, usize, usize) {
@@ -175,7 +188,10 @@ fn p3_http_002_ffmpeg_receives_ytdl_headers_on_streaming_audio_input() {
         ("X-YTB-Test".to_string(), "phase3".to_string()),
     ]);
     let input = MediaInput::remote(server.url.clone(), headers, BTreeMap::new());
-    let handle = StreamingAudioDecodeHandle::start(input, AudioSpec::null_default(), 0.0).unwrap();
+    let handle = match StreamingAudioDecodeHandle::start(input, AudioSpec::null_default(), 0.0) {
+        Ok(handle) => handle,
+        Err(error) => panic!("open failed: {error}; requests={:?}", server.requests()),
+    };
     let buffer = handle.buffer();
     wait_until(
         || buffer.produced_frames() > 100 || buffer.error().is_some(),

@@ -17,6 +17,19 @@ use crate::model::{select_due_frame, MediaInput, TimedYuv420Frame, VideoParams, 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
 const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 
+fn seek_timestamp_seconds(
+    seconds: f64,
+    time_base: ffmpeg::Rational,
+    stream_start_time: i64,
+) -> i64 {
+    let start_seconds = if stream_start_time == ffmpeg::ffi::AV_NOPTS_VALUE {
+        0.0
+    } else {
+        stream_start_time as f64 * f64::from(time_base)
+    };
+    ((seconds + start_seconds).max(0.0) * AV_TIME_BASE_SECONDS) as i64
+}
+
 /// 入力ファイルから最初の映像フレームを YUV420P として取り出す。
 /// Phase 0 では生成テスト映像で使う 8bit YUV420P だけを対象にする。
 pub fn decode_first_yuv420_frame(path: &Path) -> Result<Yuv420Frame, YtbError> {
@@ -109,8 +122,18 @@ pub fn probe_video_file(path: &Path) -> Result<VideoStreamProbe, YtbError> {
 
 /// 映像入力の寸法、fps、長さを調べる。
 pub fn probe_video_input(input: &MediaInput) -> Result<VideoStreamProbe, YtbError> {
+    probe_video_input_with_cancel(input, None)
+}
+
+pub fn probe_video_input_with_cancel(
+    input: &MediaInput,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<VideoStreamProbe, YtbError> {
     ffmpeg::init()?;
-    let ictx = open_media_input(input)?;
+    let ictx = match cancel {
+        Some(cancel) => open_media_input_with_cancel(input, cancel)?,
+        None => open_media_input(input)?,
+    };
     let input = ictx
         .streams()
         .best(Type::Video)
@@ -245,7 +268,15 @@ impl VideoPlaybackHandle {
     }
 
     pub fn start_input(input: MediaInput, start_seconds: f64) -> Result<Self, YtbError> {
-        let probe = probe_video_input(&input)?;
+        Self::start_input_with_cancel(input, start_seconds, None)
+    }
+
+    pub fn start_input_with_cancel(
+        input: MediaInput,
+        start_seconds: f64,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, YtbError> {
+        let probe = probe_video_input_with_cancel(&input, cancel)?;
         let handle = Self {
             input,
             shared: Arc::new(VideoPlaybackShared::new(probe.params)),
@@ -337,7 +368,7 @@ fn decode_video_stream(
     let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
     let mut decoder = context_decoder.decoder().video()?;
     if start_seconds > 0.0 {
-        let timestamp = (start_seconds * AV_TIME_BASE_SECONDS) as i64;
+        let timestamp = seek_timestamp_seconds(start_seconds, time_base, stream_start_time);
         ictx.seek(timestamp, ..)?;
         decoder.flush();
     }
@@ -564,5 +595,14 @@ mod tests {
         let mut queue = VecDeque::from([make(1.0)]);
         assert!(select_due_frame(&mut queue, 0.2, 0.1).is_none());
         assert_eq!(queue.len(), 1);
+    }
+    #[test]
+    fn p3_seek_002_stream_start_time_offsets_avformat_seek_timestamp() {
+        let timestamp = seek_timestamp_seconds(5.0, ffmpeg::Rational(1, 1000), 2_000);
+        assert_eq!(timestamp, 7_000_000);
+        assert_eq!(
+            seek_timestamp_seconds(0.0, ffmpeg::Rational(1, 1000), ffmpeg::ffi::AV_NOPTS_VALUE),
+            0
+        );
     }
 }

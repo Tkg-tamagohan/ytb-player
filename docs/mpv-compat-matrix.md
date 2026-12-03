@@ -113,10 +113,18 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P3-DEMUX-001`: 分離音声入力を全量メモリ展開せず、有界 PCM キューとバックプレッシャ付きで逐次 decode できる。
 - `P3-HTTP-001`: yt-dlp JSON の HTTP ヘッダを FFmpeg `headers` オプションの CRLF 形式へ変換し、lavf オプションと併用できる。
 - `P3-HTTP-002`: ローカル HTTP サーバーへの逐次音声 decode で `User-Agent` とカスタムヘッダが実際の HTTP リクエストへ届く。
+- `P3-HTTP-003`: CR/LF を含むヘッダ名・値は FFmpeg へ転送せず、ヘッダインジェクションを防ぐ。
 - `P3-SYNC-001`: 分離入力それぞれの `start_time` で映像 PTS を正規化し、音声フレームも target seek 位置未満を除去して仮想音声クロックと同一時間軸でドリフトなく比較できる。
 - `P3-RETRY-001`: 解決済み URL のオープンが HTTP 403 相当で失敗したとき、yt-dlp 解決を 1 回だけやり直す。
 - `P3-RETRY-002`: HTTP 403 以外の失敗では再解決しない。
 - `P3-RETRY-003`: FFmpeg が返す `HTTP error 403 Forbidden` を再解決トリガとして識別できる。
+- `P3-RETRY-004`: 再生中 403 の再解決では再読込前の pause 状態を保持する。
+- `P3-ERROR-001`: HTTP 403 以外または再解決後のストリームエラーでは再生を停止し、`end-file` の `reason=error` を 1 回送出する。
+- `P3-SEEK-001`: シーク完了前は音声シンクが PCM とマスタークロックを消費しない。
+- `P3-SEEK-002`: FFmpeg `avformat_seek` の目標へ `start_time` オフセットを加算する。
+- `P3-SEC-001`: yt-dlp 呼び出しでは `--` でオプション終端を明示し、URL を引数として解釈させない。
+- `P3-SEC-002`: yt-dlp 解決結果の映像・音声 URL は HTTP(S) 以外を拒否する。
+- `P3-SEC-003`: YouTube URL 判定はホスト境界と `/watch`、`/shorts/`、youtu.be パスを厳密に照合する。
 - `P3-FMT-001`: `ytdl-format` を実行時に `set_property` で更新でき、`change-list ytdl-raw-options append verbose=` を次回解決へ反映できる。
 - `P3-IPC-001`: YouTube watch URL と `youtu.be` URL の `loadfile` を ytb-player 内部の yt-dlp 解決経路へ振り分け、ローカルファイルや直接メディア URL は従来経路へ残す。
 - `P3-YOUTUBE-001`: 実 YouTube 動画で `loadfile` 後に `file-loaded`、duration、time-pos 進行、video-params を確認できる。cookie や PO Token はコマンド実行時の環境だけに留め、リポジトリへ書かない。

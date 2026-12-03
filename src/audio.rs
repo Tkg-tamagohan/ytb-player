@@ -94,7 +94,11 @@ impl PlaybackShared {
 
     pub fn total_frames(&self) -> u64 {
         if self.stream.is_some() {
-            (self.track.duration * f64::from(self.track.spec.sample_rate)).round() as u64
+            if self.track.duration.is_finite() && self.track.duration > 0.0 {
+                (self.track.duration * f64::from(self.track.spec.sample_rate)).round() as u64
+            } else {
+                u64::MAX
+            }
         } else {
             self.track.frame_count()
         }
@@ -128,6 +132,10 @@ impl PlaybackShared {
 
     pub fn seek_epoch(&self) -> u64 {
         self.seek_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn is_seeking(&self) -> bool {
+        self.seek_in_progress.load(Ordering::Acquire)
     }
 
     pub fn claim_eof_notification(&self) -> Option<u64> {
@@ -216,7 +224,7 @@ fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn(u64) + Send>)
             continue;
         }
         last = Instant::now();
-        if control.paused {
+        if control.paused || playback.is_seeking() {
             continue;
         }
         fractional_frames += elapsed.as_secs_f64() * f64::from(playback.track.spec.sample_rate);
@@ -398,7 +406,7 @@ where
     if !playback.is_ready() {
         return false;
     }
-    if control.paused {
+    if control.paused || playback.is_seeking() {
         return false;
     }
     let channels = usize::from(playback.track.spec.channels);
@@ -520,5 +528,16 @@ mod tests {
     fn audio_device_help_uses_mpv_line_shape() {
         let help = audio_device_help();
         assert!(help.lines().any(|line| line.trim().starts_with("'auto' (")));
+    }
+    #[test]
+    fn p3_seek_001_output_does_not_consume_while_seek_is_in_progress() {
+        let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        playback.begin_seek();
+        let mut data = [1.0_f32; 8];
+        assert!(!fill_output(&mut data, &playback));
+        assert_eq!(playback.clock.consumed_frames(), 0);
+        playback.finish_seek(0.0);
+        assert!(fill_output(&mut data, &playback));
     }
 }

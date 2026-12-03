@@ -15,6 +15,19 @@ use crate::model::{AudioSpec, AudioTrack, MediaInput, StreamingPcmBuffer};
 const STREAMING_PCM_CAPACITY_SECONDS: f64 = 12.0;
 const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 
+fn seek_timestamp_seconds(
+    seconds: f64,
+    time_base: ffmpeg::Rational,
+    stream_start_time: i64,
+) -> i64 {
+    let start_seconds = if stream_start_time == ffmpeg::ffi::AV_NOPTS_VALUE {
+        0.0
+    } else {
+        stream_start_time as f64 * f64::from(time_base)
+    };
+    ((seconds + start_seconds).max(0.0) * AV_TIME_BASE_SECONDS) as i64
+}
+
 /// 単一ファイル入力の音声ストリームを demux/decode し、出力形式へ resample する。
 /// ローカル音声入力では従来どおりメモリ上のインターリーブ PCM へ正規化する。
 pub fn decode_audio_file(path: &Path, output_spec: AudioSpec) -> Result<AudioTrack, YtbError> {
@@ -135,7 +148,11 @@ impl PreparedAudioDecoder {
         if seconds <= 0.0 {
             return Ok(());
         }
-        let timestamp = (seconds * AV_TIME_BASE_SECONDS) as i64;
+        let timestamp = seek_timestamp_seconds(
+            seconds,
+            self.core.stream_time_base,
+            self.core.stream_start_time,
+        );
         self.ictx.seek(timestamp, ..)?;
         self.core.decoder.flush();
         Ok(())
@@ -364,6 +381,15 @@ impl StreamingAudioDecodeHandle {
         output_spec: AudioSpec,
         start_seconds: f64,
     ) -> Result<Self, YtbError> {
+        Self::start_with_cancel(input, output_spec, start_seconds, None)
+    }
+
+    pub fn start_with_cancel(
+        input: MediaInput,
+        output_spec: AudioSpec,
+        start_seconds: f64,
+        external_cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, YtbError> {
         let buffer = Arc::new(StreamingPcmBuffer::new(
             output_spec,
             STREAMING_PCM_CAPACITY_SECONDS,
@@ -376,7 +402,7 @@ impl StreamingAudioDecodeHandle {
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
         };
-        handle.restart_decoder(start_seconds)?;
+        handle.restart_decoder(start_seconds, external_cancel)?;
         Ok(handle)
     }
 
@@ -405,8 +431,12 @@ impl StreamingAudioDecodeHandle {
         self.buffer.wake_waiters();
     }
 
-    fn restart_decoder(&self, start_seconds: f64) -> Result<(), YtbError> {
-        let cancel = Arc::new(AtomicBool::new(false));
+    fn restart_decoder(
+        &self,
+        start_seconds: f64,
+        external_cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(), YtbError> {
+        let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let prepared = open_streaming_audio_decoder(
             &self.input,
             self.output_spec,

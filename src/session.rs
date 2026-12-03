@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,7 @@ pub struct PlayerSession {
     keep_open: bool,
     window_link: Arc<WindowPlaybackLink>,
     playback_operation: Mutex<()>,
+    active_load_cancel: Mutex<Option<Arc<AtomicBool>>>,
     next_client_id: AtomicU64,
     ytdl_options: YtdlOptions,
 }
@@ -153,6 +154,7 @@ impl PlayerSession {
             keep_open,
             window_link: Arc::new(WindowPlaybackLink::new()),
             playback_operation: Mutex::new(()),
+            active_load_cancel: Mutex::new(None),
             next_client_id: AtomicU64::new(1),
             ytdl_options,
         })
@@ -351,7 +353,7 @@ impl PlayerSession {
         if had_file {
             self.emit_events(vec![SessionEvent::Broadcast(end_file_event("stop"))]);
         }
-        self.spawn_load(generation, url.to_string(), start);
+        self.spawn_load(generation, url.to_string(), start, false);
         outcome(CommandResponse::success(None, request_id))
     }
 
@@ -364,14 +366,26 @@ impl PlayerSession {
         (options, core.ytdl_format.clone())
     }
 
-    fn spawn_load(self: &Arc<Self>, generation: u64, url: String, start: f64) {
+    fn spawn_load(self: &Arc<Self>, generation: u64, url: String, start: f64, resume_paused: bool) {
         let session = Arc::clone(self);
         let spec = self.sink.spec();
         let (ytdl_options, format_expression) = self.current_ytdl_options();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self
+            .active_load_cancel
+            .lock()
+            .expect("active load cancel poisoned") = Some(Arc::clone(&cancel));
         tokio::task::spawn_blocking(move || {
-            let result = load_media_target(&url, spec, start, &ytdl_options, &format_expression);
+            let result = load_media_target(
+                &url,
+                spec,
+                start,
+                &ytdl_options,
+                &format_expression,
+                Some(cancel),
+            );
             match result {
-                Ok(media) => session.finish_media_load(generation, media, start),
+                Ok(media) => session.finish_media_load(generation, media, start, resume_paused),
                 Err(error) => session.fail_load(generation, error.to_string()),
             }
         });
@@ -386,10 +400,16 @@ impl PlayerSession {
             streaming_audio: None,
             video: None,
         };
-        self.finish_media_load(generation, media, start);
+        self.finish_media_load(generation, media, start, false);
     }
 
-    fn finish_media_load(self: &Arc<Self>, generation: u64, media: LoadedMedia, start: f64) {
+    fn finish_media_load(
+        self: &Arc<Self>,
+        generation: u64,
+        media: LoadedMedia,
+        start: f64,
+        resume_paused: bool,
+    ) {
         let _operation = self
             .playback_operation
             .lock()
@@ -401,7 +421,7 @@ impl PlayerSession {
         let mut sink_handle = None;
         let streaming_audio = media.streaming_audio.clone();
         if let Some(track) = media.audio_track {
-            let initial = PlaybackControl::new(false, self.current_volume());
+            let initial = PlaybackControl::new(resume_paused, self.current_volume());
             let audio_playback = if let Some(streaming) = &streaming_audio {
                 PlaybackShared::new_streaming(track, initial, 0.0, streaming.buffer())
             } else {
@@ -449,7 +469,7 @@ impl PlayerSession {
                 }
                 return;
             }
-            core.pause = false;
+            core.pause = resume_paused;
             core.eof_reached = false;
             core.duration = Some(media.duration);
             core.title = Some(media.title.clone());
@@ -468,6 +488,9 @@ impl PlayerSession {
             media.duration,
             generation,
         );
+        if resume_paused {
+            self.window_link.set_paused(true);
+        }
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
             "duration",
@@ -581,12 +604,32 @@ impl PlayerSession {
     }
 
     fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
+        self.stop_current_playback_matching(advance_generation, None)
+            .expect("generation を限定しない停止は必ず実行できる")
+    }
+
+    fn stop_current_playback_matching(
+        &self,
+        advance_generation: bool,
+        expected_generation: Option<u64>,
+    ) -> Option<(bool, u64)> {
         let _operation = self
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
         let (playback, mut handle, streaming_audio, video, generation) = {
             let mut core = self.core.lock().expect("session core poisoned");
+            if expected_generation.is_some_and(|expected| core.generation != expected) {
+                return None;
+            }
+            if let Some(cancel) = self
+                .active_load_cancel
+                .lock()
+                .expect("active load cancel poisoned")
+                .take()
+            {
+                cancel.store(true, Ordering::Release);
+            }
             if advance_generation {
                 core.generation += 1;
             }
@@ -614,7 +657,7 @@ impl PlayerSession {
         if let Some(video) = &video {
             video.stop();
         }
-        (playback.is_some() || video.is_some(), generation)
+        Some((playback.is_some() || video.is_some(), generation))
     }
 
     fn property_value(&self, property: &str) -> Option<Value> {
@@ -840,11 +883,28 @@ impl PlayerSession {
         events
     }
 
-    fn retry_failed_stream(self: &Arc<Self>, url: String, position: f64) {
-        let (_, generation) = self.stop_current_playback(true);
-        self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
+    fn retry_failed_stream(
+        self: &Arc<Self>,
+        url: String,
+        position: f64,
+        generation: u64,
+        resume_paused: bool,
+    ) {
+        let Some((_, generation)) = self.stop_current_playback_matching(true, Some(generation))
+        else {
+            return;
+        };
         tracing::warn!("再生中のストリームが 403 を返したため現在位置から 1 回だけ再解決する");
-        self.spawn_load(generation, url, position);
+        self.spawn_load(generation, url, position, resume_paused);
+    }
+
+    fn fail_active_stream(self: &Arc<Self>, generation: u64) {
+        if self
+            .stop_current_playback_matching(true, Some(generation))
+            .is_some()
+        {
+            self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
+        }
     }
 
     fn emit_time_position_if_changed(self: &Arc<Self>) {
@@ -852,32 +912,36 @@ impl PlayerSession {
         let mut retry_source = None;
         let position = {
             let mut core = self.core.lock().expect("session core poisoned");
-            let audio_forbidden = core
+            let audio_error = core
                 .playback
                 .as_ref()
-                .and_then(|playback| playback.stream_error())
-                .is_some_and(|error| is_http_forbidden_message(&error));
-            let video_forbidden = core
-                .video
-                .as_ref()
-                .and_then(|video| video.shared().error())
-                .is_some_and(|error| is_http_forbidden_message(&error));
-            if !core.stream_retry_used && (audio_forbidden || video_forbidden) {
-                if let Some(url) = core.source_url.clone() {
-                    if should_resolve_with_ytdl(&url, self.ytdl_options.enabled) {
-                        core.stream_retry_used = true;
-                        let position = core
-                            .playback
-                            .as_ref()
-                            .map(|playback| playback.position_seconds())
-                            .unwrap_or_else(|| fallback_position(&core));
-                        retry_source = Some((url, position));
-                    }
+                .and_then(|playback| playback.stream_error());
+            let video_error = core.video.as_ref().and_then(|video| video.shared().error());
+            if let Some(error) = audio_error.or(video_error) {
+                let retryable = !core.stream_retry_used
+                    && is_http_forbidden_message(&error)
+                    && core.source_url.as_ref().is_some_and(|url| {
+                        should_resolve_with_ytdl(url, self.ytdl_options.enabled)
+                    });
+                if retryable {
+                    core.stream_retry_used = true;
+                    let url = core.source_url.clone().expect("retryable URL は存在する");
+                    let position = core
+                        .playback
+                        .as_ref()
+                        .map(|playback| playback.position_seconds())
+                        .unwrap_or_else(|| fallback_position(&core));
+                    retry_source = Some((url, position, core.generation, core.pause));
+                } else {
+                    let generation = core.generation;
+                    drop(core);
+                    self.fail_active_stream(generation);
+                    return;
                 }
             }
-            if let Some((url, position)) = retry_source {
+            if let Some((url, position, generation, resume_paused)) = retry_source {
                 drop(core);
-                self.retry_failed_stream(url, position);
+                self.retry_failed_stream(url, position, generation, resume_paused);
                 return;
             }
             let position = if let Some(playback) = &core.playback {
@@ -997,11 +1061,15 @@ fn load_media_target(
     start: f64,
     ytdl_options: &YtdlOptions,
     format_expression: &str,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
         return load_media_file(Path::new(url), output_spec, start);
     }
-    let resolver = YtdlResolver::new(ytdl_options.clone());
+    let resolver = match cancel.clone() {
+        Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
+        None => YtdlResolver::new(ytdl_options.clone()),
+    };
     load_media_target_with_resolver(
         url,
         output_spec,
@@ -1009,6 +1077,7 @@ fn load_media_target(
         ytdl_options,
         format_expression,
         &resolver,
+        cancel.as_ref(),
     )
 }
 
@@ -1019,6 +1088,7 @@ fn load_media_target_with_resolver(
     ytdl_options: &YtdlOptions,
     format_expression: &str,
     resolver: &dyn StreamResolver,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
@@ -1027,6 +1097,7 @@ fn load_media_target_with_resolver(
         ytdl_options,
         format_expression,
         resolver,
+        cancel,
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -1038,6 +1109,7 @@ fn load_media_target_with_resolver(
                 ytdl_options,
                 format_expression,
                 resolver,
+                cancel,
             )
         }
         result => result,
@@ -1051,20 +1123,50 @@ fn load_resolved_media_once(
     ytdl_options: &YtdlOptions,
     format_expression: &str,
     resolver: &dyn StreamResolver,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
-    load_stream_manifest(&manifest, output_spec, start, ytdl_options)
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        return Err(crate::error::YtbError::StreamResolution(
+            "loadfile がキャンセルされました".to_string(),
+        ));
+    }
+    load_stream_manifest(&manifest, output_spec, start, ytdl_options, cancel)
 }
 
 fn should_resolve_with_ytdl(url: &str, enabled: bool) -> bool {
-    if !enabled {
-        return false;
+    enabled && youtube_url_kind(url).is_some()
+}
+
+fn youtube_url_kind(url: &str) -> Option<()> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    if rest.contains('@') {
+        return None;
     }
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("http")
-        && (lower.contains("youtube.com/watch")
-            || lower.contains("youtu.be/")
-            || lower.contains("youtube.com/shorts/"))
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next()?.trim_end_matches('.')
+    } else {
+        authority.split(':').next()?.trim_end_matches('.')
+    };
+    let host = host.to_ascii_lowercase();
+    let path = rest[end..].split(['?', '#']).next().unwrap_or("");
+    let youtube_host = host == "youtube.com" || host.ends_with(".youtube.com");
+    if youtube_host
+        && (path == "/watch" || path.starts_with("/watch/") || path.starts_with("/shorts/"))
+    {
+        return Some(());
+    }
+    if host == "youtu.be" && path.len() > 1 && path.starts_with('/') {
+        return Some(());
+    }
+    None
 }
 
 fn load_stream_manifest(
@@ -1072,6 +1174,7 @@ fn load_stream_manifest(
     output_spec: crate::model::AudioSpec,
     start: f64,
     ytdl_options: &YtdlOptions,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !manifest.has_media() {
         return Err(crate::error::YtbError::InvalidInput(
@@ -1082,9 +1185,10 @@ fn load_stream_manifest(
         .video
         .as_ref()
         .map(|source| {
-            VideoPlaybackHandle::start_input(
+            VideoPlaybackHandle::start_input_with_cancel(
                 source.to_media_input(&ytdl_options.lavf_options),
                 start,
+                cancel.cloned(),
             )
             .map(Arc::new)
         })
@@ -1093,10 +1197,11 @@ fn load_stream_manifest(
         .audio
         .as_ref()
         .map(|source| {
-            StreamingAudioDecodeHandle::start(
+            StreamingAudioDecodeHandle::start_with_cancel(
                 source.to_media_input(&ytdl_options.lavf_options),
                 output_spec,
                 start,
+                cancel.cloned(),
             )
             .map(Arc::new)
         })
@@ -1361,6 +1466,7 @@ mod tests {
             &YtdlOptions::default(),
             "bestaudio",
             &resolver,
+            None,
         )
         .unwrap();
         assert_eq!(resolver.calls.load(Ordering::Acquire), 2);
@@ -1386,8 +1492,99 @@ mod tests {
             &YtdlOptions::default(),
             "bestaudio",
             &resolver,
+            None,
         )
         .is_err());
         assert_eq!(resolver.calls.load(Ordering::Acquire), 1);
+    }
+    #[test]
+    fn p3_sec_003_youtube_url_detection_uses_host_and_path_boundaries() {
+        assert!(should_resolve_with_ytdl(
+            "https://www.youtube.com/watch?v=test",
+            true
+        ));
+        assert!(should_resolve_with_ytdl("https://youtu.be/abc", true));
+        assert!(should_resolve_with_ytdl(
+            "https://www.youtube.com/shorts/abc",
+            true
+        ));
+        for url in [
+            "https://evil-youtube.com/watch?v=test",
+            "https://youtube.com.evil/watch?v=test",
+            "https://youtu.be.evil/abc",
+            "https://user@youtube.com/watch?v=test",
+            "ftp://www.youtube.com/watch?v=test",
+            "https://www.youtube.com/watchevil",
+        ] {
+            assert!(!should_resolve_with_ytdl(url, true), "{url}");
+        }
+    }
+
+    #[test]
+    fn p3_error_001_non_forbidden_stream_error_emits_end_file_error_once() {
+        let session = session();
+        let mut events = session.subscribe();
+        let spec = crate::model::AudioSpec::null_default();
+        let buffer = Arc::new(crate::model::StreamingPcmBuffer::new(spec, 1.0));
+        let track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: 1.0,
+            title: "stream".to_string(),
+        };
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            Arc::clone(&buffer),
+        );
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.playback = Some(playback);
+            core.duration = Some(1.0);
+        }
+        buffer.set_error("network timeout".to_string());
+        session.emit_time_position_if_changed();
+        let mut end_files = 0;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Broadcast(value) = event {
+                if value.get("event").and_then(Value::as_str) == Some("end-file")
+                    && value.get("reason").and_then(Value::as_str) == Some("error")
+                {
+                    end_files += 1;
+                }
+            }
+        }
+        assert_eq!(end_files, 1);
+        assert!(session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .playback
+            .is_none());
+        session.emit_time_position_if_changed();
+        while events.try_recv().is_ok() {}
+    }
+    #[test]
+    fn p3_retry_004_resume_paused_state_is_preserved_across_reload() {
+        let session = session();
+        let track = AudioTrack {
+            spec: crate::model::AudioSpec::null_default(),
+            samples: vec![0.0; 96],
+            duration: 0.001,
+            title: "paused".to_string(),
+        };
+        let media = LoadedMedia {
+            duration: track.duration,
+            title: track.title.clone(),
+            audio_track: Some(track),
+            streaming_audio: None,
+            video: None,
+        };
+        session.finish_media_load(0, media, 0.0, true);
+        assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(core.pause);
+        assert!(core.playback.as_ref().expect("playback").control().paused);
     }
 }

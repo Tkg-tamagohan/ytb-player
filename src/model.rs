@@ -45,10 +45,20 @@ impl MediaInput {
         }
         let mut payload = String::new();
         for (name, value) in &self.headers {
+            if name.contains('\r')
+                || name.contains('\n')
+                || value.contains('\r')
+                || value.contains('\n')
+            {
+                continue;
+            }
             payload.push_str(name);
             payload.push_str(": ");
             payload.push_str(value);
             payload.push_str("\r\n");
+        }
+        if payload.is_empty() {
+            return None;
         }
         Some(payload)
     }
@@ -556,5 +566,19 @@ mod tests {
         buffer.clear();
         assert_eq!(buffer.produced_frames(), 0);
         assert_eq!(buffer.buffered_frames(), 0);
+    }
+    #[test]
+    fn p3_http_003_crlf_header_entries_are_not_forwarded() {
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Bad".to_string(), "ok\r\nInjected: yes".to_string());
+        headers.insert("X-Good".to_string(), "ok".to_string());
+        let input = MediaInput {
+            location: "https://example.test/media".to_string(),
+            headers,
+            lavf_options: BTreeMap::new(),
+        };
+        let payload = input.ffmpeg_headers_payload().unwrap();
+        assert!(!payload.contains("Injected"));
+        assert!(payload.contains("X-Good: ok"));
     }
 }

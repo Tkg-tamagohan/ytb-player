@@ -1,5 +1,9 @@
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -36,11 +40,22 @@ pub trait StreamResolver: Send + Sync {
 /// 実際の yt-dlp プロセスを呼ぶ解決器。
 pub struct YtdlResolver {
     options: YtdlOptions,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl YtdlResolver {
     pub fn new(options: YtdlOptions) -> Self {
-        Self { options }
+        Self {
+            options,
+            cancel: None,
+        }
+    }
+
+    pub fn with_cancel(options: YtdlOptions, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            options,
+            cancel: Some(cancel),
+        }
     }
 
     pub fn resolution_args(&self, url: &str, format_expression: &str) -> Vec<String> {
@@ -56,6 +71,7 @@ impl YtdlResolver {
         for raw in &self.options.raw_options {
             args.extend(expand_ytdl_raw_options(raw));
         }
+        args.push("--".to_string());
         args.push(url.to_string());
         args
     }
@@ -64,15 +80,72 @@ impl YtdlResolver {
 impl StreamResolver for YtdlResolver {
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError> {
         let args = self.resolution_args(url, format_expression);
-        let output = Command::new(&self.options.executable)
+        let mut child = Command::new(&self.options.executable)
             .args(&args)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|error| {
                 YtbError::StreamResolution(format!(
                     "yt-dlp を起動できません（{}）: {error}",
                     self.options.executable
                 ))
             })?;
+        let mut stdout = child.stdout.take().expect("stdout pipe を確保済み");
+        let mut stderr = child.stderr.take().expect("stderr pipe を確保済み");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output).map(|_| output)
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            stderr.read_to_end(&mut output).map(|_| output)
+        });
+        let status = loop {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(YtbError::StreamResolution(
+                    "yt-dlp 解決がキャンセルされました".to_string(),
+                ));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(YtbError::StreamResolution(format!(
+                        "yt-dlp の終了状態を取得できません: {error}"
+                    )));
+                }
+            }
+        };
+        let stdout = stdout_reader
+            .join()
+            .map_err(|_| {
+                YtbError::StreamResolution("yt-dlp stdout 読み取りに失敗しました".to_string())
+            })?
+            .map_err(|error| {
+                YtbError::StreamResolution(format!("yt-dlp stdout を読めません: {error}"))
+            })?;
+        let stderr = stderr_reader
+            .join()
+            .map_err(|_| {
+                YtbError::StreamResolution("yt-dlp stderr 読み取りに失敗しました".to_string())
+            })?
+            .map_err(|error| {
+                YtbError::StreamResolution(format!("yt-dlp stderr を読めません: {error}"))
+            })?;
+        let output = std::process::Output {
+            status,
+            stdout,
+            stderr,
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail =
@@ -86,7 +159,9 @@ impl StreamResolver for YtdlResolver {
                 output.status
             )));
         }
-        parse_stream_manifest(&output.stdout, url, format_expression, args)
+        let manifest = parse_stream_manifest(&output.stdout, url, format_expression, args)?;
+        validate_resolved_manifest_urls(&manifest)?;
+        Ok(manifest)
     }
 }
 
@@ -162,6 +237,17 @@ fn unquote_mpv_value(value: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+fn validate_resolved_manifest_urls(manifest: &StreamManifest) -> Result<(), YtbError> {
+    for source in [&manifest.video, &manifest.audio].into_iter().flatten() {
+        if !(source.url.starts_with("https://") || source.url.starts_with("http://")) {
+            return Err(YtbError::StreamResolution(
+                "yt-dlp が http/https 以外のストリーム URL を返しました".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// yt-dlp `--dump-single-json` の JSON を内部マニフェストへ正規化する。
@@ -431,5 +517,28 @@ mod tests {
         assert_eq!(manifest.expires_at_unix, Some(9));
         assert_eq!(manifest.subtitles.len(), 2);
         assert!(manifest.subtitles.iter().any(|track| track.automatic));
+    }
+    #[test]
+    fn p3_sec_001_resolution_args_end_options_before_url() {
+        let resolver = YtdlResolver::new(YtdlOptions::default());
+        let args = resolver.resolution_args("https://youtu.be/-abc", "best");
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(args[separator + 1], "https://youtu.be/-abc");
+    }
+
+    #[test]
+    fn p3_sec_002_non_http_stream_manifest_is_rejected() {
+        let json = serde_json::json!({
+            "title": "bad", "duration": 1.0, "url": "file:///etc/passwd",
+            "vcodec": "none", "acodec": "mp4a"
+        });
+        let manifest = parse_stream_manifest(
+            serde_json::to_vec(&json).unwrap().as_slice(),
+            "https://www.youtube.com/watch?v=test",
+            "best",
+            vec![],
+        )
+        .unwrap();
+        assert!(validate_resolved_manifest_urls(&manifest).is_err());
     }
 }
