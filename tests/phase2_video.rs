@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -207,6 +208,33 @@ fn p2_sync_001_late_video_frames_are_dropped_without_audio_dependency() {
     playback.stop();
 }
 
+#[test]
+fn p2_seek_002_parallel_seek_and_stop_do_not_restart_decoder() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("av.mp4");
+    generate_mp4_av(&input);
+    for _ in 0..5 {
+        let playback = Arc::new(VideoPlaybackHandle::start(&input, 0.0).unwrap());
+        let shared = playback.shared();
+        let mut joins = Vec::new();
+        for target in [0.15, 0.45] {
+            let playback = Arc::clone(&playback);
+            joins.push(std::thread::spawn(move || playback.seek(target)));
+        }
+        playback.stop();
+        for join in joins {
+            join.join().expect("seek スレッドが panic しないこと");
+        }
+        while shared.take_due_frame(999.0).is_some() {}
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            shared.queue_len(),
+            0,
+            "stop 後に decode スレッドが再起動されました"
+        );
+    }
+}
+
 fn endpoint(temp: &Path) -> PathBuf {
     #[cfg(unix)]
     {
@@ -298,6 +326,73 @@ where
     panic!("file-loaded event がありません");
 }
 
+async fn read_json_line<R>(reader: &mut R, events: &mut Vec<Value>, timeout_message: &str) -> Value
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut line))
+        .await
+        .expect(timeout_message)
+        .unwrap();
+    assert!(read > 0, "IPC 接続が閉じました");
+    let value: Value = serde_json::from_str(line.trim()).unwrap();
+    if value.get("event").is_some() {
+        events.push(value.clone());
+    }
+    value
+}
+
+async fn wait_response_collecting<R>(
+    reader: &mut R,
+    events: &mut Vec<Value>,
+    request_id: u64,
+) -> Value
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    for _ in 0..100 {
+        let value = read_json_line(reader, events, "IPC 応答がタイムアウト").await;
+        if value.get("request_id").and_then(Value::as_u64) == Some(request_id) {
+            return value;
+        }
+    }
+    panic!("request_id={request_id} の応答がありません");
+}
+
+async fn wait_time_pos_event<R>(
+    reader: &mut R,
+    events: &mut Vec<Value>,
+    matches: impl Fn(f64) -> bool,
+) -> f64
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    let is_time_pos = |value: &Value| {
+        value.get("event").and_then(Value::as_str) == Some("property-change")
+            && value.get("name").and_then(Value::as_str) == Some("time-pos")
+    };
+    if let Some(index) = events.iter().position(is_time_pos) {
+        let value = events.remove(index);
+        if let Some(data) = value.get("data").and_then(Value::as_f64) {
+            if matches(data) {
+                return data;
+            }
+        }
+    }
+    for _ in 0..100 {
+        let value = read_json_line(reader, events, "time-pos event がタイムアウト").await;
+        if is_time_pos(&value) {
+            if let Some(data) = value.get("data").and_then(Value::as_f64) {
+                if matches(data) {
+                    return data;
+                }
+            }
+        }
+    }
+    panic!("期待した time-pos event がありません");
+}
+
 async fn run_video_ipc_scenario<S>(stream: S, media: &Path, video_only: &Path)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -329,7 +424,8 @@ where
     .await;
     let response = wait_response(&mut reader, 3).await;
     assert_eq!(response["error"], "success");
-    assert!(response["data"].as_f64().unwrap() > 0.8);
+    let duration = response["data"].as_f64().unwrap();
+    assert!(duration > 0.8);
 
     send_command(
         &mut writer,
@@ -352,6 +448,28 @@ where
 
     send_command(
         &mut writer,
+        json!({"command":["observe_property",200,"time-pos"],"request_id":20}),
+    )
+    .await;
+    assert_eq!(wait_response(&mut reader, 20).await["error"], "success");
+    let mut events = Vec::new();
+    send_command(
+        &mut writer,
+        json!({"command":["seek",999.0,"absolute"],"request_id":21}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 21).await["error"],
+        "success"
+    );
+    let clamped = wait_time_pos_event(&mut reader, &mut events, |position| {
+        (position - duration).abs() < 0.02
+    })
+    .await;
+    assert!(clamped <= duration + 0.001);
+
+    send_command(
+        &mut writer,
         json!({"command":["loadfile",video_only.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":6}),
     )
     .await;
@@ -365,6 +483,17 @@ where
     let response = wait_response(&mut reader, 7).await;
     assert_eq!(response["error"], "success");
     assert!(response["data"].as_f64().unwrap() >= 0.0);
+
+    send_command(
+        &mut writer,
+        json!({"command":["observe_property",201,"time-pos"],"request_id":30}),
+    )
+    .await;
+    assert_eq!(wait_response(&mut reader, 30).await["error"], "success");
+    let mut events = Vec::new();
+    let first = wait_time_pos_event(&mut reader, &mut events, |_| true).await;
+    let second = wait_time_pos_event(&mut reader, &mut events, |position| position > first).await;
+    assert!(second > first, "first={first}, second={second}");
 
     send_command(&mut writer, json!({"command":["quit"],"request_id":8})).await;
     assert_eq!(wait_response(&mut reader, 8).await["error"], "success");

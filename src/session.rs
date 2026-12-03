@@ -552,36 +552,42 @@ impl PlayerSession {
         if !seconds.is_finite() || seconds < 0.0 {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
-        let (playback, video, has_media) = {
+        let (generation, playback, video, has_media, duration) = {
             let core = self.core.lock().expect("session core poisoned");
             (
+                core.generation,
                 core.playback.clone(),
                 core.video.clone(),
                 core.playback.is_some() || core.video.is_some(),
+                core.duration,
             )
         };
         if !has_media {
             return outcome(CommandResponse::success(None, request_id));
         }
+        let target = duration
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .map_or(seconds, |duration| seconds.min(duration));
         if let Some(playback) = &playback {
-            playback
-                .clock
-                .seek_to(seconds, playback.track.frame_count());
+            playback.clock.seek_to(target, playback.track.frame_count());
         }
         if let Some(video) = &video {
-            video.seek(seconds);
+            video.seek(target);
         }
-        self.window_link.notify_seek(seconds);
         {
             let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation {
+                return outcome(CommandResponse::success(None, request_id));
+            }
             core.eof_reached = false;
-            core.last_time_pos = Some(seconds);
-            core.fallback_base = seconds;
+            core.last_time_pos = Some(target);
+            core.fallback_base = target;
             core.fallback_started = Instant::now();
         }
+        self.window_link.notify_seek(target);
         let mut events = Vec::new();
         events.extend(self.observer_events("eof-reached", Value::Bool(false)));
-        events.extend(self.observer_events("time-pos", serde_json::json!(seconds)));
+        events.extend(self.observer_events("time-pos", serde_json::json!(target)));
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
@@ -608,6 +614,7 @@ impl PlayerSession {
                     core.pause = pause;
                     core.playback.clone()
                 };
+                self.window_link.set_paused(pause);
                 if let Some(playback) = playback {
                     playback.set_paused(pause);
                 }
@@ -665,21 +672,24 @@ impl PlayerSession {
     }
 
     fn emit_time_position_if_changed(&self) {
-        let (playback, last) = {
-            let core = self.core.lock().expect("session core poisoned");
-            (core.playback.clone(), core.last_time_pos)
-        };
-        let Some(playback) = playback else {
-            return;
-        };
-        let position = playback.position_seconds();
-        if last.is_some_and(|last| (last - position).abs() < 0.01) {
-            return;
-        }
-        {
+        let position = {
             let mut core = self.core.lock().expect("session core poisoned");
+            let position = if let Some(playback) = &core.playback {
+                playback.position_seconds()
+            } else if core.video.is_some() {
+                fallback_position(&core)
+            } else {
+                return;
+            };
+            if core
+                .last_time_pos
+                .is_some_and(|last| (last - position).abs() < 0.01)
+            {
+                return;
+            }
             core.last_time_pos = Some(position);
-        }
+            position
+        };
         let events = self.observer_events("time-pos", serde_json::json!(position));
         self.emit_events(events);
     }

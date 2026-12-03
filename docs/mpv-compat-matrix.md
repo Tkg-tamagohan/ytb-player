@@ -94,7 +94,9 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P2-DEC-001`: ローカル MP4 の映像を PTS 付き YUV420P へ decode し、wgpu オフスクリーン描画で非黒フレームを得られる。
 - `P2-DEC-002`: ローカル WebM の映像を PTS 付き YUV420P へ decode できる。
 - `P2-SEEK-001`: 映像 decode スレッドを再開し、絶対シーク後に目標時刻以降のフレームを decode できる。
+- `P2-SEEK-002`: 並列シークと停止が競合しても decode スレッドを二重起動または再起動しない。
 - `P2-SYNC-001`: 音声マスタークロックより遅れた未表示フレームだけを落とし、音声パケットの破棄に依存しない。
-- `P2-IPC-001`: IPC で `video-params`、`duration`、`seek seconds absolute`、`time-pos` を往復でき、映像-only 入力でも `time-pos` を返せる。
+- `P2-SYNC-002`: 映像-only 入力で pause 中はフォールバッククロックを止め、再開後は停止位置から進める。
+- `P2-IPC-001`: IPC で `video-params`、`duration`、`seek seconds absolute`、`time-pos` を往復でき、映像-only 入力でも `time-pos` を返せる。duration 超過シークはクランプされ、映像-only の `time-pos` observer 通知も継続する。
 - `P2-WIN-001`: Windows 実ウィンドウでローカル MP4 の映像が連続表示される。
 - `P2-WIN-002`: Windows 実ウィンドウで基本シーク後の映像表示が更新される。

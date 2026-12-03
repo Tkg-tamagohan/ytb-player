@@ -18,7 +18,7 @@ use crate::render::{GpuYuvRenderer, SurfaceDrawResult};
 pub struct WindowPlaybackLink {
     video: Mutex<Option<Arc<VideoPlaybackShared>>>,
     audio: Mutex<Option<Arc<PlaybackShared>>>,
-    fallback_clock: Mutex<Option<(Instant, f64)>>,
+    fallback_clock: Mutex<Option<(Instant, f64, bool)>>,
     shutdown: AtomicBool,
 }
 
@@ -43,11 +43,12 @@ impl WindowPlaybackLink {
         *self
             .fallback_clock
             .lock()
-            .expect("window fallback clock poisoned") = Some((Instant::now(), start_seconds));
+            .expect("window fallback clock poisoned") =
+            Some((Instant::now(), start_seconds, false));
     }
 
     pub fn notify_seek(&self, seconds: f64) {
-        if let Some((instant, base)) = self
+        if let Some((instant, base, _)) = self
             .fallback_clock
             .lock()
             .expect("window fallback clock poisoned")
@@ -58,11 +59,36 @@ impl WindowPlaybackLink {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        if let Some((instant, base, current)) = self
+            .fallback_clock
+            .lock()
+            .expect("window fallback clock poisoned")
+            .as_mut()
+        {
+            if paused == *current {
+                return;
+            }
+            if paused {
+                *base += instant.elapsed().as_secs_f64();
+            } else {
+                *instant = Instant::now();
+            }
+            *current = paused;
+        }
+    }
+
     pub fn fallback_seconds(&self) -> f64 {
         self.fallback_clock
             .lock()
             .expect("window fallback clock poisoned")
-            .map(|(instant, base)| base + instant.elapsed().as_secs_f64())
+            .map(|(instant, base, paused)| {
+                if paused {
+                    base
+                } else {
+                    base + instant.elapsed().as_secs_f64()
+                }
+            })
             .unwrap_or(0.0)
     }
 
@@ -319,4 +345,25 @@ pub fn run_player_window(link: Arc<WindowPlaybackLink>, title: String) -> Result
         return Err(YtbError::Render(error));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_sync_002_video_only_fallback_clock_pauses_and_resumes() {
+        let link = WindowPlaybackLink::new();
+        link.set_playback(None, None, 0.2);
+        std::thread::sleep(Duration::from_millis(10));
+        link.set_paused(true);
+        let paused = link.fallback_seconds();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(link.fallback_seconds(), paused);
+        link.set_paused(false);
+        std::thread::sleep(Duration::from_millis(5));
+        let resumed = link.fallback_seconds();
+        assert!(resumed >= paused, "paused={paused}, resumed={resumed}");
+        assert!(resumed < paused + 0.2, "paused={paused}, resumed={resumed}");
+    }
 }

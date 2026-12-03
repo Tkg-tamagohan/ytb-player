@@ -229,6 +229,8 @@ pub struct VideoPlaybackHandle {
     path: PathBuf,
     shared: Arc<VideoPlaybackShared>,
     task: Mutex<Option<DecodeTask>>,
+    operation: Mutex<()>,
+    stopped: AtomicBool,
 }
 
 impl VideoPlaybackHandle {
@@ -238,6 +240,8 @@ impl VideoPlaybackHandle {
             path: path.to_path_buf(),
             shared: Arc::new(VideoPlaybackShared::new(probe.params)),
             task: Mutex::new(None),
+            operation: Mutex::new(()),
+            stopped: AtomicBool::new(false),
         };
         handle.spawn_decoder(start_seconds);
         Ok(handle)
@@ -248,12 +252,21 @@ impl VideoPlaybackHandle {
     }
 
     pub fn seek(&self, seconds: f64) {
+        let _operation = self.operation.lock().expect("video operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         self.stop_task();
         self.shared.clear();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         self.spawn_decoder(seconds);
     }
 
     pub fn stop(&self) {
+        let _operation = self.operation.lock().expect("video operation poisoned");
+        self.stopped.store(true, Ordering::Release);
         self.stop_task();
     }
 
