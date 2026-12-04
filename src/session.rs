@@ -1104,7 +1104,7 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let (video, position, sid, tracks) = {
+        let (video, position, sid, tracks, cancel) = {
             let core = self.core.lock().expect("session core poisoned");
             let position = core
                 .playback
@@ -1116,9 +1116,10 @@ impl PlayerSession {
                 position,
                 core.sid,
                 core.subtitles.clone(),
+                core.active_load_cancel.clone(),
             )
         };
-        let lines = selected_subtitle_lines(sid, &tracks, position);
+        let lines = selected_subtitle_lines(sid, &tracks, position, cancel.as_ref());
         let result = (|| -> Result<(), crate::error::YtbError> {
             let video = video.ok_or_else(|| {
                 crate::error::YtbError::InvalidInput(
@@ -1440,28 +1441,35 @@ fn selected_subtitle_track(core: &SessionCore) -> Option<&SubtitleTrack> {
     }
 }
 
-fn loaded_subtitle_lines(track: &SubtitleTrack, position: f64) -> Option<Vec<String>> {
-    track.ensure_loaded().then(|| track.lines_at(position))
+fn loaded_subtitle_lines(
+    track: &SubtitleTrack,
+    position: f64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<Vec<String>> {
+    track
+        .ensure_loaded_with_cancel(cancel)
+        .then(|| track.lines_at(position))
 }
 
 fn selected_subtitle_lines(
     selection: SidSelection,
     tracks: &[SubtitleTrack],
     position: f64,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Vec<String> {
     match selection {
         SidSelection::No => Vec::new(),
         SidSelection::Track(id) => tracks
             .iter()
             .find(|track| track.id == id)
-            .and_then(|track| loaded_subtitle_lines(track, position))
+            .and_then(|track| loaded_subtitle_lines(track, position, cancel))
             .unwrap_or_default(),
         SidSelection::Auto => tracks
             .iter()
             .filter(|track| !track.automatic)
             .chain(tracks.iter().filter(|track| track.automatic))
             .filter(|track| !track.is_failed())
-            .find_map(|track| loaded_subtitle_lines(track, position))
+            .find_map(|track| loaded_subtitle_lines(track, position, cancel))
             .unwrap_or_default(),
     }
 }

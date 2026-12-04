@@ -160,6 +160,7 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 
 - `P5-VTT-001`: WebVTT の timestamp、cue 本文、inline tag 除去、HTML entity 復号を仕様どおり解釈できる。
 - `P5-VTT-002`: WebVTT ヘッダを欠く入力と表示キューを持たない入力を字幕トラックとして受理しない。
+- `P5-VTT-005`: キャンセル済みトークンを持つ字幕読み込みを途中で停止する。
 - `P5-PNG-001`: システムフォントで字幕グリフを RGBA フレームへ合成できる。
 - `P5-IPC-001`: `track-list` へ WebVTT 字幕だけを載せ、`sid` の `auto` / `no` / 数値切替を IPC から行える。`sid` 切替で `track-list` の選択状態通知も行い、シーク直後 1 回の `screenshot-to-file` が成功し、PNG で字幕あり・切替後・`sid=no` の差分を確認できる。非文字列の描画モードは `invalid parameter` とする。
 - `P5-SHOT-001`: フレームキャッシュ eviction 後も最後に提示した現在フレームを screenshot 用へ引ける。

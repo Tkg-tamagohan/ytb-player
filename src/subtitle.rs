@@ -79,7 +79,9 @@ impl SubtitleTrack {
         let result = std::thread::scope(|scope| {
             let source = self.source.clone();
             match scope
-                .spawn(move || fetch_subtitle_text(&source).and_then(|text| parse_webvtt(&text)))
+                .spawn(move || {
+                    fetch_subtitle_text(&source, cancel).and_then(|text| parse_webvtt(&text))
+                })
                 .join()
             {
                 Ok(result) => result,
@@ -183,7 +185,10 @@ fn subtitle_client() -> Result<&'static reqwest::blocking::Client, YtbError> {
         })
 }
 
-fn fetch_subtitle_text(stream: &SubtitleStream) -> Result<String, YtbError> {
+fn fetch_subtitle_text(
+    stream: &SubtitleStream,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, YtbError> {
     if !(stream.url.starts_with("https://") || stream.url.starts_with("http://")) {
         return Err(YtbError::StreamResolution(
             "字幕 URL は http/https だけを受理します".to_string(),
@@ -209,19 +214,34 @@ fn fetch_subtitle_text(stream: &SubtitleStream) -> Result<String, YtbError> {
             "WebVTT 字幕がサイズ上限を超えています".to_string(),
         ));
     }
-    read_utf8_limited(&mut response, MAX_SUBTITLE_BYTES)
+    read_utf8_limited(&mut response, MAX_SUBTITLE_BYTES, cancel)
 }
 
-fn read_utf8_limited(reader: impl Read, max_bytes: u64) -> Result<String, YtbError> {
+fn read_utf8_limited(
+    mut reader: impl Read,
+    max_bytes: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, YtbError> {
     let mut bytes = Vec::new();
-    reader
-        .take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| YtbError::StreamResolution(format!("WebVTT 字幕を読めません: {error}")))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(YtbError::StreamResolution(
-            "WebVTT 字幕がサイズ上限を超えています".to_string(),
-        ));
+    let mut chunk = [0_u8; 8192];
+    loop {
+        if is_cancelled(cancel) {
+            return Err(YtbError::StreamResolution(
+                "WebVTT 字幕の読み込みがキャンセルされました".to_string(),
+            ));
+        }
+        let read = reader.read(&mut chunk).map_err(|error| {
+            YtbError::StreamResolution(format!("WebVTT 字幕を読めません: {error}"))
+        })?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() as u64 > max_bytes {
+            return Err(YtbError::StreamResolution(
+                "WebVTT 字幕がサイズ上限を超えています".to_string(),
+            ));
+        }
     }
     String::from_utf8(bytes).map_err(|error| {
         YtbError::StreamResolution(format!("WebVTT 字幕が UTF-8 ではありません: {error}"))
@@ -643,8 +663,15 @@ mod tests {
 
     #[test]
     fn p5_vtt_004_utf8_reader_enforces_size_limit() {
-        assert_eq!(read_utf8_limited("abc".as_bytes(), 3).unwrap(), "abc");
-        assert!(read_utf8_limited("abcd".as_bytes(), 3).is_err());
+        assert_eq!(read_utf8_limited("abc".as_bytes(), 3, None).unwrap(), "abc");
+        assert!(read_utf8_limited("abcd".as_bytes(), 3, None).is_err());
+    }
+
+    #[test]
+    fn p5_vtt_005_cancelled_utf8_reader_stops_loading() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let error = read_utf8_limited("abc".as_bytes(), 3, Some(&cancel)).unwrap_err();
+        assert!(error.to_string().contains("キャンセル"));
     }
 
     #[test]
