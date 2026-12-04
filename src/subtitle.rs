@@ -1,10 +1,15 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use fontdue::{Font, FontSettings};
 
 use crate::error::YtbError;
 use crate::model::{RgbaFrame, SubtitleStream};
+
+const MAX_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// WebVTT の 1 キュー。テキストは表示行へ分解済みとする。
 #[derive(Debug, Clone, PartialEq)]
@@ -20,24 +25,121 @@ impl SubtitleCue {
     }
 }
 
+#[derive(Debug)]
+enum SubtitleTrackState {
+    NotLoaded,
+    Loading,
+    Loaded(Vec<SubtitleCue>),
+    Failed,
+}
+
 /// 再生中に選択できる WebVTT 字幕トラック。
-#[derive(Debug, Clone, PartialEq)]
+/// 本文は選択時だけ取得し、取得結果を全複製で共有する。
+#[derive(Debug, Clone)]
 pub struct SubtitleTrack {
     pub id: u64,
     pub language: String,
     pub automatic: bool,
-    pub cues: Vec<SubtitleCue>,
+    source: SubtitleStream,
+    state: Arc<Mutex<SubtitleTrackState>>,
 }
 
 impl SubtitleTrack {
-    pub fn cue_at(&self, seconds: f64) -> Option<&SubtitleCue> {
-        self.cues.iter().find(|cue| cue.contains(seconds))
+    fn new(id: u64, source: SubtitleStream) -> Self {
+        Self {
+            id,
+            language: source.language.clone(),
+            automatic: source.automatic,
+            source,
+            state: Arc::new(Mutex::new(SubtitleTrackState::NotLoaded)),
+        }
+    }
+
+    /// 必要なトラックだけを取得して検証する。成功したかを返し、
+    /// 取得失敗と不正な WebVTT は後続の自動選択対象から外す。
+    pub fn ensure_loaded(&self) -> bool {
+        self.ensure_loaded_with_cancel(None)
+    }
+
+    pub fn ensure_loaded_with_cancel(&self, cancel: Option<&Arc<AtomicBool>>) -> bool {
+        {
+            let mut state = self.state.lock().expect("subtitle state poisoned");
+            match &*state {
+                SubtitleTrackState::Loaded(_) => return true,
+                SubtitleTrackState::Failed | SubtitleTrackState::Loading => return false,
+                SubtitleTrackState::NotLoaded => {
+                    *state = SubtitleTrackState::Loading;
+                }
+            }
+        }
+        if is_cancelled(cancel) {
+            self.reset_not_loaded();
+            return false;
+        }
+        let result = std::thread::scope(|scope| {
+            let source = self.source.clone();
+            match scope
+                .spawn(move || fetch_subtitle_text(&source).and_then(|text| parse_webvtt(&text)))
+                .join()
+            {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+        if is_cancelled(cancel) {
+            self.reset_not_loaded();
+            return false;
+        }
+        let mut state = self.state.lock().expect("subtitle state poisoned");
+        match result {
+            Ok(cues) => {
+                *state = SubtitleTrackState::Loaded(cues);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, language = %self.language, "WebVTT 字幕を読み込めません");
+                *state = SubtitleTrackState::Failed;
+                false
+            }
+        }
+    }
+
+    fn reset_not_loaded(&self) {
+        *self.state.lock().expect("subtitle state poisoned") = SubtitleTrackState::NotLoaded;
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(
+            &*self.state.lock().expect("subtitle state poisoned"),
+            SubtitleTrackState::Failed
+        )
+    }
+
+    /// 指定時刻に有効な全キューの表示行を返す。未取得または失敗時は空列を返す。
+    pub fn lines_at(&self, seconds: f64) -> Vec<String> {
+        let state = self.state.lock().expect("subtitle state poisoned");
+        let SubtitleTrackState::Loaded(cues) = &*state else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        for cue in cues.iter().filter(|cue| cue.contains(seconds)) {
+            for line in &cue.lines {
+                if lines.last() != Some(line) {
+                    lines.push(line.clone());
+                }
+            }
+        }
+        lines
     }
 }
 
-/// yt-dlp の字幕候補から WebVTT だけを選び、内容を取得して再生用トラックへ変換する。
-/// 1 トラックの取得失敗で映像再生や `track-list` 登録は失敗させず、そのトラックは空キューで保持する。
-pub fn load_subtitle_tracks(streams: &[SubtitleStream]) -> Vec<SubtitleTrack> {
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+}
+
+/// yt-dlp の字幕候補から WebVTT だけを選び、メタデータを再生用トラックへ変換する。
+/// ネットワーク取得はここでは行わず、選択されたトラックの `ensure_loaded` で行う。
+pub fn subtitle_tracks_from_streams(streams: &[SubtitleStream]) -> Vec<SubtitleTrack> {
     let mut selected = Vec::<(usize, &SubtitleStream)>::new();
     for stream in streams {
         if !is_webvtt_stream(stream) {
@@ -50,29 +152,10 @@ pub fn load_subtitle_tracks(streams: &[SubtitleStream]) -> Vec<SubtitleTrack> {
         }
         selected.push((selected.len() + 1, stream));
     }
-    let mut tracks = Vec::new();
-    for (id, stream) in selected {
-        let cues = match fetch_subtitle_text(stream) {
-            Ok(text) => match parse_webvtt(&text) {
-                Ok(cues) => cues,
-                Err(error) => {
-                    tracing::warn!(%error, language = %stream.language, "不正な WebVTT 字幕を登録しない");
-                    continue;
-                }
-            },
-            Err(error) => {
-                tracing::warn!(%error, language = %stream.language, "WebVTT 字幕を未取得のまま登録");
-                Vec::new()
-            }
-        };
-        tracks.push(SubtitleTrack {
-            id: id as u64,
-            language: stream.language.clone(),
-            automatic: stream.automatic,
-            cues,
-        });
-    }
-    tracks
+    selected
+        .into_iter()
+        .map(|(id, stream)| SubtitleTrack::new(id as u64, stream.clone()))
+        .collect()
 }
 
 fn is_webvtt_stream(stream: &SubtitleStream) -> bool {
@@ -85,29 +168,64 @@ fn is_webvtt_stream(stream: &SubtitleStream) -> bool {
             .ends_with(".vtt")
 }
 
+fn subtitle_client() -> Result<&'static reqwest::blocking::Client, YtbError> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| {
+            YtbError::StreamResolution(format!("字幕 HTTP client を作れません: {error}"))
+        })
+}
+
 fn fetch_subtitle_text(stream: &SubtitleStream) -> Result<String, YtbError> {
-    if stream.url.starts_with("https://") || stream.url.starts_with("http://") {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|error| {
-                YtbError::StreamResolution(format!("字幕 HTTP client を作れません: {error}"))
-            })?;
-        let mut request = client.get(&stream.url);
-        for (name, value) in &stream.headers {
-            if is_valid_header(name, value) {
-                request = request.header(name, value);
-            }
-        }
-        return request
-            .send()
-            .and_then(|response| response.error_for_status())
-            .and_then(|response| response.text())
-            .map_err(|error| {
-                YtbError::StreamResolution(format!("WebVTT 字幕を取得できません: {error}"))
-            });
+    if !(stream.url.starts_with("https://") || stream.url.starts_with("http://")) {
+        return Err(YtbError::StreamResolution(
+            "字幕 URL は http/https だけを受理します".to_string(),
+        ));
     }
-    std::fs::read_to_string(&stream.url).map_err(YtbError::Io)
+    let mut request = subtitle_client()?.get(&stream.url);
+    for (name, value) in &stream.headers {
+        if is_valid_header(name, value) {
+            request = request.header(name, value);
+        }
+    }
+    let mut response = request
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| {
+            YtbError::StreamResolution(format!("WebVTT 字幕を取得できません: {error}"))
+        })?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_SUBTITLE_BYTES)
+    {
+        return Err(YtbError::StreamResolution(
+            "WebVTT 字幕がサイズ上限を超えています".to_string(),
+        ));
+    }
+    read_utf8_limited(&mut response, MAX_SUBTITLE_BYTES)
+}
+
+fn read_utf8_limited(reader: impl Read, max_bytes: u64) -> Result<String, YtbError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| YtbError::StreamResolution(format!("WebVTT 字幕を読めません: {error}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(YtbError::StreamResolution(
+            "WebVTT 字幕がサイズ上限を超えています".to_string(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        YtbError::StreamResolution(format!("WebVTT 字幕が UTF-8 ではありません: {error}"))
+    })
 }
 
 fn is_valid_header(name: &str, value: &str) -> bool {
@@ -188,23 +306,33 @@ fn parse_timestamp(input: &str) -> Option<f64> {
         return None;
     }
     let hours = if parts.len() == 3 {
-        parts[0].parse::<f64>().ok()?
+        parse_ascii_digits(parts[0])?
     } else {
-        0.0
+        0
     };
     let minutes_index = usize::from(parts.len() == 3);
-    let minutes = parts[minutes_index].parse::<f64>().ok()?;
-    let seconds_part = parts[minutes_index + 1];
-    let (seconds_text, fraction_text) = seconds_part
-        .split_once('.')
-        .or_else(|| seconds_part.split_once(','))?;
-    let seconds = seconds_text.parse::<f64>().ok()?;
-    let mut fraction_digits = fraction_text.chars().take(3).collect::<String>();
-    while fraction_digits.len() < 3 {
-        fraction_digits.push('0');
+    if parts[minutes_index].len() != 2 {
+        return None;
     }
-    let millis = fraction_digits.parse::<f64>().ok()?;
-    Some(hours * 3600.0 + minutes * 60.0 + seconds + millis / 1000.0)
+    let minutes = parse_ascii_digits(parts[minutes_index])?;
+    let seconds_part = parts[minutes_index + 1];
+    let (seconds_text, fraction_text) = seconds_part.split_once('.')?;
+    if seconds_text.len() != 2 || fraction_text.len() != 3 {
+        return None;
+    }
+    let seconds = parse_ascii_digits(seconds_text)?;
+    let millis = parse_ascii_digits(fraction_text)?;
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    Some((hours * 3600 + minutes * 60 + seconds) as f64 + millis as f64 / 1000.0)
+}
+
+fn parse_ascii_digits(input: &str) -> Option<u64> {
+    if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    input.parse().ok()
 }
 
 fn strip_tags(line: &str) -> String {
@@ -222,13 +350,59 @@ fn strip_tags(line: &str) -> String {
 }
 
 fn decode_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
+    let mut output = String::new();
+    let mut rest = input;
+    while let Some(ampersand) = rest.find('&') {
+        output.push_str(&rest[..ampersand]);
+        let entity_start = &rest[ampersand..];
+        let Some(semicolon) = entity_start.find(';') else {
+            output.push('&');
+            rest = &entity_start[1..];
+            continue;
+        };
+        if semicolon > 32 {
+            output.push('&');
+            rest = &entity_start[1..];
+            continue;
+        }
+        let entity = &entity_start[1..semicolon];
+        if let Some(decoded) = decode_entity(entity) {
+            output.push_str(&decoded);
+            rest = &entity_start[semicolon + 1..];
+        } else {
+            output.push('&');
+            rest = &entity_start[1..];
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    match entity {
+        "amp" => return Some("&".to_string()),
+        "lt" => return Some("<".to_string()),
+        "gt" => return Some(">".to_string()),
+        "quot" => return Some("\"".to_string()),
+        "apos" => return Some("'".to_string()),
+        "nbsp" => return Some("\u{a0}".to_string()),
+        "lrm" => return Some("\u{200e}".to_string()),
+        "rlm" => return Some("\u{200f}".to_string()),
+        _ => {}
+    }
+    let (digits, radix) = if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        (hex, 16)
+    } else {
+        (entity.strip_prefix('#')?, 10)
+    };
+    if digits.is_empty() || !digits.chars().all(|character| character.is_digit(radix)) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, radix).ok()?;
+    char::from_u32(value).map(|character| character.to_string())
 }
 
 /// システムフォントを使う簡易字幕レンダラー。
@@ -300,6 +474,8 @@ fn default_font_path() -> Option<PathBuf> {
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
         "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
         "/System/Library/Fonts/Helvetica.ttc",
     ];
@@ -425,6 +601,50 @@ mod tests {
     fn p5_vtt_002_invalid_or_empty_webvtt_is_rejected() {
         assert!(parse_webvtt("not vtt").is_err());
         assert!(parse_webvtt("WEBVTT\n\nNOTE ignored\n").is_err());
+        assert!(
+            parse_webvtt("WEBVTT\n\n00:NaN:00.000 --> 00:00:05.000\nbad\n")
+                .unwrap_err()
+                .to_string()
+                .contains("表示可能")
+        );
+        assert!(
+            parse_webvtt("WEBVTT\n\n00:60:00.000 --> 00:61:00.000\nbad\n")
+                .unwrap_err()
+                .to_string()
+                .contains("表示可能")
+        );
+    }
+
+    #[test]
+    fn p5_vtt_003_entities_decode_once_and_overlapping_cues_are_combined() {
+        assert_eq!(
+            decode_entities("&amp;lt; &lt; &apos; &#x27; &#160;"),
+            "&lt; < ' ' \u{a0}"
+        );
+        let cues = parse_webvtt(
+            "WEBVTT\n\n00:00.000 --> 00:02.000\nfirst\n\n00:01.000 --> 00:03.000\nsecond\n",
+        )
+        .unwrap();
+        let track = SubtitleTrack {
+            id: 1,
+            language: "en".to_string(),
+            automatic: false,
+            source: SubtitleStream {
+                url: "https://example.invalid/a.vtt".to_string(),
+                language: "en".to_string(),
+                extension: "vtt".to_string(),
+                automatic: false,
+                headers: Default::default(),
+            },
+            state: Arc::new(Mutex::new(SubtitleTrackState::Loaded(cues))),
+        };
+        assert_eq!(track.lines_at(1.5), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn p5_vtt_004_utf8_reader_enforces_size_limit() {
+        assert_eq!(read_utf8_limited("abc".as_bytes(), 3).unwrap(), "abc");
+        assert!(read_utf8_limited("abcd".as_bytes(), 3).is_err());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::model::{AudioTrack, PlaybackControl, StreamManifest};
 use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
-use crate::subtitle::{load_subtitle_tracks, SubtitleRenderer, SubtitleTrack};
+use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
 use crate::window::WindowPlaybackLink;
 use crate::ytdl::{StreamResolver, YtdlOptions, YtdlResolver};
 
@@ -316,11 +316,11 @@ impl PlayerSession {
                 let Some(path) = request.command.get(1).and_then(Value::as_str) else {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 };
-                let mode = request
-                    .command
-                    .get(2)
-                    .and_then(Value::as_str)
-                    .unwrap_or("subtitles");
+                let mode = match request.command.get(2) {
+                    None => "subtitles",
+                    Some(Value::String(mode)) => mode.as_str(),
+                    Some(_) => return outcome(CommandResponse::invalid_parameter(request_id)),
+                };
                 if mode != "subtitles" {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 }
@@ -533,8 +533,15 @@ impl PlayerSession {
             core.sink_handle = sink_handle;
             core.streaming_audio = streaming_audio;
             core.video = video;
+            let previous_sid = core.sid;
             core.subtitles = media.subtitles.clone();
-            core.sid = SidSelection::Auto;
+            core.sid = match previous_sid {
+                SidSelection::Track(id) if core.subtitles.iter().any(|track| track.id == id) => {
+                    previous_sid
+                }
+                SidSelection::No => SidSelection::No,
+                _ => SidSelection::Auto,
+            };
             core.last_time_pos = None;
             core.fallback_base = start;
             core.fallback_started = Instant::now();
@@ -1056,7 +1063,12 @@ impl PlayerSession {
         }
         // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
         let notify_value = self.property_value(property).unwrap_or(value);
-        let events = self.observer_events(property, notify_value);
+        let mut events = self.observer_events(property, notify_value);
+        if property == "sid" {
+            if let Some(track_list) = self.property_value("track-list") {
+                events.extend(self.observer_events("track-list", track_list));
+            }
+        }
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
@@ -1092,18 +1104,21 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let (video, position, lines) = {
+        let (video, position, sid, tracks) = {
             let core = self.core.lock().expect("session core poisoned");
             let position = core
                 .playback
                 .as_ref()
                 .map(|playback| playback.position_seconds())
                 .unwrap_or_else(|| fallback_position(&core));
-            let lines = selected_subtitle_track(&core)
-                .and_then(|track| track.cue_at(position))
-                .map(|cue| cue.lines.clone());
-            (core.video.clone(), position, lines)
+            (
+                core.video.clone(),
+                position,
+                core.sid,
+                core.subtitles.clone(),
+            )
         };
+        let lines = selected_subtitle_lines(sid, &tracks, position);
         let result = (|| -> Result<(), crate::error::YtbError> {
             let video = video.ok_or_else(|| {
                 crate::error::YtbError::InvalidInput(
@@ -1119,7 +1134,7 @@ impl PlayerSession {
                     )
                 })?;
             let mut rgba = crate::render::render_yuv420_offscreen(&frame.frame)?;
-            if let Some(lines) = lines {
+            if !lines.is_empty() {
                 SubtitleRenderer::system_default()?.render(&mut rgba, &lines)?;
             }
             crate::render::write_png(&rgba, path)
@@ -1415,8 +1430,39 @@ fn selected_subtitle_track(core: &SessionCore) -> Option<&SubtitleTrack> {
         SidSelection::Auto => core
             .subtitles
             .iter()
+            .filter(|track| !track.is_failed())
             .find(|track| !track.automatic)
-            .or_else(|| core.subtitles.first()),
+            .or_else(|| {
+                core.subtitles
+                    .iter()
+                    .find(|track| track.automatic && !track.is_failed())
+            }),
+    }
+}
+
+fn loaded_subtitle_lines(track: &SubtitleTrack, position: f64) -> Option<Vec<String>> {
+    track.ensure_loaded().then(|| track.lines_at(position))
+}
+
+fn selected_subtitle_lines(
+    selection: SidSelection,
+    tracks: &[SubtitleTrack],
+    position: f64,
+) -> Vec<String> {
+    match selection {
+        SidSelection::No => Vec::new(),
+        SidSelection::Track(id) => tracks
+            .iter()
+            .find(|track| track.id == id)
+            .and_then(|track| loaded_subtitle_lines(track, position))
+            .unwrap_or_default(),
+        SidSelection::Auto => tracks
+            .iter()
+            .filter(|track| !track.automatic)
+            .chain(tracks.iter().filter(|track| track.automatic))
+            .filter(|track| !track.is_failed())
+            .find_map(|track| loaded_subtitle_lines(track, position))
+            .unwrap_or_default(),
     }
 }
 
@@ -1700,7 +1746,7 @@ fn load_stream_manifest(
     } else {
         0.0
     };
-    let subtitles = load_subtitle_tracks(&manifest.subtitles);
+    let subtitles = subtitle_tracks_from_streams(&manifest.subtitles);
     Ok(LoadedMedia {
         audio_track,
         streaming_audio,

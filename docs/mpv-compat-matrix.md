@@ -39,7 +39,7 @@
 | P0-CMD-006 | `seek seconds absolute` | 秒数を映像時刻として解釈する。 | Phase 2 で実装 |
 | P0-CMD-007 | `frame-step` `frame-back-step` | 表示コマへ進退する。 | Phase 2 以降 |
 | P0-CMD-008 | `script-message yb_frame_step` `script-message yb_frame_back_step` | wheel.lua 相当の操作をネイティブ実装へ写像する。 | Phase 2 以降 |
-| P0-CMD-009 | `screenshot-to-file <path>` | 現在フレームを PNG 出力する。Phase 5 では `subtitles` モードで選択字幕を合成する。 | Phase 5 で実装 |
+| P0-CMD-009 | `screenshot-to-file <path>` | 現在フレームを PNG 出力する。Phase 5 では `subtitles` モードで選択字幕を PNG へ合成する。再生ウィンドウへの字幕オーバーレイは Phase 5 の対象外。 | Phase 5 で実装 |
 | P0-CMD-010 | `show-text` `print-text` `expand-text` | ログ互換として受理する。 | Phase 1 以降 |
 | P0-CMD-011 | `change-list ytdl-raw-options append verbose=` | yt-dlp へ verbose を追加する。 | Phase 3 で実装 |
 | P0-CMD-012 | `quit` | ワーカーを終了する。 | Phase 1 以降 |
@@ -161,5 +161,6 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P5-VTT-001`: WebVTT の timestamp、cue 本文、inline tag 除去、HTML entity 復号を仕様どおり解釈できる。
 - `P5-VTT-002`: WebVTT ヘッダを欠く入力と表示キューを持たない入力を字幕トラックとして受理しない。
 - `P5-PNG-001`: システムフォントで字幕グリフを RGBA フレームへ合成できる。
-- `P5-IPC-001`: `track-list` へ WebVTT 字幕だけを載せ、`sid` の `auto` / `no` / 数値切替を IPC から行える。字幕合成済み `screenshot-to-file` の PNG で字幕あり・切替後・`sid=no` の差分を確認できる。
+- `P5-IPC-001`: `track-list` へ WebVTT 字幕だけを載せ、`sid` の `auto` / `no` / 数値切替を IPC から行える。`sid` 切替で `track-list` の選択状態通知も行い、シーク直後 1 回の `screenshot-to-file` が成功し、PNG で字幕あり・切替後・`sid=no` の差分を確認できる。非文字列の描画モードは `invalid parameter` とする。
+- `P5-SHOT-001`: フレームキャッシュ eviction 後も最後に提示した現在フレームを screenshot 用へ引ける。
 - `P5-YTD-001`: yt-dlp が同じ言語へ WebVTT と SRV3 を返したとき、Phase 5 では WebVTT だけを選択対象とし、SRV3 を `track-list` へ出さない。

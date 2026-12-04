@@ -369,7 +369,7 @@ async fn set_property<R, W>(
     assert_eq!(response["error"], "success", "{name}: {response}");
 }
 
-async fn screenshot_until_success<R, W>(
+async fn screenshot_once<R, W>(
     reader: &mut R,
     writer: &mut W,
     events: &mut Vec<Value>,
@@ -379,20 +379,21 @@ async fn screenshot_until_success<R, W>(
     R: AsyncBufReadExt + Unpin,
     W: AsyncWrite + Unpin,
 {
-    for attempt in 0..40 {
-        let request_id = first_request_id + attempt;
-        send_command(
-            writer,
-            json!({"command":["screenshot-to-file",path.to_string_lossy(),"subtitles"],"request_id":request_id}),
-        )
-        .await;
-        let response = wait_response(reader, events, request_id).await;
-        if response["error"] == "success" && path.is_file() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("screenshot-to-file が成功しません: {}", path.display());
+    send_command(
+        writer,
+        json!({"command":["screenshot-to-file",path.to_string_lossy(),"subtitles"],"request_id":first_request_id}),
+    )
+    .await;
+    let response = wait_response(reader, events, first_request_id).await;
+    assert_eq!(
+        response["error"], "success",
+        "screenshot response: {response}"
+    );
+    assert!(
+        path.is_file(),
+        "screenshot がありません: {}",
+        path.display()
+    );
 }
 
 fn bright_pixel_count(path: &Path) -> usize {
@@ -483,16 +484,37 @@ where
         "success"
     );
 
+    send_command(
+        &mut writer,
+        json!({"command":["screenshot-to-file",screenshot_dir.join("bad.png").to_string_lossy(),123],"request_id":98}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 98).await["error"],
+        "invalid parameter"
+    );
+
     let en_png = screenshot_dir.join("en.png");
-    screenshot_until_success(&mut reader, &mut writer, &mut events, 100, &en_png).await;
+    screenshot_once(&mut reader, &mut writer, &mut events, 100, &en_png).await;
 
     set_property(&mut reader, &mut writer, &mut events, 7, "sid", json!(2)).await;
     assert_eq!(
         get_property(&mut reader, &mut writer, &mut events, 8, "sid").await,
         2
     );
+    assert!(events.iter().any(|event| {
+        event.get("name").and_then(Value::as_str) == Some("track-list")
+            && event
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|tracks| {
+                    tracks
+                        .iter()
+                        .any(|track| track["id"] == 2 && track["selected"] == true)
+                })
+    }));
     let ja_png = screenshot_dir.join("ja.png");
-    screenshot_until_success(&mut reader, &mut writer, &mut events, 200, &ja_png).await;
+    screenshot_once(&mut reader, &mut writer, &mut events, 200, &ja_png).await;
 
     set_property(&mut reader, &mut writer, &mut events, 9, "sid", json!("no")).await;
     assert_eq!(
@@ -500,7 +522,7 @@ where
         "no"
     );
     let no_png = screenshot_dir.join("no.png");
-    screenshot_until_success(&mut reader, &mut writer, &mut events, 300, &no_png).await;
+    screenshot_once(&mut reader, &mut writer, &mut events, 300, &no_png).await;
 
     set_property(
         &mut reader,
@@ -604,20 +626,19 @@ async fn p5_ipc_001_subtitle_track_switching_and_composited_screenshot() {
 
 #[test]
 fn p5_ytdl_001_webvtt_is_preferred_and_srv3_is_not_exposed() {
-    let temp = tempfile::tempdir().unwrap();
-    let vtt_path = temp.path().join("captions.vtt");
-    std::fs::write(
-        &vtt_path,
-        "WEBVTT
+    let server = StaticHttpServer::start(vec![(
+        "/captions.vtt".to_string(),
+        b"WEBVTT
 
 00:00:00.000 --> 00:00:01.000
 hello
-",
-    )
-    .unwrap();
+"
+        .to_vec(),
+        "text/vtt",
+    )]);
     let streams = [
         ytb_player::model::SubtitleStream {
-            url: vtt_path.to_string_lossy().to_string(),
+            url: server.url("/captions.vtt"),
             language: "en".to_string(),
             extension: "vtt".to_string(),
             automatic: false,
@@ -631,8 +652,10 @@ hello
             headers: Default::default(),
         },
     ];
-    let tracks = ytb_player::subtitle::load_subtitle_tracks(&streams);
+    let tracks = ytb_player::subtitle::subtitle_tracks_from_streams(&streams);
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].language, "en");
-    assert_eq!(tracks[0].cues[0].lines, vec!["hello"]);
+    assert!(tracks[0].lines_at(0.5).is_empty());
+    assert!(tracks[0].ensure_loaded());
+    assert_eq!(tracks[0].lines_at(0.5), vec!["hello"]);
 }
