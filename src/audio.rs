@@ -23,6 +23,30 @@ pub struct PlaybackShared {
     eof_notified: AtomicBool,
     seek_epoch: AtomicU64,
     seek_in_progress: AtomicBool,
+    speed_state: Mutex<SpeedResampleState>,
+}
+
+/// 倍速再生のための線形補間リサンプル状態。
+/// 入力フレーム位置を小数で保持し、出力ごとに speed 倍だけ進める。
+pub struct SpeedResampleState {
+    /// 入力フレーム位置の小数部。整数部は clock.consumed_frames。
+    pub fraction: f64,
+    /// streaming 入力で interpolation に使う未消費フレームの scratch（インターリーブ）。
+    pub scratch: std::collections::VecDeque<f32>,
+}
+
+impl SpeedResampleState {
+    fn new() -> Self {
+        Self {
+            fraction: 0.0,
+            scratch: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fraction = 0.0;
+        self.scratch.clear();
+    }
 }
 
 impl PlaybackShared {
@@ -55,6 +79,7 @@ impl PlaybackShared {
             eof_notified: AtomicBool::new(false),
             seek_epoch: AtomicU64::new(0),
             seek_in_progress: AtomicBool::new(false),
+            speed_state: Mutex::new(SpeedResampleState::new()),
         })
     }
 
@@ -82,6 +107,23 @@ impl PlaybackShared {
             .lock()
             .expect("playback control poisoned")
             .volume = volume;
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        self.control
+            .lock()
+            .expect("playback control poisoned")
+            .speed = speed;
+    }
+
+    /// コマ送りで音声を鳴らさずにクロックだけを移動する。
+    pub fn step_clock_to(&self, seconds: f64) {
+        self.clock.seek_to(seconds, self.total_frames());
+        self.eof_notified.store(false, Ordering::Release);
+        self.speed_state
+            .lock()
+            .expect("speed state poisoned")
+            .reset();
     }
 
     pub fn request_stop(&self) {
@@ -114,7 +156,13 @@ impl PlaybackShared {
 
     pub fn is_eof(&self) -> bool {
         if let Some(stream) = &self.stream {
-            return stream.is_eof() && stream.buffered_frames() == 0;
+            let scratch_pending = self
+                .speed_state
+                .lock()
+                .expect("speed state poisoned")
+                .scratch
+                .len();
+            return stream.is_eof() && stream.buffered_frames() == 0 && scratch_pending == 0;
         }
         self.clock.consumed_frames() >= self.track.frame_count()
     }
@@ -128,6 +176,10 @@ impl PlaybackShared {
         self.clock.seek_to(seconds, self.total_frames());
         self.eof_notified.store(false, Ordering::Release);
         self.seek_in_progress.store(false, Ordering::Release);
+        self.speed_state
+            .lock()
+            .expect("speed state poisoned")
+            .reset();
     }
 
     pub fn seek_epoch(&self) -> u64 {
@@ -227,7 +279,9 @@ fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn(u64) + Send>)
         if control.paused || playback.is_seeking() {
             continue;
         }
-        fractional_frames += elapsed.as_secs_f64() * f64::from(playback.track.spec.sample_rate);
+        fractional_frames += elapsed.as_secs_f64()
+            * f64::from(playback.track.spec.sample_rate)
+            * control.speed.max(0.0);
         let frames = fractional_frames.floor() as u64;
         fractional_frames -= frames as f64;
         if frames == 0 {
@@ -418,32 +472,143 @@ where
         return playback.is_eof();
     }
     let volume = (control.volume / 100.0) as f32;
-    let copy_frames = if let Some(stream) = playback.streaming_buffer() {
-        let copied = stream.pop_frames(output_frames, |index, source| {
-            data[index] = T::from_sample(source * volume);
-        });
-        if copied > 0 {
-            playback.clock.advance(copied as u64);
-        }
-        copied
-    } else {
-        let start_frame = playback.clock.consumed_frames();
-        let total_frames = playback.track.frame_count();
-        let copy_frames = (total_frames.saturating_sub(start_frame) as usize).min(output_frames);
-        for frame in 0..copy_frames {
-            let source_frame = (start_frame as usize) + frame;
-            for channel in 0..channels {
-                let source = playback.track.samples[source_frame * channels + channel] * volume;
-                data[frame * channels + channel] = T::from_sample(source);
+    let speed = control.speed;
+    if (speed - 1.0).abs() < f64::EPSILON {
+        if let Some(stream) = playback.streaming_buffer() {
+            let copied = stream.pop_frames(output_frames, |index, source| {
+                data[index] = T::from_sample(source * volume);
+            });
+            if copied > 0 {
+                playback.clock.advance(copied as u64);
+            }
+        } else {
+            let start_frame = playback.clock.consumed_frames();
+            let total_frames = playback.track.frame_count();
+            let copy_frames =
+                (total_frames.saturating_sub(start_frame) as usize).min(output_frames);
+            for frame in 0..copy_frames {
+                let source_frame = (start_frame as usize) + frame;
+                for channel in 0..channels {
+                    let source = playback.track.samples[source_frame * channels + channel] * volume;
+                    data[frame * channels + channel] = T::from_sample(source);
+                }
+            }
+            if copy_frames > 0 {
+                playback.clock.advance(copy_frames as u64);
             }
         }
-        if copy_frames > 0 {
-            playback.clock.advance(copy_frames as u64);
-        }
-        copy_frames
-    };
-    let _ = copy_frames;
+        return playback.is_eof();
+    }
+    if let Some(stream) = playback.streaming_buffer() {
+        fill_output_streaming_speed::<T>(
+            data,
+            playback,
+            &stream,
+            output_frames,
+            channels,
+            volume,
+            speed,
+        );
+    } else {
+        fill_output_memory_speed::<T>(data, playback, output_frames, channels, volume, speed);
+    }
     playback.is_eof()
+}
+
+/// メモリ上の PCM を線形補間で speed 倍消費する。
+fn fill_output_memory_speed<T>(
+    data: &mut [T],
+    playback: &Arc<PlaybackShared>,
+    output_frames: usize,
+    channels: usize,
+    volume: f32,
+    speed: f64,
+) where
+    T: Sample + FromSample<f32>,
+{
+    let total_frames = playback.track.frame_count();
+    let start_frame = playback.clock.consumed_frames();
+    let mut state = playback.speed_state.lock().expect("speed state poisoned");
+    let mut position = start_frame as f64 + state.fraction;
+    let speed = speed.max(0.0);
+    for frame in 0..output_frames {
+        if position >= total_frames as f64 {
+            break;
+        }
+        let index = position.floor() as usize;
+        let frac = (position - index as f64) as f32;
+        let next = (index + 1).min(total_frames.saturating_sub(1) as usize);
+        for channel in 0..channels {
+            let a = playback.track.samples[index * channels + channel];
+            let b = playback.track.samples[next * channels + channel];
+            let sample = (a + (b - a) * frac) * volume;
+            data[frame * channels + channel] = T::from_sample(sample);
+        }
+        position += speed;
+    }
+    let consumed = position.floor() as u64;
+    state.fraction = position - consumed as f64;
+    if consumed > start_frame {
+        playback
+            .clock
+            .advance_up_to(consumed - start_frame, total_frames);
+    }
+}
+
+/// streaming PCM を線形補間で speed 倍消費する。
+/// scratch に未消費入力フレームを保持し、EOF 判定が残フレームを見落とさないようにする。
+fn fill_output_streaming_speed<T>(
+    data: &mut [T],
+    playback: &Arc<PlaybackShared>,
+    stream: &Arc<StreamingPcmBuffer>,
+    output_frames: usize,
+    channels: usize,
+    volume: f32,
+    speed: f64,
+) where
+    T: Sample + FromSample<f32>,
+{
+    let mut state = playback.speed_state.lock().expect("speed state poisoned");
+    let speed = speed.max(0.0);
+    // position は scratch 先頭からの小数フレーム位置。
+    let mut position = state.fraction;
+    for frame in 0..output_frames {
+        let index = position.floor().max(0.0) as usize;
+        // index + 1 フレーム目まで scratch に必要。
+        while state.scratch.len() < (index + 2) * channels {
+            let before = state.scratch.len();
+            stream.pop_frames(1024, |_, sample| state.scratch.push_back(sample));
+            if state.scratch.len() == before {
+                break;
+            }
+        }
+        let available_frames = state.scratch.len() / channels;
+        if index >= available_frames {
+            break;
+        }
+        let frac = (position - position.floor()) as f32;
+        let has_next = index + 1 < available_frames;
+        for channel in 0..channels {
+            let a = state.scratch[index * channels + channel];
+            let b = if has_next {
+                state.scratch[(index + 1) * channels + channel]
+            } else {
+                a
+            };
+            let sample = (a + (b - a) * frac) * volume;
+            data[frame * channels + channel] = T::from_sample(sample);
+        }
+        position += speed;
+    }
+    let consumed = position.floor().max(0.0) as usize;
+    state.fraction = position - consumed as f64;
+    if consumed > 0 {
+        let drop_frames = consumed.min(state.scratch.len() / channels);
+        if drop_frames > 0 {
+            state.scratch.drain(..drop_frames * channels);
+            playback.clock.advance(drop_frames as u64);
+        }
+    }
 }
 
 /// 自動選択または環境変数指定に応じた音声シンクを作る。
@@ -539,5 +704,51 @@ mod tests {
         assert_eq!(playback.clock.consumed_frames(), 0);
         playback.finish_seek(0.0);
         assert!(fill_output(&mut data, &playback));
+    }
+    #[test]
+    fn p4_speed_001_memory_track_consumes_input_frames_at_speed_rate() {
+        // 等速 2 倍では 4 出力フレームで入力 8 フレームを消費する。
+        let playback = PlaybackShared::new(test_track(32), PlaybackControl::new(false, 100.0), 0.0);
+        playback.set_speed(2.0);
+        playback.mark_ready();
+        let mut data = [0.0_f32; 8];
+        assert!(
+            !fill_output(&mut data, &playback),
+            "32 フレーム中 8 フレーム消費では eof ではない"
+        );
+        assert_eq!(playback.clock.consumed_frames(), 8);
+    }
+
+    #[test]
+    fn p4_speed_002_half_speed_consumes_half_input_frames() {
+        let playback = PlaybackShared::new(test_track(32), PlaybackControl::new(false, 100.0), 0.0);
+        playback.set_speed(0.5);
+        playback.mark_ready();
+        let mut data = [0.0_f32; 8];
+        fill_output(&mut data, &playback);
+        assert_eq!(playback.clock.consumed_frames(), 2);
+    }
+
+    #[test]
+    fn p4_speed_003_fractional_position_carries_across_callbacks() {
+        // 0.5 倍速で奇数フレームを消費すると端数が次コールへ持ち越される。
+        let playback = PlaybackShared::new(test_track(32), PlaybackControl::new(false, 100.0), 0.0);
+        playback.set_speed(0.5);
+        playback.mark_ready();
+        let mut first = [0.0_f32; 2];
+        let mut second = [0.0_f32; 2];
+        fill_output(&mut first, &playback);
+        fill_output(&mut second, &playback);
+        assert_eq!(playback.clock.consumed_frames(), 1);
+    }
+
+    #[test]
+    fn p4_speed_004_step_clock_to_repositions_without_audio_output() {
+        let playback =
+            PlaybackShared::new(test_track(4800), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        playback.step_clock_to(0.05);
+        let position = playback.position_seconds();
+        assert!((position - 0.05).abs() < 0.001, "position={position}");
     }
 }

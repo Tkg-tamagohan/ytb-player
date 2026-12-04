@@ -12,9 +12,13 @@ use ffmpeg_next as ffmpeg;
 
 use crate::demux::{open_media_input, open_media_input_with_cancel};
 use crate::error::YtbError;
-use crate::model::{select_due_frame, MediaInput, TimedYuv420Frame, VideoParams, Yuv420Frame};
+use crate::model::{
+    select_due_frame, FrameCache, MediaInput, TimedYuv420Frame, VideoParams, Yuv420Frame,
+};
 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
+/// 逆コマ送りフレームキャッシュの既定総バイト数上限（64 MiB）。
+pub const FRAME_CACHE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 
 fn seek_timestamp_seconds(
@@ -178,17 +182,52 @@ pub struct VideoPlaybackShared {
     eof_reached: AtomicBool,
     dropped_frames: AtomicU64,
     error: Mutex<Option<String>>,
+    frame_cache: Mutex<FrameCache>,
+    step_frame: Mutex<Option<TimedYuv420Frame>>,
 }
 
 impl VideoPlaybackShared {
     fn new(params: VideoParams) -> Self {
+        Self::with_cache_capacity(params, FRAME_CACHE_CAPACITY_BYTES)
+    }
+
+    fn with_cache_capacity(params: VideoParams, cache_capacity_bytes: usize) -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
             params,
             eof_reached: AtomicBool::new(false),
             dropped_frames: AtomicU64::new(0),
             error: Mutex::new(None),
+            frame_cache: Mutex::new(FrameCache::new(cache_capacity_bytes)),
+            step_frame: Mutex::new(None),
         }
+    }
+
+    /// 逆コマ送り用キャッシュから目標時刻以前で最も近いフレームを返す。
+    pub fn cache_lookup(&self, target: f64, tolerance: f64) -> Option<TimedYuv420Frame> {
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .lookup(target, tolerance)
+            .cloned()
+    }
+
+    /// キャッシュ内フレーム数。逆コマ送りの検証と診断に使う。
+    pub fn cache_len(&self) -> usize {
+        self.frame_cache.lock().expect("frame cache poisoned").len()
+    }
+
+    /// キャッシュの総バイト数。メモリ上限の検証と診断に使う。
+    pub fn cache_total_bytes(&self) -> usize {
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .total_bytes()
+    }
+
+    /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
+    pub fn present_step_frame(&self, frame: TimedYuv420Frame) {
+        *self.step_frame.lock().expect("step frame poisoned") = Some(frame);
     }
 
     pub fn params(&self) -> VideoParams {
@@ -213,7 +252,11 @@ impl VideoPlaybackShared {
 
     /// 音声マスタークロックに追いついた最新フレームを取り出す。
     /// 表示できなかった古いフレーム数を dropped_frames へ加算する。
+    /// コマ送りで差し込まれたフレームはマスタークロックより優先される。
     pub fn take_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
+        if let Some(frame) = self.step_frame.lock().expect("step frame poisoned").take() {
+            return Some(frame);
+        }
         let selection = {
             let mut queue = self.queue.lock().expect("video queue poisoned");
             select_due_frame(&mut queue, master_seconds, self.params.frame_interval())
@@ -226,6 +269,10 @@ impl VideoPlaybackShared {
     }
 
     fn push_frame(&self, frame: TimedYuv420Frame) {
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .push(frame.clone());
         self.queue
             .lock()
             .expect("video queue poisoned")
@@ -234,6 +281,11 @@ impl VideoPlaybackShared {
 
     fn clear(&self) {
         self.queue.lock().expect("video queue poisoned").clear();
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .clear();
+        *self.step_frame.lock().expect("step frame poisoned") = None;
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
     }

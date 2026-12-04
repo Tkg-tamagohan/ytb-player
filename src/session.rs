@@ -32,6 +32,8 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "media-title",
     "video-params",
     "ytdl-format",
+    "ab-loop-a",
+    "ab-loop-b",
 ];
 
 /// IPC クライアントへ配信する内部イベント。
@@ -80,6 +82,8 @@ struct SessionCore {
     source_url: Option<String>,
     stream_retry_used: bool,
     active_load_cancel: Option<Arc<AtomicBool>>,
+    ab_loop_a: Option<f64>,
+    ab_loop_b: Option<f64>,
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -123,6 +127,11 @@ impl PlayerSession {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
         Arc::new(Self {
             core: Mutex::new(SessionCore {
                 observers: HashMap::new(),
@@ -148,6 +157,8 @@ impl PlayerSession {
                 source_url: None,
                 stream_retry_used: false,
                 active_load_cancel: None,
+                ab_loop_a: None,
+                ab_loop_b: None,
             }),
             event_tx,
             shutdown_tx,
@@ -273,6 +284,18 @@ impl PlayerSession {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 }
                 self.seek_to(seconds, request_id)
+            }
+            "frame-step" => self.frame_step(1, request_id),
+            "frame-back-step" => self.frame_step(-1, request_id),
+            "script-message" => {
+                let Some(message) = request.command.get(1).and_then(Value::as_str) else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                match message {
+                    "yb_frame_step" => self.frame_step(1, request_id),
+                    "yb_frame_back_step" => self.frame_step(-1, request_id),
+                    _ => outcome(CommandResponse::success(None, request_id)),
+                }
             }
             "quit" => {
                 self.stop_current_playback(true);
@@ -423,7 +446,8 @@ impl PlayerSession {
         let mut sink_handle = None;
         let streaming_audio = media.streaming_audio.clone();
         if let Some(track) = media.audio_track {
-            let initial = PlaybackControl::new(resume_paused, self.current_volume());
+            let mut initial = PlaybackControl::new(resume_paused, self.current_volume());
+            initial.speed = self.current_speed();
             let audio_playback = if let Some(streaming) = &streaming_audio {
                 PlaybackShared::new_streaming(track, initial, 0.0, streaming.buffer())
             } else {
@@ -492,6 +516,10 @@ impl PlayerSession {
         );
         if resume_paused {
             self.window_link.set_paused(true);
+        }
+        let initial_speed = self.current_speed();
+        if (initial_speed - 1.0).abs() > f64::EPSILON {
+            self.window_link.set_speed(initial_speed);
         }
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
@@ -605,6 +633,10 @@ impl PlayerSession {
         self.core.lock().expect("session core poisoned").volume
     }
 
+    fn current_speed(&self) -> f64 {
+        self.core.lock().expect("session core poisoned").speed
+    }
+
     fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
         self.stop_current_playback_matching(advance_generation, None, None)
             .expect("generation を限定しない停止は必ず実行できる")
@@ -636,6 +668,8 @@ impl PlayerSession {
             if let Some(url) = new_source_url {
                 core.source_url = Some(url.to_string());
                 core.stream_retry_used = false;
+                core.ab_loop_a = None;
+                core.ab_loop_b = None;
             }
             if advance_generation {
                 core.generation += 1;
@@ -695,6 +729,14 @@ impl PlayerSession {
                 .as_ref()
                 .map(|title| Value::String(title.clone())),
             "ytdl-format" => Some(Value::String(core.ytdl_format.clone())),
+            "ab-loop-a" => Some(match core.ab_loop_a {
+                Some(value) => serde_json::json!(value),
+                None => Value::String("no".to_string()),
+            }),
+            "ab-loop-b" => Some(match core.ab_loop_b {
+                Some(value) => serde_json::json!(value),
+                None => Value::String("no".to_string()),
+            }),
             "video-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 serde_json::json!({
@@ -857,6 +899,25 @@ impl PlayerSession {
             "ytdl-format" => value.as_str().map(|format| {
                 self.core.lock().expect("session core poisoned").ytdl_format = format.to_string();
             }),
+            "speed" => value
+                .as_f64()
+                .filter(|speed| speed.is_finite() && *speed > 0.0)
+                .map(|speed| {
+                    let clamped = speed.clamp(0.1, 16.0);
+                    let playback = {
+                        let mut core = self.core.lock().expect("session core poisoned");
+                        core.fallback_base = fallback_position(&core);
+                        core.fallback_started = Instant::now();
+                        core.speed = clamped;
+                        core.playback.clone()
+                    };
+                    self.window_link.set_speed(clamped);
+                    if let Some(playback) = playback {
+                        playback.set_speed(clamped);
+                    }
+                }),
+            "ab-loop-a" => self.set_ab_loop_value(value.clone(), true).then_some(()),
+            "ab-loop-b" => self.set_ab_loop_value(value.clone(), false).then_some(()),
             _ => None,
         };
         if valid.is_none() {
@@ -869,6 +930,97 @@ impl PlayerSession {
         let events = self.observer_events(property, value);
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
+            events,
+            shutdown: false,
+        }
+    }
+
+    fn set_ab_loop_value(&self, value: Value, is_a: bool) -> bool {
+        let mut core = self.core.lock().expect("session core poisoned");
+        if value.as_str() == Some("no") || value.is_null() {
+            if is_a {
+                core.ab_loop_a = None;
+            } else {
+                core.ab_loop_b = None;
+            }
+            return true;
+        }
+        let Some(seconds) = value.as_f64() else {
+            return false;
+        };
+        if !seconds.is_finite() || seconds < 0.0 {
+            return false;
+        }
+        if is_a {
+            core.ab_loop_a = Some(seconds);
+        } else {
+            core.ab_loop_b = Some(seconds);
+        }
+        true
+    }
+
+    /// 無音コマ送り。一時停止へ移行し、1 フレーム分期間だけ前後へ移動する。
+    /// 逆方向はまずフレームキャッシュを引き、命中しなければシークによる GOP 遡及再デコードへ退避する。
+    fn frame_step(&self, direction: i32, request_id: Option<u64>) -> CommandOutcome {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let (playback, video, duration, was_paused) = {
+            let core = self.core.lock().expect("session core poisoned");
+            (
+                core.playback.clone(),
+                core.video.clone(),
+                core.duration,
+                core.pause,
+            )
+        };
+        let Some(video) = video else {
+            return outcome(CommandResponse::success(None, request_id));
+        };
+        let interval = video.shared().params().frame_interval();
+        let position = {
+            let core = self.core.lock().expect("session core poisoned");
+            playback
+                .as_ref()
+                .map(|playback| playback.position_seconds())
+                .unwrap_or_else(|| fallback_position(&core))
+        };
+        let mut target = position + f64::from(direction) * interval;
+        if target < 0.0 {
+            target = 0.0;
+        }
+        if let Some(duration) = duration {
+            if duration.is_finite() && duration > 0.0 {
+                target = target.min(duration);
+            }
+        }
+        let mut events = Vec::new();
+        if !was_paused {
+            {
+                let mut core = self.core.lock().expect("session core poisoned");
+                core.fallback_base = fallback_position(&core);
+                core.pause = true;
+            }
+            self.window_link.set_paused(true);
+            if let Some(playback) = &playback {
+                playback.set_paused(true);
+            }
+            events.extend(self.observer_events("pause", Value::Bool(true)));
+        }
+        // キャッシュに目標フレームがあればシーク後の初提示へ使う。
+        // 逆方向はデコードパイプラインの位置が巻き戻るため、命中時もシークで
+        // GOP 遡及再デコードを行い再生再開の一貫性を保つ。
+        let tolerance = interval * 0.5;
+        let cache_hit = video.shared().cache_lookup(target, tolerance);
+        drop(_operation);
+        let seek_outcome = self.seek_to(target, request_id);
+        events.extend(seek_outcome.events);
+        if let Some(frame) = cache_hit {
+            video.shared().present_step_frame(frame);
+        }
+        CommandOutcome {
+            response: seek_outcome.response,
             events,
             shutdown: false,
         }
@@ -966,6 +1118,13 @@ impl PlayerSession {
             if video_eof && !core.eof_reached {
                 video_eof_generation = Some(core.generation);
             }
+            if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
+                if a < b && position >= b && video_eof_generation.is_none() {
+                    drop(core);
+                    self.seek_to(a, None);
+                    return;
+                }
+            }
             if core
                 .last_time_pos
                 .is_some_and(|last| (last - position).abs() < 0.01)
@@ -1003,7 +1162,7 @@ fn fallback_position(core: &SessionCore) -> f64 {
     let elapsed = if core.pause {
         0.0
     } else {
-        core.fallback_started.elapsed().as_secs_f64()
+        core.fallback_started.elapsed().as_secs_f64() * core.speed.max(0.0)
     };
     let position = core.fallback_base + elapsed;
     match core.duration {
