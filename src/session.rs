@@ -554,13 +554,15 @@ impl PlayerSession {
         if !self.is_current_generation(generation) {
             return;
         }
-        // まず現時点で本当に終端へ到達しているかを検証する。ループ判定を
-        // この検証より先に行うと、手動シーク完了後の非 EOF 状態でも
-        // effective_end が duration へ引き上げられて条件が常時成立し、
-        // ユーザーの手動シークをループで上書きしてしまう。
-        let position = {
+        // 終端検証とループ判定は単一の core ロックで行う。分割すると解放隙間に
+        // 手動シークが割り込み、新しい seek_seq を採取してループシークが
+        // 手動シーク結果を上書きし得る（TOCTOU）。
+        // ループ判定をこの検証より先に行ってもいけない。手動シーク完了後の
+        // 非 EOF 状態では effective_end が duration へ引き上げられて条件が
+        // 常時成立し、やはり手動シークを上書きする。
+        let loop_delegation = {
             let core = self.core.lock().expect("session core poisoned");
-            if core.eof_reached || core.seek_in_progress {
+            if core.generation != generation || core.eof_reached || core.seek_in_progress {
                 return;
             }
             let playback = core.playback.clone();
@@ -569,7 +571,7 @@ impl PlayerSession {
                     return;
                 }
             }
-            if let Some(playback) = &playback {
+            let position = if let Some(playback) = &playback {
                 if !playback.is_eof() {
                     return;
                 }
@@ -581,37 +583,41 @@ impl PlayerSession {
                 fallback_position(&core)
             } else {
                 return;
-            }
-        };
-        // 音声付き入力では音声スレッドが位置監視より先に終端へ達する。
-        // 有効なループ区間の終端到達では EOF 処理をせず A へ戻る。
-        // 音声トラックが映像より短いコンテナや yt-dlp メタデータの丸めで
-        // position が b に届かないことがあるため、EOF 到達済みである事実を
-        // もとに実効終端を duration まで引き上げて比較する。
-        // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲し、
-        // 委譲先でループ条件が失効していた場合は EOF 確定処理へ直接フォールバックする。
-        {
-            let core = self.core.lock().expect("session core poisoned");
+            };
+            // 音声付き入力では音声スレッドが位置監視より先に終端へ達する。
+            // 音声トラックが映像より短いコンテナや yt-dlp メタデータの丸めで
+            // position が b に届かないことがあるため、EOF 到達済みである事実を
+            // もとに実効終端を duration まで引き上げて比較する。
             if !core.pause {
                 if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
                     let effective_end = core.duration.unwrap_or(position).max(position);
                     if a < b && effective_end >= b && a + 1e-3 < position {
-                        let seek_seq = core.seek_seq;
-                        let session = Arc::clone(self);
-                        std::thread::spawn(move || {
-                            if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
-                                // ループ解除や手動シークと競合した場合でも EOF は確定させる。
-                                // eof_notified はワンショットで消費済みのため、
-                                // ここでフォールバックしないと EOF が永久に失われる。
-                                // finalize_eof は終端到達を再検証するため、手動シークで
-                                // 終端を離れていれば自然に無害化される。
-                                session.finalize_eof(generation, audio_epoch);
-                            }
-                        });
-                        return;
+                        Some((a, b, core.seek_seq))
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+        // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲し、
+        // 委譲先でループ条件が失効していた場合は EOF 確定処理へ直接フォールバックする。
+        if let Some((a, b, seek_seq)) = loop_delegation {
+            let session = Arc::clone(self);
+            std::thread::spawn(move || {
+                if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
+                    // ループ解除や手動シークと競合した場合でも EOF は確定させる。
+                    // eof_notified はワンショットで消費済みのため、
+                    // ここでフォールバックしないと EOF が永久に失われる。
+                    // finalize_eof は終端到達を再検証するため、手動シークで
+                    // 終端を離れていれば自然に無害化される。
+                    session.finalize_eof(generation, audio_epoch);
+                }
+            });
+            return;
         }
         self.finalize_eof(generation, audio_epoch);
     }
