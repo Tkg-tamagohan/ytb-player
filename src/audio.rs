@@ -473,7 +473,14 @@ where
     }
     let volume = (control.volume / 100.0) as f32;
     let speed = control.speed;
-    if (speed - 1.0).abs() < f64::EPSILON {
+    // 倍速再生で stream から取り出済みのフレームが scratch に残っていると、
+    // 等速の fast path ではそれらを読み飛ばして音声が欠ける。
+    // 未消費分がある間はリサンプル経路で drain し、EOF 判定の対象からも外れないようにする。
+    let scratch_pending = playback.streaming_buffer().is_some() && {
+        let state = playback.speed_state.lock().expect("speed state poisoned");
+        !state.scratch.is_empty() || state.fraction != 0.0
+    };
+    if (speed - 1.0).abs() < f64::EPSILON && !scratch_pending {
         if let Some(stream) = playback.streaming_buffer() {
             let copied = stream.pop_frames(output_frames, |index, source| {
                 data[index] = T::from_sample(source * volume);
@@ -750,5 +757,56 @@ mod tests {
         playback.step_clock_to(0.05);
         let position = playback.position_seconds();
         assert!((position - 0.05).abs() < 0.001, "position={position}");
+    }
+    #[test]
+    fn p4_speed_005_streaming_roundtrip_to_normal_speed_does_not_drop_frames() {
+        // 倍速から等速へ戻したとき、scratch に取り出し済みのフレームが
+        // 残っていても欠落させず EOF まで消費できること。
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let buffer = std::sync::Arc::new(StreamingPcmBuffer::new(spec, 12.0));
+        let total_frames = 96_usize;
+        let samples = vec![0.5_f32; total_frames * 2];
+        buffer.push_samples(&samples, || false).unwrap();
+        buffer.set_eof();
+        let track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: total_frames as f64 / 48_000.0,
+            title: "test".to_string(),
+        };
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            std::sync::Arc::clone(&buffer),
+        );
+        playback.set_speed(2.0);
+        playback.mark_ready();
+        let mut data = [0.0_f32; 8];
+        fill_output(&mut data, &playback);
+        let consumed_at_speed = playback.clock.consumed_frames();
+        assert!(consumed_at_speed > 0, "倍速で消費が進んでいない");
+        // 等速へ戻して残りをすべて消費する。
+        playback.set_speed(1.0);
+        let mut eof = false;
+        for _ in 0..64 {
+            let mut chunk = [0.0_f32; 16];
+            if fill_output(&mut chunk, &playback) {
+                eof = true;
+                break;
+            }
+        }
+        assert!(
+            eof,
+            "等速へ戻したあと EOF へ到達しない（scratch のフレームが欠落した可能性）"
+        );
+        assert_eq!(
+            playback.clock.consumed_frames(),
+            total_frames as u64,
+            "入力フレームをすべて消費していない"
+        );
     }
 }
