@@ -785,20 +785,20 @@ impl PlayerSession {
         {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.generation != generation {
-                core.seek_in_progress = false;
                 if let Some(playback) = &playback {
                     playback.finish_seek(target);
                 }
+                core.seek_in_progress = false;
                 return outcome(CommandResponse::success(None, request_id));
             }
             core.eof_reached = false;
             core.last_time_pos = Some(target);
             core.fallback_base = target;
             core.fallback_started = Instant::now();
+            if let Some(playback) = &playback {
+                playback.finish_seek(target);
+            }
             core.seek_in_progress = false;
-        }
-        if let Some(playback) = &playback {
-            playback.finish_seek(target);
         }
         self.window_link.notify_seek(target, generation);
         let mut events = Vec::new();

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 use ytb_player::decode::StreamingAudioDecodeHandle;
 use ytb_player::demux::open_media_input;
 use ytb_player::model::{AudioSpec, MediaInput};
-
-static HTTP_FFMPEG_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 struct HttpServer {
     url: String,
@@ -71,8 +69,10 @@ fn handle_http_connection(
     body: Vec<u8>,
     requests: Arc<Mutex<Vec<String>>>,
 ) {
+    // accept した socket が非ブロッキングのままだと read が即時失敗するため blocking へ戻す。
+    stream.set_nonblocking(false).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_millis(300)))
+        .set_read_timeout(Some(Duration::from_millis(2_000)))
         .unwrap();
     let mut request = Vec::new();
     let mut chunk = [0_u8; 1024];
@@ -119,7 +119,21 @@ fn handle_http_connection(
     }
     response.extend_from_slice(&[13, 10]);
     response.extend_from_slice(part);
-    let _ = stream.write_all(&response);
+    if stream.write_all(&response).is_ok() {
+        drain_http_connection(&mut stream);
+    }
+}
+
+fn drain_http_connection(stream: &mut std::net::TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut chunk = [0_u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 fn range_response(header: &str, body_len: usize) -> (&'static str, usize, usize) {
@@ -184,9 +198,6 @@ fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
 
 #[test]
 fn p3_http_002_ffmpeg_receives_ytdl_headers_on_streaming_audio_input() {
-    let _serial = HTTP_FFMPEG_TEST_MUTEX
-        .lock()
-        .expect("http test mutex poisoned");
     let server = HttpServer::start(wav_bytes());
     let headers = BTreeMap::from([
         ("User-Agent".to_string(), "ytb-player-test".to_string()),
@@ -222,16 +233,23 @@ fn p3_http_002_ffmpeg_receives_ytdl_headers_on_streaming_audio_input() {
 
 #[test]
 fn p3_retry_003_ffmpeg_http_403_is_classified_for_reresolution() {
-    let _serial = HTTP_FFMPEG_TEST_MUTEX
-        .lock()
-        .expect("http test mutex poisoned");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
     let join = std::thread::spawn({
         let requests = Arc::clone(&requests);
+        let stop = Arc::clone(&stop);
         move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            while !stop.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                // accept した socket が非ブロッキングのままだと read が即時失敗するため blocking へ戻す。
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
                 let mut request = Vec::new();
                 let mut chunk = [0_u8; 1024];
                 while request.len() < 8192 {
@@ -239,7 +257,7 @@ fn p3_retry_003_ffmpeg_http_403_is_classified_for_reresolution() {
                         Ok(0) => break,
                         Ok(count) => {
                             request.extend_from_slice(&chunk[..count]);
-                            if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                            if request.windows(4).any(|part| part == [13, 10, 13, 10]) {
                                 break;
                             }
                         }
@@ -267,8 +285,10 @@ fn p3_retry_003_ffmpeg_http_403_is_classified_for_reresolution() {
     };
     assert!(
         error.is_http_forbidden(),
-        "403 として再解決判定できないエラーです: {error}"
+        "403 として再解決判定できないエラーです: {error}; requests={:?}",
+        requests.lock().expect("http request log poisoned")
     );
     drop(error);
+    stop.store(true, Ordering::Release);
     let _ = join.join();
 }
