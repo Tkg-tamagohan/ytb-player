@@ -554,33 +554,58 @@ impl PlayerSession {
         if !self.is_current_generation(generation) {
             return;
         }
+        // まず現時点で本当に終端へ到達しているかを検証する。ループ判定を
+        // この検証より先に行うと、手動シーク完了後の非 EOF 状態でも
+        // effective_end が duration へ引き上げられて条件が常時成立し、
+        // ユーザーの手動シークをループで上書きしてしまう。
+        let position = {
+            let core = self.core.lock().expect("session core poisoned");
+            if core.eof_reached || core.seek_in_progress {
+                return;
+            }
+            let playback = core.playback.clone();
+            if let (Some(playback), Some(epoch)) = (&playback, audio_epoch) {
+                if playback.seek_epoch() != epoch || !playback.is_eof() {
+                    return;
+                }
+            }
+            if let Some(playback) = &playback {
+                if !playback.is_eof() {
+                    return;
+                }
+                playback.position_seconds()
+            } else if core.video.is_some() {
+                if !video_eof_reached(&core) {
+                    return;
+                }
+                fallback_position(&core)
+            } else {
+                return;
+            }
+        };
         // 音声付き入力では音声スレッドが位置監視より先に終端へ達する。
         // 有効なループ区間の終端到達では EOF 処理をせず A へ戻る。
         // 音声トラックが映像より短いコンテナや yt-dlp メタデータの丸めで
         // position が b に届かないことがあるため、EOF 到達済みである事実を
         // もとに実効終端を duration まで引き上げて比較する。
         // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲し、
-        // 委譲先でループ条件が失効していた場合は EOF 確定処理へフォールバックする。
+        // 委譲先でループ条件が失効していた場合は EOF 確定処理へ直接フォールバックする。
         {
             let core = self.core.lock().expect("session core poisoned");
-            if !core.pause && !core.seek_in_progress {
+            if !core.pause {
                 if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
-                    let position = core
-                        .playback
-                        .as_ref()
-                        .map(|playback| playback.position_seconds())
-                        .unwrap_or_else(|| fallback_position(&core));
                     let effective_end = core.duration.unwrap_or(position).max(position);
                     if a < b && effective_end >= b && a + 1e-3 < position {
                         let seek_seq = core.seek_seq;
                         let session = Arc::clone(self);
                         std::thread::spawn(move || {
                             if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
-                                // ループ解除や手動シークと競合した場合でも、世代と
-                                // シーク系列が変わっていなければ EOF は確定させる。
+                                // ループ解除や手動シークと競合した場合でも EOF は確定させる。
                                 // eof_notified はワンショットで消費済みのため、
                                 // ここでフォールバックしないと EOF が永久に失われる。
-                                session.on_eof(generation, audio_epoch);
+                                // finalize_eof は終端到達を再検証するため、手動シークで
+                                // 終端を離れていれば自然に無害化される。
+                                session.finalize_eof(generation, audio_epoch);
                             }
                         });
                         return;
@@ -588,9 +613,15 @@ impl PlayerSession {
                 }
             }
         }
+        self.finalize_eof(generation, audio_epoch);
+    }
+
+    /// 終端到達を世代・シーク系列・音声 epoch 付きで再検証し、
+    /// eof-reached / end-file("eof") を確定送出する。
+    fn finalize_eof(&self, generation: u64, audio_epoch: Option<u64>) {
         let (playback, position, seek_seq) = {
             let core = self.core.lock().expect("session core poisoned");
-            if core.eof_reached || core.seek_in_progress {
+            if core.generation != generation || core.eof_reached || core.seek_in_progress {
                 return;
             }
             let playback = core.playback.clone();
