@@ -178,6 +178,14 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P6-WIN-002`: Windows 実ウィンドウで最大化・全画面・通常窓の遷移後も映像表示と IPC 制御が継続する。
 - `P6-WIN-003`: 映像アスペクトへ合わせて本体が算出した実行時 geometry を、最大化と全画面の解除後に適用できる。
 - `P6-WIN-004`: Windows 実ウィンドウで `window-id` が 0 以外の HWND として取得できる。
+- `P6-WIN-005`: `window-id` は初期化時に observer 通知へ載る。
+- `P6-WIN-006`: IPC 反映待ちでない間に OS / ユーザー操作で変わった最大化・全画面状態を `window-maximized` / `fullscreen` へ同期し、observer へ通知する。
 - `P6-AUD-001`: `audio-device` 実行時変更で出力ストリームだけを再構築し、`AudioClock` の再生位置が巻き戻らない。
 - `P6-AUD-002`: `--audio-device=help` の列挙が本体 UI の `'name' (description)` パーサで利用できる。
 - `P6-AUD-003`: Windows/WASAPI のデバイス名を mpv 互換の `wasapi/{guid}` 形で列挙し、同じ値で出力先を解釈できる。
+- `P6-AUD-004`: 出力デバイスの sample rate が入力と異なるときは線形補間で変換し、`AudioClock` は入力フレーム基準の連続性を保つ。
+- `P6-AUD-005`: 出力デバイスが 1 ch のときは複数 ch 入力を平均してダウンミックスする。
+- `P6-AUD-006`: 出力デバイスが複数 ch で入力が 1 ch のときは同じ信号を各 ch へ複製する。
+- `P6-AUD-007`: 読み込み開始時に設定済み出力デバイスを開けないときは `auto` へ退避し、再生を成立させる。
+- `P6-AUD-008`: 実行時切替と元デバイス復帰の双方に失敗したときは `auto` へ退避し、`audio-device` と observer 通知を実状態へ合わせる。
+- `P6-AUD-009`: 非 WASAPI デバイスは `<host>/<device-id>` を正規化名とし、引用符と改行を本体 UI の行形式へ使える形へ正規化する。

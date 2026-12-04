@@ -133,11 +133,19 @@ fn parse_signed_pair(value: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// イベントループ側で検出した窓プロパティ変更。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPropertyValue {
+    Bool(bool),
+    U64(u64),
+}
+
 /// IPC セッションと winit イベントループの間で再生対象と窓制御を受け渡す共有状態。
 pub struct WindowPlaybackLink {
     state: Mutex<WindowPlaybackState>,
     window_control: Mutex<WindowControlState>,
     window_id: Mutex<Option<u64>>,
+    window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
     shutdown: AtomicBool,
 }
 
@@ -152,6 +160,7 @@ impl WindowPlaybackLink {
             }),
             window_control: Mutex::new(WindowControlState::default()),
             window_id: Mutex::new(None),
+            window_notifications: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -310,7 +319,27 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_window_id(&self, window_id: u64) {
-        *self.window_id.lock().expect("window id poisoned") = Some(window_id);
+        let mut current = self.window_id.lock().expect("window id poisoned");
+        if *current != Some(window_id) {
+            *current = Some(window_id);
+            self.queue_window_notification("window-id", WindowPropertyValue::U64(window_id));
+        }
+    }
+
+    pub fn queue_window_notification(&self, property: &'static str, value: WindowPropertyValue) {
+        self.window_notifications
+            .lock()
+            .expect("window notifications poisoned")
+            .push((property, value));
+    }
+
+    pub fn drain_window_notifications(&self) -> Vec<(&'static str, WindowPropertyValue)> {
+        std::mem::take(
+            &mut *self
+                .window_notifications
+                .lock()
+                .expect("window notifications poisoned"),
+        )
     }
 
     pub fn window_id(&self) -> Option<u64> {
@@ -423,6 +452,7 @@ struct PlayerWindowApp {
     init_error: Option<String>,
     screen_index: Option<usize>,
     applied_window_state: Option<WindowControlState>,
+    pending_mode_change: Option<Instant>,
     /// 全画面・最大化中に保留された geometry を通常窓復帰後へ適用するため、
     /// 実際に適用済みの geometry だけを独立して記録する。
     applied_geometry: Option<Option<String>>,
@@ -444,6 +474,7 @@ impl PlayerWindowApp {
             init_error: None,
             screen_index,
             applied_window_state: None,
+            pending_mode_change: None,
             applied_geometry: None,
         }
     }
@@ -543,7 +574,7 @@ impl PlayerWindowApp {
     /// IPC が更新した desired state をイベントループ側の実ウィンドウへ適用する。
     /// winit の窓操作をイベントループ所有側へ寄せるため、IPC スレッドから直接触らない。
     fn apply_window_state(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(window) = self.window.as_ref() else {
+        let Some(window) = self.window.clone() else {
             return;
         };
         let desired = self.link.window_control_state();
@@ -562,15 +593,20 @@ impl PlayerWindowApp {
         // Windows では maximize 解除の ShowWindow が後から走ると fullscreen の
         // SetWindowPos を元サイズへ戻す。したがって全画面へ入るときは maximize を先に
         // 解き、全画面から出るときは fullscreen 解除を先に適用する。
+        let mode_command_changed =
+            previous.fullscreen != desired.fullscreen || previous.maximized != desired.maximized;
+        if mode_command_changed {
+            self.pending_mode_change = Some(Instant::now());
+        }
         let entering_fullscreen = !previous.fullscreen && desired.fullscreen;
         if !entering_fullscreen && previous.fullscreen != desired.fullscreen {
-            apply_fullscreen(window);
+            apply_fullscreen(&window);
         }
         if previous.maximized != desired.maximized {
             window.set_maximized(desired.maximized);
         }
         if entering_fullscreen {
-            apply_fullscreen(window);
+            apply_fullscreen(&window);
         }
         if previous.ontop != desired.ontop {
             window.set_window_level(if desired.ontop {
@@ -593,8 +629,8 @@ impl PlayerWindowApp {
                 Some(value) => {
                     if let Ok(Some(spec)) = parse_geometry(value) {
                         let monitor =
-                            select_geometry_monitor(event_loop, window, self.screen_index);
-                        apply_geometry_to_window(window, spec, monitor.as_ref());
+                            select_geometry_monitor(event_loop, &window, self.screen_index);
+                        apply_geometry_to_window(&window, spec, monitor.as_ref());
                     }
                 }
                 None => {
@@ -604,7 +640,7 @@ impl PlayerWindowApp {
                         x: None,
                         y: None,
                     };
-                    let monitor = select_geometry_monitor(event_loop, window, self.screen_index);
+                    let monitor = select_geometry_monitor(event_loop, &window, self.screen_index);
                     let _ = window.request_inner_size(PhysicalSize::new(spec.width, spec.height));
                     if let Some(monitor) = monitor.as_ref() {
                         window.set_outer_position(resolve_geometry_position(spec, monitor));
@@ -613,7 +649,45 @@ impl PlayerWindowApp {
             }
             self.applied_geometry = Some(desired.geometry.clone());
         }
-        self.applied_window_state = Some(desired);
+        self.applied_window_state = Some(desired.clone());
+        self.sync_actual_window_mode(&window, desired);
+    }
+
+    /// IPC からの mode 変更が残っていないときだけ、OS/ユーザー操作による実状態を
+    /// `WindowControlState` と observer 通知へ反映する。mode 変更直後は winit/OS の
+    /// 反映遅延をユーザ操作と誤認しないよう、実状態が desired と一致するまで待つ。
+    fn sync_actual_window_mode(&mut self, window: &Window, desired: WindowControlState) {
+        let actual_fullscreen = window.fullscreen().is_some();
+        let actual_maximized = window.is_maximized();
+        if actual_fullscreen == desired.fullscreen && actual_maximized == desired.maximized {
+            self.pending_mode_change = None;
+            return;
+        }
+        let mode_change_pending = self
+            .pending_mode_change
+            .is_some_and(|started| started.elapsed() < Duration::from_millis(500));
+        if mode_change_pending {
+            return;
+        }
+        self.pending_mode_change = None;
+        if actual_fullscreen != desired.fullscreen {
+            self.link.set_fullscreen(actual_fullscreen);
+            self.link.queue_window_notification(
+                "fullscreen",
+                WindowPropertyValue::Bool(actual_fullscreen),
+            );
+        }
+        if actual_maximized != desired.maximized {
+            self.link.set_maximized(actual_maximized);
+            self.link.queue_window_notification(
+                "window-maximized",
+                WindowPropertyValue::Bool(actual_maximized),
+            );
+        }
+        if let Some(applied) = self.applied_window_state.as_mut() {
+            applied.fullscreen = actual_fullscreen;
+            applied.maximized = actual_maximized;
+        }
     }
 
     fn reconfigure_surface(&self) {
@@ -825,6 +899,17 @@ mod tests {
         assert!(parse_geometry("0x270").is_err());
         assert!(parse_geometry("480x270+10").is_err());
         assert!(parse_geometry("garbage").is_err());
+    }
+
+    #[test]
+    fn p6_win_005_window_id_initialization_is_queued_for_observers() {
+        let link = WindowPlaybackLink::new();
+        link.set_window_id(42);
+        assert_eq!(
+            link.drain_window_notifications(),
+            vec![("window-id", WindowPropertyValue::U64(42))]
+        );
+        assert!(link.drain_window_notifications().is_empty());
     }
 
     #[test]

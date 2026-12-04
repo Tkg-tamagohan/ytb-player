@@ -358,31 +358,62 @@ pub struct CpalAudioSink {
     sample_format: OutputSampleFormat,
 }
 
+fn supported_output_sample_format(format: SampleFormat) -> Option<OutputSampleFormat> {
+    match format {
+        SampleFormat::F32 => Some(OutputSampleFormat::F32),
+        SampleFormat::I16 => Some(OutputSampleFormat::I16),
+        SampleFormat::U16 => Some(OutputSampleFormat::U16),
+        SampleFormat::I32 => Some(OutputSampleFormat::I32),
+        _ => None,
+    }
+}
+
+fn output_config_for_device(
+    device: &cpal::Device,
+) -> Result<(AudioSpec, OutputSampleFormat), YtbError> {
+    let default = device.default_output_config().map_err(|error| {
+        YtbError::InvalidInput(format!("音声出力形式を取得できません: {error}"))
+    })?;
+    if let Some(sample_format) = supported_output_sample_format(default.sample_format()) {
+        return Ok((
+            AudioSpec {
+                sample_rate: default.sample_rate(),
+                channels: default.channels(),
+            },
+            sample_format,
+        ));
+    }
+    let mut configs = device.supported_output_configs().map_err(|error| {
+        YtbError::InvalidInput(format!("対応音声出力形式を列挙できません: {error}"))
+    })?;
+    configs
+        .find_map(|range| {
+            supported_output_sample_format(range.sample_format()).map(|sample_format| {
+                let config = range.with_max_sample_rate();
+                (
+                    AudioSpec {
+                        sample_rate: config.sample_rate(),
+                        channels: config.channels(),
+                    },
+                    sample_format,
+                )
+            })
+        })
+        .ok_or_else(|| {
+            YtbError::InvalidInput("対応している音声出力 sample format がありません".to_string())
+        })
+}
+
 impl CpalAudioSink {
     pub fn new() -> Result<Self, YtbError> {
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or_else(|| {
             YtbError::InvalidInput("既定音声出力デバイスがありません".to_string())
         })?;
-        let supported = device.default_output_config().map_err(|error| {
-            YtbError::InvalidInput(format!("音声出力形式を取得できません: {error}"))
-        })?;
-        let sample_format = match supported.sample_format() {
-            SampleFormat::F32 => OutputSampleFormat::F32,
-            SampleFormat::I16 => OutputSampleFormat::I16,
-            SampleFormat::U16 => OutputSampleFormat::U16,
-            other => {
-                return Err(YtbError::InvalidInput(format!(
-                    "対応していない音声出力 sample format です: {other:?}"
-                )))
-            }
-        };
+        let (spec, sample_format) = output_config_for_device(&device)?;
         Ok(Self {
             device,
-            spec: AudioSpec {
-                sample_rate: supported.sample_rate(),
-                channels: supported.channels(),
-            },
+            spec,
             sample_format,
         })
     }
@@ -422,7 +453,8 @@ impl AudioSink for CpalAudioSink {
         } else {
             find_output_device(device_name)?
         };
-        start_cpal_output(device, self.spec, self.sample_format, playback, on_eof)
+        let (spec, sample_format) = output_config_for_device(&device)?;
+        start_cpal_output(device, spec, sample_format, playback, on_eof)
     }
 }
 
@@ -433,48 +465,75 @@ fn strip_wasapi_endpoint_prefix(endpoint_id: &str) -> &str {
         .unwrap_or(endpoint_id)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn wasapi_mpv_device_name(endpoint_id: &str) -> String {
     format!("wasapi/{}", strip_wasapi_endpoint_prefix(endpoint_id))
 }
 
-/// mpv の `audio-device` 値に合わせたデバイス名。Windows/WASAPI では mpv の
-/// `wasapi/{guid}` 形へ合わせ、それ以外では cpal の表示名を使う。
-fn output_device_name(device: &cpal::Device) -> String {
+fn sanitize_audio_device_text(value: &str) -> String {
+    value
+        .replace('\'', "_")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+fn device_identity_parts(device: &cpal::Device) -> Option<(String, String)> {
+    let id = device.id().ok()?;
+    let raw = id.id();
     #[cfg(windows)]
-    if let Ok(id) = device.id() {
-        if id.host() == cpal::HostId::Wasapi {
-            return wasapi_mpv_device_name(id.id());
-        }
+    let raw = if id.host() == cpal::HostId::Wasapi {
+        strip_wasapi_endpoint_prefix(raw)
+    } else {
+        raw
+    };
+    if raw.is_empty() {
+        None
+    } else {
+        Some((id.host().to_string(), raw.to_string()))
     }
-    device.to_string()
+}
+
+fn backend_device_name(host: &str, raw: &str) -> String {
+    sanitize_audio_device_text(&format!("{host}/{raw}"))
+}
+
+/// mpv の `audio-device` 値に合わせた一意なデバイス名。
+/// WASAPI では `wasapi/{guid}`、ALSA 等では `<host>/<device-id>` を使う。
+fn output_device_name(device: &cpal::Device) -> String {
+    if let Some((host, raw)) = device_identity_parts(device) {
+        return backend_device_name(&host, &raw);
+    }
+    sanitize_audio_device_text(&device.to_string())
 }
 
 fn output_device_matches(device: &cpal::Device, device_name: &str) -> bool {
-    #[cfg(windows)]
+    let canonical = output_device_name(device);
+    if device_name == canonical
+        || device_name == device.to_string()
+        || device_name == sanitize_audio_device_text(&device.to_string())
     {
-        if device_name == output_device_name(device) || device_name == device.to_string() {
+        return true;
+    }
+    if let Some((host, raw)) = device_identity_parts(device) {
+        let prefixed = format!("{host}/{raw}");
+        if device_name.eq_ignore_ascii_case(&prefixed) || device_name.eq_ignore_ascii_case(&raw) {
             return true;
         }
-        if let Ok(id) = device.id() {
-            if id.host() == cpal::HostId::Wasapi {
-                let requested = device_name.strip_prefix("wasapi/").unwrap_or(device_name);
-                return requested == id.id() || requested == strip_wasapi_endpoint_prefix(id.id());
-            }
+        if let Some((requested_host, requested_raw)) = device_name.split_once('/') {
+            return requested_host.eq_ignore_ascii_case(&host)
+                && requested_raw.eq_ignore_ascii_case(&raw);
         }
-        false
     }
-    #[cfg(not(windows))]
-    {
-        device_name == device.to_string()
-    }
+    false
 }
 
 fn output_device_description(device: &cpal::Device) -> String {
-    device
+    let description = device
         .description()
         .map(|description| description.name().to_string())
-        .unwrap_or_else(|_| device.to_string())
+        .unwrap_or_else(|_| device.to_string());
+    sanitize_audio_device_text(&description)
 }
 
 fn find_output_device(device_name: &str) -> Result<cpal::Device, YtbError> {
@@ -548,6 +607,9 @@ fn run_cpal_sink(
         OutputSampleFormat::U16 => {
             build_cpal_stream::<u16>(&device, config, playback.clone(), on_eof)
         }
+        OutputSampleFormat::I32 => {
+            build_cpal_stream::<i32>(&device, config, playback.clone(), on_eof)
+        }
     };
     let stream = match stream {
         Ok(stream) => stream,
@@ -586,7 +648,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let reached_eof = fill_output(data, &playback);
+                let reached_eof = fill_output(data, &playback, config.channels, config.sample_rate);
                 if reached_eof {
                     if let Some(epoch) = playback.claim_eof_notification() {
                         on_eof(epoch);
@@ -601,7 +663,12 @@ where
         .map_err(|error| YtbError::InvalidInput(format!("音声出力ストリームを作れません: {error}")))
 }
 
-fn fill_output<T>(data: &mut [T], playback: &Arc<PlaybackShared>) -> bool
+fn fill_output<T>(
+    data: &mut [T],
+    playback: &Arc<PlaybackShared>,
+    output_channels: u16,
+    output_sample_rate: u32,
+) -> bool
 where
     T: Sample + FromSample<f32>,
 {
@@ -615,16 +682,18 @@ where
     if control.paused || playback.is_seeking() {
         return false;
     }
-    let channels = usize::from(playback.track.spec.channels);
-    if channels == 0 {
+    let input_channels = usize::from(playback.track.spec.channels);
+    let output_channels = usize::from(output_channels);
+    if input_channels == 0 || output_channels == 0 {
         return true;
     }
-    let output_frames = data.len() / channels;
+    let output_frames = data.len() / output_channels;
     if output_frames == 0 {
         return playback.is_eof();
     }
     let volume = (control.volume / 100.0) as f32;
-    let speed = control.speed;
+    let rate_ratio = f64::from(playback.track.spec.sample_rate) / f64::from(output_sample_rate);
+    let speed = control.speed.max(0.0) * rate_ratio;
     // 倍速再生で stream から取り出済みのフレームが scratch に残っていると、
     // 等速の fast path ではそれらを読み飛ばして音声が欠ける。
     // 未消費分がある間はリサンプル経路で drain し、EOF 判定の対象からも外れないようにする。
@@ -632,7 +701,9 @@ where
         let state = playback.speed_state.lock().expect("speed state poisoned");
         !state.scratch.is_empty() || state.fraction != 0.0
     };
-    if (speed - 1.0).abs() < f64::EPSILON && !scratch_pending {
+    let unchanged_format = playback.track.spec.sample_rate == output_sample_rate
+        && playback.track.spec.channels == output_channels as u16;
+    if (control.speed - 1.0).abs() < f64::EPSILON && unchanged_format && !scratch_pending {
         if let Some(stream) = playback.streaming_buffer() {
             let copied = stream.pop_frames(output_frames, |index, source| {
                 data[index] = T::from_sample(source * volume);
@@ -647,9 +718,10 @@ where
                 (total_frames.saturating_sub(start_frame) as usize).min(output_frames);
             for frame in 0..copy_frames {
                 let source_frame = (start_frame as usize) + frame;
-                for channel in 0..channels {
-                    let source = playback.track.samples[source_frame * channels + channel] * volume;
-                    data[frame * channels + channel] = T::from_sample(source);
+                for channel in 0..input_channels {
+                    let source =
+                        playback.track.samples[source_frame * input_channels + channel] * volume;
+                    data[frame * input_channels + channel] = T::from_sample(source);
                 }
             }
             if copy_frames > 0 {
@@ -664,22 +736,65 @@ where
             playback,
             &stream,
             output_frames,
-            channels,
+            input_channels,
+            output_channels,
             volume,
             speed,
         );
     } else {
-        fill_output_memory_speed::<T>(data, playback, output_frames, channels, volume, speed);
+        fill_output_memory_speed::<T>(
+            data,
+            playback,
+            output_frames,
+            input_channels,
+            output_channels,
+            volume,
+            speed,
+        );
     }
     playback.is_eof()
 }
 
-/// メモリ上の PCM を線形補間で speed 倍消費する。
+fn split_input_position(position: f64) -> (u64, f64) {
+    // 48 kHz -> 44.1 kHz のような有理数比でも、binary64 では 480.0 が
+    // 479.99999999999994 になる。クロックを 1 フレームずつ後ろへ残さないよう、
+    // 丸め誤差程度の整数近傍だけを整数へ正規化する。
+    let rounded = position.round();
+    if (position - rounded).abs() < 1e-9 {
+        (rounded.max(0.0) as u64, 0.0)
+    } else {
+        let consumed = position.floor().max(0.0) as u64;
+        (consumed, position - consumed as f64)
+    }
+}
+
+fn mapped_input_sample(
+    input_channels: usize,
+    output_channels: usize,
+    output_channel: usize,
+    mut sample_at: impl FnMut(usize) -> f32,
+) -> f32 {
+    if output_channels == 1 && input_channels > 1 {
+        let sum: f32 = (0..input_channels).map(&mut sample_at).sum();
+        return sum / input_channels as f32;
+    }
+    if input_channels == 1 {
+        return sample_at(0);
+    }
+    if output_channel < input_channels {
+        return sample_at(output_channel);
+    }
+    sample_at(output_channel % input_channels)
+}
+
+/// メモリ上の PCM を線形補間で出力デバイス形式へ変換しながら消費する。
+/// `speed` は出力 1 フレームあたりに進める入力フレーム数で、デバイスレート差も含む。
 fn fill_output_memory_speed<T>(
     data: &mut [T],
     playback: &Arc<PlaybackShared>,
     output_frames: usize,
-    channels: usize,
+    input_channels: usize,
+    output_channels: usize,
     volume: f32,
     speed: f64,
 ) where
@@ -689,7 +804,6 @@ fn fill_output_memory_speed<T>(
     let start_frame = playback.clock.consumed_frames();
     let mut state = playback.speed_state.lock().expect("speed state poisoned");
     let mut position = start_frame as f64 + state.fraction;
-    let speed = speed.max(0.0);
     for frame in 0..output_frames {
         if position >= total_frames as f64 {
             break;
@@ -697,16 +811,23 @@ fn fill_output_memory_speed<T>(
         let index = position.floor() as usize;
         let frac = (position - index as f64) as f32;
         let next = (index + 1).min(total_frames.saturating_sub(1) as usize);
-        for channel in 0..channels {
-            let a = playback.track.samples[index * channels + channel];
-            let b = playback.track.samples[next * channels + channel];
-            let sample = (a + (b - a) * frac) * volume;
-            data[frame * channels + channel] = T::from_sample(sample);
+        for output_channel in 0..output_channels {
+            let sample = mapped_input_sample(
+                input_channels,
+                output_channels,
+                output_channel,
+                |input_channel| {
+                    let a = playback.track.samples[index * input_channels + input_channel];
+                    let b = playback.track.samples[next * input_channels + input_channel];
+                    a + (b - a) * frac
+                },
+            ) * volume;
+            data[frame * output_channels + output_channel] = T::from_sample(sample);
         }
         position += speed;
     }
-    let consumed = position.floor() as u64;
-    state.fraction = position - consumed as f64;
+    let (consumed, fraction) = split_input_position(position);
+    state.fraction = fraction;
     if consumed > start_frame {
         playback
             .clock
@@ -714,57 +835,66 @@ fn fill_output_memory_speed<T>(
     }
 }
 
-/// streaming PCM を線形補間で speed 倍消費する。
+/// streaming PCM を線形補間で出力デバイス形式へ変換しながら消費する。
 /// scratch に未消費入力フレームを保持し、EOF 判定が残フレームを見落とさないようにする。
+#[allow(clippy::too_many_arguments)]
 fn fill_output_streaming_speed<T>(
     data: &mut [T],
     playback: &Arc<PlaybackShared>,
     stream: &Arc<StreamingPcmBuffer>,
     output_frames: usize,
-    channels: usize,
+    input_channels: usize,
+    output_channels: usize,
     volume: f32,
     speed: f64,
 ) where
     T: Sample + FromSample<f32>,
 {
     let mut state = playback.speed_state.lock().expect("speed state poisoned");
-    let speed = speed.max(0.0);
-    // position は scratch 先頭からの小数フレーム位置。
+    // position は scratch 先頭からの小数入力フレーム位置。
     let mut position = state.fraction;
     for frame in 0..output_frames {
         let index = position.floor().max(0.0) as usize;
         // index + 1 フレーム目まで scratch に必要。
-        while state.scratch.len() < (index + 2) * channels {
+        while state.scratch.len() < (index + 2) * input_channels {
             let before = state.scratch.len();
             stream.pop_frames(1024, |_, sample| state.scratch.push_back(sample));
             if state.scratch.len() == before {
                 break;
             }
         }
-        let available_frames = state.scratch.len() / channels;
+        let available_frames = state.scratch.len() / input_channels;
         if index >= available_frames {
             break;
         }
         let frac = (position - position.floor()) as f32;
         let has_next = index + 1 < available_frames;
-        for channel in 0..channels {
-            let a = state.scratch[index * channels + channel];
-            let b = if has_next {
-                state.scratch[(index + 1) * channels + channel]
-            } else {
-                a
-            };
-            let sample = (a + (b - a) * frac) * volume;
-            data[frame * channels + channel] = T::from_sample(sample);
+        for output_channel in 0..output_channels {
+            let sample = mapped_input_sample(
+                input_channels,
+                output_channels,
+                output_channel,
+                |input_channel| {
+                    let a = state.scratch[index * input_channels + input_channel];
+                    let b = if has_next {
+                        state.scratch[(index + 1) * input_channels + input_channel]
+                    } else {
+                        a
+                    };
+                    a + (b - a) * frac
+                },
+            ) * volume;
+            data[frame * output_channels + output_channel] = T::from_sample(sample);
         }
         position += speed;
     }
-    let consumed = position.floor().max(0.0) as usize;
-    state.fraction = position - consumed as f64;
+    let (consumed, fraction) = split_input_position(position);
+    let consumed = consumed as usize;
+    state.fraction = fraction;
     if consumed > 0 {
-        let drop_frames = consumed.min(state.scratch.len() / channels);
+        let drop_frames = consumed.min(state.scratch.len() / input_channels);
         if drop_frames > 0 {
-            state.scratch.drain(..drop_frames * channels);
+            state.scratch.drain(..drop_frames * input_channels);
             playback.clock.advance(drop_frames as u64);
         }
     }
@@ -791,7 +921,7 @@ pub fn audio_device_help() -> String {
     let host = cpal::default_host();
     if let Ok(devices) = host.output_devices() {
         for device in devices {
-            let name = output_device_name(&device).replace('\'', "_");
+            let name = output_device_name(&device);
             let description = output_device_description(&device);
             output.push_str(&format!("  '{name}' ({description})\n"));
         }
@@ -801,6 +931,17 @@ pub fn audio_device_help() -> String {
 
 #[cfg(test)]
 mod tests {
+    fn fill_test_output<T>(data: &mut [T], playback: &Arc<PlaybackShared>) -> bool
+    where
+        T: Sample + FromSample<f32>,
+    {
+        fill_output(
+            data,
+            playback,
+            playback.track.spec.channels,
+            playback.track.spec.sample_rate,
+        )
+    }
     use super::*;
 
     fn test_track(frames: usize) -> AudioTrack {
@@ -821,7 +962,7 @@ mod tests {
         let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(false, 100.0), 0.0);
         playback.mark_ready();
         let mut data = [0.0_f32; 8];
-        assert!(fill_output(&mut data, &playback));
+        assert!(fill_test_output(&mut data, &playback));
         assert_eq!(playback.clock.consumed_frames(), 4);
         assert!(data.iter().all(|sample| *sample == 0.5));
     }
@@ -831,7 +972,7 @@ mod tests {
         let playback = PlaybackShared::new(test_track(4), PlaybackControl::new(true, 100.0), 0.0);
         playback.mark_ready();
         let mut data = [1.0_f32; 8];
-        assert!(!fill_output(&mut data, &playback));
+        assert!(!fill_test_output(&mut data, &playback));
         assert_eq!(playback.clock.consumed_frames(), 0);
         assert!(data.iter().all(|sample| *sample == 0.0));
     }
@@ -845,7 +986,7 @@ mod tests {
             .seek_to(4.0 / 48_000.0, playback.track.frame_count());
         playback.set_paused(true);
         let mut data = [1.0_f32; 8];
-        assert!(!fill_output(&mut data, &playback));
+        assert!(!fill_test_output(&mut data, &playback));
         assert!(playback.is_eof());
     }
 
@@ -872,10 +1013,10 @@ mod tests {
         playback.mark_ready();
         playback.begin_seek();
         let mut data = [1.0_f32; 8];
-        assert!(!fill_output(&mut data, &playback));
+        assert!(!fill_test_output(&mut data, &playback));
         assert_eq!(playback.clock.consumed_frames(), 0);
         playback.finish_seek(0.0);
-        assert!(fill_output(&mut data, &playback));
+        assert!(fill_test_output(&mut data, &playback));
     }
     #[test]
     fn p4_speed_001_memory_track_consumes_input_frames_at_speed_rate() {
@@ -885,7 +1026,7 @@ mod tests {
         playback.mark_ready();
         let mut data = [0.0_f32; 8];
         assert!(
-            !fill_output(&mut data, &playback),
+            !fill_test_output(&mut data, &playback),
             "32 フレーム中 8 フレーム消費では eof ではない"
         );
         assert_eq!(playback.clock.consumed_frames(), 8);
@@ -897,7 +1038,7 @@ mod tests {
         playback.set_speed(0.5);
         playback.mark_ready();
         let mut data = [0.0_f32; 8];
-        fill_output(&mut data, &playback);
+        fill_test_output(&mut data, &playback);
         assert_eq!(playback.clock.consumed_frames(), 2);
     }
 
@@ -909,8 +1050,8 @@ mod tests {
         playback.mark_ready();
         let mut first = [0.0_f32; 2];
         let mut second = [0.0_f32; 2];
-        fill_output(&mut first, &playback);
-        fill_output(&mut second, &playback);
+        fill_test_output(&mut first, &playback);
+        fill_test_output(&mut second, &playback);
         assert_eq!(playback.clock.consumed_frames(), 1);
     }
 
@@ -942,7 +1083,7 @@ mod tests {
         playback.set_speed(2.0);
         playback.mark_ready();
         let mut data = [0.0_f32; 8];
-        fill_output(&mut data, &playback);
+        fill_test_output(&mut data, &playback);
         let consumed_at_speed = playback.clock.consumed_frames();
         assert!(consumed_at_speed > 0, "倍速で消費が進んでいない");
         // 等速へ戻して残りをすべて消費する。
@@ -950,7 +1091,7 @@ mod tests {
         let mut eof = false;
         for _ in 0..64 {
             let mut chunk = [0.0_f32; 16];
-            if fill_output(&mut chunk, &playback) {
+            if fill_test_output(&mut chunk, &playback) {
                 eof = true;
                 break;
             }
@@ -964,5 +1105,60 @@ mod tests {
             total_frames as u64,
             "入力フレームをすべて消費していない"
         );
+    }
+
+    #[test]
+    fn p6_aud_004_output_rate_conversion_keeps_input_clock_ratio() {
+        // 48 kHz 入力を 44.1 kHz 出力へ出すとき、441 出力フレームで
+        // 480 入力フレームを消費する。再生速度とは独立したデバイスレート差の変換。
+        let playback =
+            PlaybackShared::new(test_track(1_000), PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        let mut data = vec![0.0_f32; 441];
+        assert!(!fill_output(&mut data, &playback, 1, 44_100));
+        assert_eq!(playback.clock.consumed_frames(), 480);
+    }
+
+    #[test]
+    fn p6_aud_009_backend_device_name_is_stable_and_single_line() {
+        assert_eq!(
+            backend_device_name("alsa", "hw:CARD=PCH,DEV=0"),
+            "alsa/hw:CARD=PCH,DEV=0"
+        );
+        assert_eq!(
+            backend_device_name("alsa", "line-one\nline-two's"),
+            "alsa/line-one line-two_s"
+        );
+    }
+
+    #[test]
+    fn p6_aud_005_stereo_to_mono_downmixes_channels() {
+        let mut track = test_track(4);
+        track.samples = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let playback = PlaybackShared::new(track, PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        let mut data = [0.0_f32; 1];
+        fill_output(&mut data, &playback, 1, 48_000);
+        assert_eq!(data[0], 0.5);
+    }
+
+    #[test]
+    fn p6_aud_006_mono_to_stereo_duplicates_channel() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let track = AudioTrack {
+            spec,
+            samples: vec![0.25, 0.5],
+            duration: 2.0 / 48_000.0,
+            title: "test".to_string(),
+        };
+        let playback = PlaybackShared::new(track, PlaybackControl::new(false, 100.0), 0.0);
+        playback.mark_ready();
+        let mut data = [0.0_f32; 4];
+        fill_output(&mut data, &playback, 2, 48_000);
+        assert_eq!(&data[..2], &[0.25, 0.25]);
+        assert_eq!(&data[2..4], &[0.5, 0.5]);
     }
 }

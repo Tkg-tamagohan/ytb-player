@@ -378,6 +378,7 @@ pub enum OutputSampleFormat {
     F32,
     I16,
     U16,
+    I32,
 }
 
 /// インターリーブ済み f32 PCM の音声トラック。

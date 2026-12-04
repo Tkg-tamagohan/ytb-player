@@ -17,7 +17,7 @@ use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
 use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
-use crate::window::{parse_geometry, WindowPlaybackLink};
+use crate::window::{parse_geometry, WindowPlaybackLink, WindowPropertyValue};
 use crate::ytdl::{StreamResolver, YtdlOptions, YtdlResolver};
 
 const OBSERVABLE_PROPERTIES: &[&str] = &[
@@ -224,6 +224,7 @@ impl PlayerSession {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
                         session.emit_time_position_if_changed();
+                        session.emit_window_notifications();
                     }
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
@@ -480,6 +481,8 @@ impl PlayerSession {
         }
         let mut playback = None;
         let mut sink_handle = None;
+        let mut effective_audio_device = None;
+        let mut audio_device_fell_back = false;
         let streaming_audio = media.streaming_audio.clone();
         if let Some(track) = media.audio_track {
             let mut initial = PlaybackControl::new(resume_paused, self.current_volume());
@@ -496,13 +499,27 @@ impl PlayerSession {
             }
             let on_eof = self.eof_callback(generation);
             let audio_device = self.current_audio_device();
-            match self
-                .sink
-                .start_on_device(audio_playback.clone(), &audio_device, on_eof)
-            {
+            let mut actual_audio_device = audio_device.clone();
+            let mut start_result =
+                self.sink
+                    .start_on_device(audio_playback.clone(), &audio_device, on_eof);
+            if start_result.is_err() && audio_device != "auto" {
+                if let Err(error) = &start_result {
+                    tracing::warn!(%error, %audio_device, "指定音声出力を使えないため auto へ退避");
+                }
+                actual_audio_device = "auto".to_string();
+                audio_device_fell_back = true;
+                start_result = self.sink.start_on_device(
+                    audio_playback.clone(),
+                    "auto",
+                    self.eof_callback(generation),
+                );
+            }
+            match start_result {
                 Ok(handle) => {
                     sink_handle = Some(handle);
                     playback = Some(audio_playback);
+                    effective_audio_device = Some(actual_audio_device);
                 }
                 Err(error) => {
                     self.fail_load(generation, error.to_string());
@@ -532,6 +549,9 @@ impl PlayerSession {
             }
             core.pause = resume_paused;
             core.eof_reached = false;
+            if let Some(device) = effective_audio_device {
+                core.audio_device = device;
+            }
             core.duration = Some(media.duration);
             core.title = Some(media.title.clone());
             core.playback = playback.clone();
@@ -580,6 +600,11 @@ impl PlayerSession {
         ] {
             if let Some(value) = self.property_value(property) {
                 events.extend(self.observer_events(property, value));
+            }
+        }
+        if audio_device_fell_back {
+            if let Some(value) = self.property_value("audio-device") {
+                events.extend(self.observer_events("audio-device", value));
             }
         }
         self.emit_events(events);
@@ -815,6 +840,7 @@ impl PlayerSession {
             }
             Err(error) => {
                 tracing::warn!(%error, %device, "音声出力デバイスの切替に失敗");
+                let mut restored = false;
                 match self.sink.start_on_device(
                     playback.clone(),
                     &previous_device,
@@ -822,12 +848,31 @@ impl PlayerSession {
                 ) {
                     Ok(handle) => {
                         self.core.lock().expect("session core poisoned").sink_handle = Some(handle);
+                        restored = true;
                     }
                     Err(restore_error) => {
                         tracing::warn!(%restore_error, "切替失敗後の音声出力復帰に失敗");
                     }
                 }
-                false
+                let mut fell_back_to_auto = false;
+                if !restored {
+                    match self.sink.start_on_device(
+                        playback.clone(),
+                        "auto",
+                        self.eof_callback(generation),
+                    ) {
+                        Ok(handle) => {
+                            let mut core = self.core.lock().expect("session core poisoned");
+                            core.sink_handle = Some(handle);
+                            core.audio_device = "auto".to_string();
+                            fell_back_to_auto = true;
+                        }
+                        Err(auto_error) => {
+                            tracing::warn!(%auto_error, "音声出力 auto への退避にも失敗");
+                        }
+                    }
+                }
+                fell_back_to_auto
             }
         }
     }
@@ -1460,6 +1505,22 @@ impl PlayerSession {
         events
     }
 
+    fn emit_window_notifications(&self) {
+        let notifications = self.window_link.drain_window_notifications();
+        if notifications.is_empty() {
+            return;
+        }
+        let mut events = Vec::new();
+        for (property, value) in notifications {
+            let value = match value {
+                WindowPropertyValue::Bool(value) => Value::Bool(value),
+                WindowPropertyValue::U64(value) => Value::from(value),
+            };
+            events.extend(self.observer_events(property, value));
+        }
+        self.emit_events(events);
+    }
+
     fn retry_failed_stream(
         self: &Arc<Self>,
         url: String,
@@ -1926,7 +1987,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
-    use crate::audio::NullAudioSink;
+    use crate::audio::{AudioSinkHandle, NullAudioSink};
+    use crate::error::YtbError;
 
     fn session() -> Arc<PlayerSession> {
         PlayerSession::new(
@@ -1936,6 +1998,73 @@ mod tests {
             1.0,
             "auto".to_string(),
         )
+    }
+
+    struct SelectiveNullSink {
+        inner: NullAudioSink,
+        failing_outputs: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SelectiveNullSink {
+        fn new(failing_outputs: &[&str]) -> Self {
+            Self {
+                inner: NullAudioSink::new(),
+                failing_outputs: std::sync::Mutex::new(
+                    failing_outputs
+                        .iter()
+                        .map(|value| (*value).to_string())
+                        .collect(),
+                ),
+            }
+        }
+    }
+
+    impl AudioSink for SelectiveNullSink {
+        fn spec(&self) -> crate::model::AudioSpec {
+            self.inner.spec()
+        }
+
+        fn start(
+            &self,
+            playback: Arc<PlaybackShared>,
+            on_eof: Box<dyn Fn(u64) + Send>,
+        ) -> Result<AudioSinkHandle, YtbError> {
+            self.inner.start(playback, on_eof)
+        }
+
+        fn supports_output_device(&self, _device_name: &str) -> bool {
+            true
+        }
+
+        fn start_on_device(
+            &self,
+            playback: Arc<PlaybackShared>,
+            device_name: &str,
+            on_eof: Box<dyn Fn(u64) + Send>,
+        ) -> Result<AudioSinkHandle, YtbError> {
+            if self
+                .failing_outputs
+                .lock()
+                .expect("failing outputs poisoned")
+                .iter()
+                .any(|failing| failing == device_name)
+            {
+                return Err(YtbError::InvalidInput(format!(
+                    "test output is unavailable: {device_name}"
+                )));
+            }
+            self.inner.start_on_device(playback, device_name, on_eof)
+        }
+    }
+
+    fn test_audio_track(spec: crate::model::AudioSpec, seconds: f64) -> crate::model::AudioTrack {
+        let frames = (f64::from(spec.sample_rate) * seconds) as usize;
+        crate::model::AudioTrack {
+            spec,
+            samples: vec![0.0; frames * usize::from(spec.channels)],
+            duration: seconds,
+            title: "fallback-test".to_string(),
+        }
     }
 
     #[test]
@@ -2120,6 +2249,78 @@ mod tests {
         assert_eq!(
             session.property_value("audio-device"),
             Some(Value::from("virtual-output"))
+        );
+        session.stop_current_playback(false);
+    }
+
+    #[test]
+    fn p6_aud_007_unavailable_configured_device_falls_back_to_auto_on_load() {
+        let sink = Arc::new(SelectiveNullSink::new(&["missing-output"]));
+        let session =
+            PlayerSession::new(sink.clone(), true, 100.0, 1.0, "missing-output".to_string());
+        session.finish_load(0, test_audio_track(sink.spec(), 2.0), 0.0);
+        assert_eq!(
+            session.property_value("audio-device"),
+            Some(Value::from("auto"))
+        );
+        let position = wait_for_time_pos(&session, 0.02);
+        assert!(position > 0.0, "auto 退避後も再生位置が進むこと");
+        session.stop_current_playback(false);
+    }
+
+    #[test]
+    fn p6_aud_008_failed_switch_and_restore_falls_back_to_auto_without_stopping_clock() {
+        let sink = Arc::new(SelectiveNullSink::new(&["bad-output", "previous-output"]));
+        let session = PlayerSession::new(sink.clone(), true, 100.0, 1.0, "auto".to_string());
+        session.finish_load(0, test_audio_track(sink.spec(), 3.0), 0.0);
+        let before = wait_for_time_pos(&session, 0.02);
+        let observe = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("observe_property"),
+                    Value::from(90),
+                    Value::from("audio-device"),
+                ],
+                request_id: Some(35),
+            },
+        );
+        assert_eq!(observe.response.error, "success");
+        session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .audio_device = "previous-output".to_string();
+        let outcome = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("set_property"),
+                    Value::from("audio-device"),
+                    Value::from("bad-output"),
+                ],
+                request_id: Some(34),
+            },
+        );
+        assert_eq!(outcome.response.error, "success");
+        assert!(
+            outcome.events.iter().any(|event| match event {
+                SessionEvent::Targeted { value, .. } => {
+                    value.get("name").and_then(Value::as_str) == Some("audio-device")
+                        && value.get("data") == Some(&Value::from("auto"))
+                }
+                SessionEvent::Broadcast(_) => false,
+            }),
+            "auto 退避の property-change がありません"
+        );
+        assert_eq!(
+            session.property_value("audio-device"),
+            Some(Value::from("auto"))
+        );
+        let continued = wait_for_time_pos(&session, before + 0.01);
+        assert!(
+            continued >= before,
+            "before={before}, continued={continued}"
         );
         session.stop_current_playback(false);
     }
