@@ -32,6 +32,8 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "media-title",
     "video-params",
     "ytdl-format",
+    "ab-loop-a",
+    "ab-loop-b",
 ];
 
 /// IPC クライアントへ配信する内部イベント。
@@ -80,6 +82,8 @@ struct SessionCore {
     source_url: Option<String>,
     stream_retry_used: bool,
     active_load_cancel: Option<Arc<AtomicBool>>,
+    ab_loop_a: Option<f64>,
+    ab_loop_b: Option<f64>,
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -123,6 +127,11 @@ impl PlayerSession {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
         Arc::new(Self {
             core: Mutex::new(SessionCore {
                 observers: HashMap::new(),
@@ -148,6 +157,8 @@ impl PlayerSession {
                 source_url: None,
                 stream_retry_used: false,
                 active_load_cancel: None,
+                ab_loop_a: None,
+                ab_loop_b: None,
             }),
             event_tx,
             shutdown_tx,
@@ -273,6 +284,18 @@ impl PlayerSession {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 }
                 self.seek_to(seconds, request_id)
+            }
+            "frame-step" => self.frame_step(1, request_id),
+            "frame-back-step" => self.frame_step(-1, request_id),
+            "script-message" => {
+                let Some(message) = request.command.get(1).and_then(Value::as_str) else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                match message {
+                    "yb_frame_step" => self.frame_step(1, request_id),
+                    "yb_frame_back_step" => self.frame_step(-1, request_id),
+                    _ => outcome(CommandResponse::success(None, request_id)),
+                }
             }
             "quit" => {
                 self.stop_current_playback(true);
@@ -423,7 +446,8 @@ impl PlayerSession {
         let mut sink_handle = None;
         let streaming_audio = media.streaming_audio.clone();
         if let Some(track) = media.audio_track {
-            let initial = PlaybackControl::new(resume_paused, self.current_volume());
+            let mut initial = PlaybackControl::new(resume_paused, self.current_volume());
+            initial.speed = self.current_speed();
             let audio_playback = if let Some(streaming) = &streaming_audio {
                 PlaybackShared::new_streaming(track, initial, 0.0, streaming.buffer())
             } else {
@@ -493,6 +517,10 @@ impl PlayerSession {
         if resume_paused {
             self.window_link.set_paused(true);
         }
+        let initial_speed = self.current_speed();
+        if (initial_speed - 1.0).abs() > f64::EPSILON {
+            self.window_link.set_speed(initial_speed);
+        }
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
             "duration",
@@ -501,6 +529,8 @@ impl PlayerSession {
             "eof-reached",
             "media-title",
             "video-params",
+            "ab-loop-a",
+            "ab-loop-b",
         ] {
             if let Some(value) = self.property_value(property) {
                 events.extend(self.observer_events(property, value));
@@ -520,13 +550,84 @@ impl PlayerSession {
         self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
     }
 
-    fn on_eof(&self, generation: u64, audio_epoch: Option<u64>) {
+    fn on_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
         if !self.is_current_generation(generation) {
             return;
         }
+        // 終端検証とループ判定は単一の core ロックで行う。分割すると解放隙間に
+        // 手動シークが割り込み、新しい seek_seq を採取してループシークが
+        // 手動シーク結果を上書きし得る（TOCTOU）。
+        // ループ判定をこの検証より先に行ってもいけない。手動シーク完了後の
+        // 非 EOF 状態では effective_end が duration へ引き上げられて条件が
+        // 常時成立し、やはり手動シークを上書きする。
+        let loop_delegation = {
+            let core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation || core.eof_reached || core.seek_in_progress {
+                return;
+            }
+            let playback = core.playback.clone();
+            if let (Some(playback), Some(epoch)) = (&playback, audio_epoch) {
+                if playback.seek_epoch() != epoch || !playback.is_eof() {
+                    return;
+                }
+            }
+            let position = if let Some(playback) = &playback {
+                if !playback.is_eof() {
+                    return;
+                }
+                playback.position_seconds()
+            } else if core.video.is_some() {
+                if !video_eof_reached(&core) {
+                    return;
+                }
+                fallback_position(&core)
+            } else {
+                return;
+            };
+            // 音声付き入力では音声スレッドが位置監視より先に終端へ達する。
+            // 音声トラックが映像より短いコンテナや yt-dlp メタデータの丸めで
+            // position が b に届かないことがあるため、EOF 到達済みである事実を
+            // もとに実効終端を duration まで引き上げて比較する。
+            if !core.pause {
+                if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
+                    let effective_end = core.duration.unwrap_or(position).max(position);
+                    if a < b && effective_end >= b && a + 1e-3 < position {
+                        Some((a, b, core.seek_seq))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲し、
+        // 委譲先でループ条件が失効していた場合は EOF 確定処理へ直接フォールバックする。
+        if let Some((a, b, seek_seq)) = loop_delegation {
+            let session = Arc::clone(self);
+            std::thread::spawn(move || {
+                if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
+                    // ループ解除や手動シークと競合した場合でも EOF は確定させる。
+                    // eof_notified はワンショットで消費済みのため、
+                    // ここでフォールバックしないと EOF が永久に失われる。
+                    // finalize_eof は終端到達を再検証するため、手動シークで
+                    // 終端を離れていれば自然に無害化される。
+                    session.finalize_eof(generation, audio_epoch);
+                }
+            });
+            return;
+        }
+        self.finalize_eof(generation, audio_epoch);
+    }
+
+    /// 終端到達を世代・シーク系列・音声 epoch 付きで再検証し、
+    /// eof-reached / end-file("eof") を確定送出する。
+    fn finalize_eof(&self, generation: u64, audio_epoch: Option<u64>) {
         let (playback, position, seek_seq) = {
             let core = self.core.lock().expect("session core poisoned");
-            if core.eof_reached || core.seek_in_progress {
+            if core.generation != generation || core.eof_reached || core.seek_in_progress {
                 return;
             }
             let playback = core.playback.clone();
@@ -605,6 +706,10 @@ impl PlayerSession {
         self.core.lock().expect("session core poisoned").volume
     }
 
+    fn current_speed(&self) -> f64 {
+        self.core.lock().expect("session core poisoned").speed
+    }
+
     fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
         self.stop_current_playback_matching(advance_generation, None, None)
             .expect("generation を限定しない停止は必ず実行できる")
@@ -636,6 +741,8 @@ impl PlayerSession {
             if let Some(url) = new_source_url {
                 core.source_url = Some(url.to_string());
                 core.stream_retry_used = false;
+                core.ab_loop_a = None;
+                core.ab_loop_b = None;
             }
             if advance_generation {
                 core.generation += 1;
@@ -695,6 +802,14 @@ impl PlayerSession {
                 .as_ref()
                 .map(|title| Value::String(title.clone())),
             "ytdl-format" => Some(Value::String(core.ytdl_format.clone())),
+            "ab-loop-a" => Some(match core.ab_loop_a {
+                Some(value) => serde_json::json!(value),
+                None => Value::String("no".to_string()),
+            }),
+            "ab-loop-b" => Some(match core.ab_loop_b {
+                Some(value) => serde_json::json!(value),
+                None => Value::String("no".to_string()),
+            }),
             "video-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 serde_json::json!({
@@ -749,6 +864,17 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
+        self.seek_to_locked(seconds, request_id, false)
+    }
+
+    /// playback_operation ロック保持中に実行するシーク本体。
+    /// keep_cache はコマ送り専用で、同一動画のフレームキャッシュを保持する。
+    fn seek_to_locked(
+        &self,
+        seconds: f64,
+        request_id: Option<u64>,
+        keep_cache: bool,
+    ) -> CommandOutcome {
         let (generation, playback, streaming_audio, video, has_media, duration) = {
             let core = self.core.lock().expect("session core poisoned");
             (
@@ -780,7 +906,11 @@ impl PlayerSession {
             }
         }
         if let Some(video) = &video {
-            video.seek(target);
+            if keep_cache {
+                video.seek_keep_cache(target);
+            } else {
+                video.seek(target);
+            }
         }
         {
             let mut core = self.core.lock().expect("session core poisoned");
@@ -857,6 +987,25 @@ impl PlayerSession {
             "ytdl-format" => value.as_str().map(|format| {
                 self.core.lock().expect("session core poisoned").ytdl_format = format.to_string();
             }),
+            "speed" => value
+                .as_f64()
+                .filter(|speed| speed.is_finite() && *speed > 0.0)
+                .map(|speed| {
+                    let clamped = speed.clamp(0.1, 16.0);
+                    let playback = {
+                        let mut core = self.core.lock().expect("session core poisoned");
+                        core.fallback_base = fallback_position(&core);
+                        core.fallback_started = Instant::now();
+                        core.speed = clamped;
+                        core.playback.clone()
+                    };
+                    self.window_link.set_speed(clamped);
+                    if let Some(playback) = playback {
+                        playback.set_speed(clamped);
+                    }
+                }),
+            "ab-loop-a" => self.set_ab_loop_value(value.clone(), true).then_some(()),
+            "ab-loop-b" => self.set_ab_loop_value(value.clone(), false).then_some(()),
             _ => None,
         };
         if valid.is_none() {
@@ -866,12 +1015,163 @@ impl PlayerSession {
                 outcome(CommandResponse::property_unavailable(request_id))
             };
         }
-        let events = self.observer_events(property, value);
+        // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
+        let notify_value = self.property_value(property).unwrap_or(value);
+        let events = self.observer_events(property, notify_value);
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
             shutdown: false,
         }
+    }
+
+    fn set_ab_loop_value(&self, value: Value, is_a: bool) -> bool {
+        let mut core = self.core.lock().expect("session core poisoned");
+        if value.as_str() == Some("no") || value.is_null() {
+            if is_a {
+                core.ab_loop_a = None;
+            } else {
+                core.ab_loop_b = None;
+            }
+            return true;
+        }
+        let Some(seconds) = value.as_f64() else {
+            return false;
+        };
+        if !seconds.is_finite() || seconds < 0.0 {
+            return false;
+        }
+        if is_a {
+            core.ab_loop_a = Some(seconds);
+        } else {
+            core.ab_loop_b = Some(seconds);
+        }
+        true
+    }
+
+    /// 無音コマ送り。一時停止へ移行し、1 フレーム分期間だけ前後へ移動する。
+    /// 逆方向はまずフレームキャッシュを引き、命中しなければシークによる GOP 遡及再デコードへ退避する。
+    fn frame_step(&self, direction: i32, request_id: Option<u64>) -> CommandOutcome {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let (playback, video, duration, was_paused) = {
+            let core = self.core.lock().expect("session core poisoned");
+            (
+                core.playback.clone(),
+                core.video.clone(),
+                core.duration,
+                core.pause,
+            )
+        };
+        let Some(video) = video else {
+            return outcome(CommandResponse::success(None, request_id));
+        };
+        let interval = video.shared().params().frame_interval();
+        let position = {
+            let core = self.core.lock().expect("session core poisoned");
+            playback
+                .as_ref()
+                .map(|playback| playback.position_seconds())
+                .unwrap_or_else(|| fallback_position(&core))
+        };
+        // 逆方向は表示中フレームの pts を起点にする。
+        // 再生終了時など position が最終フレームの末端にあると、
+        // position - interval が同じフレームへ落ちて最初の 1 回が動かないため。
+        // 起点フレームは表示中フレームに限る。GOP 遡及デコード途中の古い先行
+        // フレームを起点にすると数秒前へのワープになるため、現在位置から
+        // 1.5 フレーム期間以内のものだけを採用する。
+        let mut target = if direction < 0 {
+            match video.shared().cache_lookup(position, interval * 0.5) {
+                Some(current) if (position - current.pts_seconds) <= interval * 1.5 => {
+                    current.pts_seconds - interval
+                }
+                _ => position - interval,
+            }
+        } else {
+            position + interval
+        };
+        if target < 0.0 {
+            target = 0.0;
+        }
+        if let Some(duration) = duration {
+            if duration.is_finite() && duration > 0.0 {
+                target = target.min(duration);
+            }
+        }
+        let mut events = Vec::new();
+        if !was_paused {
+            {
+                let mut core = self.core.lock().expect("session core poisoned");
+                core.fallback_base = fallback_position(&core);
+                core.pause = true;
+            }
+            self.window_link.set_paused(true);
+            if let Some(playback) = &playback {
+                playback.set_paused(true);
+            }
+            events.extend(self.observer_events("pause", Value::Bool(true)));
+        }
+        // キャッシュに目標フレームがあればシーク後の初提示へ使う。
+        // 逆方向はデコードパイプラインの位置が巻き戻るため、命中時も
+        // GOP 遡及再デコードで再生再開の一貫性を保つ。ただし通常シークと違い
+        // フレームキャッシュは保持し、連続した逆コマ送りで命中し続けるようにする。
+        // パイプライン再整列から step フレーム提示まで同一ロック区間で行い、
+        // 割り込みシークによる古いフレームの注入を防ぐ。
+        // 初提示に使うのは目標時刻の前後 tolerance 以内の近傍フレームだけ。
+        // 下限を設けないとキャッシュ未命中時に移動前の古いフレームや
+        // GOP 先頭側の無関係なフレームが提示される。
+        let tolerance = interval * 0.5;
+        let cache_hit = video
+            .shared()
+            .cache_lookup(target, tolerance)
+            .filter(|frame| (frame.pts_seconds - target).abs() <= tolerance);
+        let seek_outcome = self.seek_to_locked(target, request_id, true);
+        events.extend(seek_outcome.events);
+        if let Some(frame) = cache_hit {
+            video.shared().present_step_frame(frame);
+        }
+        CommandOutcome {
+            response: seek_outcome.response,
+            events,
+            shutdown: false,
+        }
+    }
+
+    /// A-B ループ発火時のシーク。ロック取得後に世代・pause・ループ設定を
+    /// 再検証し、競合する操作（loadfile・手動シーク・ループ解除）を上書きしない。
+    /// 戻り値はシークを実行したかどうか。偽の場合、呼び出し側は
+    /// EOF 確定などのフォールバックを行う。
+    fn loop_seek_if_still_valid(
+        self: &Arc<Self>,
+        a: f64,
+        b: f64,
+        generation: u64,
+        expected_seek_seq: u64,
+    ) -> bool {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        {
+            let core = self.core.lock().expect("session core poisoned");
+            // seek_seq の一致も確認する。発火後に手動シークが完了していると
+            // generation・pause・ループ値は変わらないため、これがないと
+            // ユーザーの手動シーク結果をループで上書きしてしまう。
+            let still_valid = core.generation == generation
+                && core.seek_seq == expected_seek_seq
+                && !core.pause
+                && core.ab_loop_a == Some(a)
+                && core.ab_loop_b == Some(b)
+                && (core.playback.is_some() || core.video.is_some());
+            if !still_valid {
+                return false;
+            }
+        }
+        let outcome = self.seek_to_locked(a, None, false);
+        self.emit_events(outcome.events);
+        true
     }
 
     fn observer_events(&self, property: &str, value: Value) -> Vec<SessionEvent> {
@@ -962,6 +1262,22 @@ impl PlayerSession {
             } else {
                 return;
             };
+            // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
+            // 達した映像 only 入力でも終了せず A へ戻るため。
+            // pause 中は発火させない。一時停止したまま B 以降へシークした
+            // 位置を上書きしないための mpv 準拠の振る舞い。
+            if !core.pause {
+                if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
+                    if a < b && position >= b {
+                        let generation = core.generation;
+                        let seek_seq = core.seek_seq;
+                        drop(core);
+                        // 世代・シーク系列・pause・ループ設定をロック下で再検証してから戻る。
+                        self.loop_seek_if_still_valid(a, b, generation, seek_seq);
+                        return;
+                    }
+                }
+            }
             let video_eof = core.playback.is_none() && video_eof_reached(&core);
             if video_eof && !core.eof_reached {
                 video_eof_generation = Some(core.generation);
@@ -1003,7 +1319,7 @@ fn fallback_position(core: &SessionCore) -> f64 {
     let elapsed = if core.pause {
         0.0
     } else {
-        core.fallback_started.elapsed().as_secs_f64()
+        core.fallback_started.elapsed().as_secs_f64() * core.speed.max(0.0)
     };
     let position = core.fallback_base + elapsed;
     match core.duration {

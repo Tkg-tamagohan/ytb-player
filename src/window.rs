@@ -17,7 +17,8 @@ use crate::render::{GpuYuvRenderer, SurfaceDrawResult};
 struct WindowPlaybackState {
     video: Option<Arc<VideoPlaybackShared>>,
     audio: Option<Arc<PlaybackShared>>,
-    fallback_clock: Option<(Instant, f64, bool, f64)>,
+    /// (開始時刻, 基準位置, pause, duration, speed)
+    fallback_clock: Option<(Instant, f64, bool, f64, f64)>,
     generation: u64,
 }
 
@@ -55,7 +56,7 @@ impl WindowPlaybackLink {
         state.generation = generation;
         state.video = video;
         state.audio = audio;
-        state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds));
+        state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
     }
 
     pub fn notify_seek(&self, seconds: f64, generation: u64) {
@@ -63,14 +64,34 @@ impl WindowPlaybackLink {
         if generation != state.generation {
             return;
         }
-        if let Some((instant, base, _, duration)) = state.fallback_clock.as_mut() {
+        if let Some((instant, base, _, duration, _)) = state.fallback_clock.as_mut() {
             *instant = Instant::now();
             *base = clamp_media_seconds(seconds, *duration);
         }
     }
 
+    /// 倍速をフォールバッククロックへ反映する。位置の連続性を保つため基準を畳み込む。
+    pub fn set_speed(&self, speed: f64) {
+        if let Some((instant, base, paused, duration, current)) = self
+            .state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .as_mut()
+        {
+            if !*paused {
+                *base = clamp_media_seconds(
+                    *base + instant.elapsed().as_secs_f64() * (*current).max(0.0),
+                    *duration,
+                );
+                *instant = Instant::now();
+            }
+            *current = speed;
+        }
+    }
+
     pub fn set_paused(&self, paused: bool) {
-        if let Some((instant, base, current, duration)) = self
+        if let Some((instant, base, current, duration, speed)) = self
             .state
             .lock()
             .expect("window playback state poisoned")
@@ -81,7 +102,10 @@ impl WindowPlaybackLink {
                 return;
             }
             if paused {
-                *base = clamp_media_seconds(*base + instant.elapsed().as_secs_f64(), *duration);
+                *base = clamp_media_seconds(
+                    *base + instant.elapsed().as_secs_f64() * (*speed).max(0.0),
+                    *duration,
+                );
             } else {
                 *instant = Instant::now();
             }
@@ -94,11 +118,11 @@ impl WindowPlaybackLink {
             .lock()
             .expect("window playback state poisoned")
             .fallback_clock
-            .map(|(instant, base, paused, duration)| {
+            .map(|(instant, base, paused, duration, speed)| {
                 let position = if paused {
                     base
                 } else {
-                    base + instant.elapsed().as_secs_f64()
+                    base + instant.elapsed().as_secs_f64() * speed.max(0.0)
                 };
                 clamp_media_seconds(position, duration)
             })

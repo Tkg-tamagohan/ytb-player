@@ -404,6 +404,7 @@ pub struct PlaybackControl {
     pub paused: bool,
     pub volume: f64,
     pub stop: bool,
+    pub speed: f64,
 }
 
 impl PlaybackControl {
@@ -412,7 +413,91 @@ impl PlaybackControl {
             paused,
             volume,
             stop: false,
+            speed: 1.0,
         }
+    }
+}
+
+/// 逆コマ送り用の復号済み映像フレームキャッシュ。
+/// 枚数ではなく総バイト数で上限を管理し、超過時は最も古いフレームから捨てる。
+pub struct FrameCache {
+    frames: VecDeque<TimedYuv420Frame>,
+    total_bytes: usize,
+    capacity_bytes: usize,
+}
+
+impl FrameCache {
+    pub fn new(capacity_bytes: usize) -> Self {
+        Self {
+            frames: VecDeque::new(),
+            total_bytes: 0,
+            capacity_bytes,
+        }
+    }
+
+    fn frame_bytes(frame: &Yuv420Frame) -> usize {
+        frame.y.len() + frame.u.len() + frame.v.len()
+    }
+
+    /// フレームを追加する。容量超過分は古い順に eviction する。
+    /// 単体で容量を超えるフレームはキャッシュしない。
+    pub fn push(&mut self, frame: TimedYuv420Frame) {
+        let bytes = Self::frame_bytes(&frame.frame);
+        if bytes > self.capacity_bytes {
+            return;
+        }
+        // GOP 遡及の再デコードで同じ pts のフレームが重複投入されると
+        // 容量を無駄に消費して直近フレームの eviction を早めるため除外する。
+        if self
+            .frames
+            .iter()
+            .any(|existing| (existing.pts_seconds - frame.pts_seconds).abs() < 1e-6)
+        {
+            return;
+        }
+        while self.total_bytes + bytes > self.capacity_bytes {
+            let Some(oldest) = self.frames.pop_front() else {
+                break;
+            };
+            self.total_bytes -= Self::frame_bytes(&oldest.frame);
+        }
+        self.total_bytes += bytes;
+        self.frames.push_back(frame);
+    }
+
+    /// 目標時刻以前で最も近いフレームを返す。
+    /// `target + tolerance` までを許容し、pts が最大のものを選ぶ。
+    pub fn lookup(&self, target: f64, tolerance: f64) -> Option<&TimedYuv420Frame> {
+        let limit = target + tolerance;
+        self.frames
+            .iter()
+            .filter(|frame| frame.pts_seconds <= limit)
+            .max_by(|a, b| {
+                a.pts_seconds
+                    .partial_cmp(&b.pts_seconds)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.total_bytes = 0;
     }
 }
 
@@ -494,6 +579,110 @@ impl RgbaFrame {
             self.pixels[offset + 2],
             self.pixels[offset + 3],
         ]
+    }
+}
+
+#[cfg(test)]
+mod frame_cache_tests {
+    use super::{FrameCache, TimedYuv420Frame, Yuv420Frame};
+
+    fn frame(pts: f64, width: u32, height: u32) -> TimedYuv420Frame {
+        let y_size = (width * height) as usize;
+        let chroma = y_size / 4;
+        TimedYuv420Frame {
+            frame: Yuv420Frame {
+                width,
+                height,
+                y: vec![0; y_size],
+                u: vec![0; chroma],
+                v: vec![0; chroma],
+            },
+            pts_seconds: pts,
+        }
+    }
+
+    #[test]
+    fn p4_cache_001_evicts_oldest_frames_within_byte_capacity() {
+        // 64x48 yuv420p は 4608 バイト。2 枚分の容量へ 3 枚入れると最古が落ちる。
+        let bytes = 4608;
+        let mut cache = FrameCache::new(bytes * 2);
+        cache.push(frame(0.0, 64, 48));
+        cache.push(frame(0.1, 64, 48));
+        cache.push(frame(0.2, 64, 48));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.total_bytes() <= bytes * 2);
+        assert!(
+            cache.lookup(0.05, 0.01).is_none(),
+            "最古フレームが eviction されていない"
+        );
+        assert!(cache.lookup(0.1, 0.01).is_some());
+    }
+
+    #[test]
+    fn p4_cache_002_oversized_single_frame_is_never_cached() {
+        let mut cache = FrameCache::new(1024);
+        cache.push(frame(0.0, 64, 48));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn p4_cache_003_lookup_prefers_latest_frame_at_or_before_target() {
+        let mut cache = FrameCache::new(1 << 20);
+        cache.push(frame(0.0, 64, 48));
+        cache.push(frame(0.1, 64, 48));
+        cache.push(frame(0.2, 64, 48));
+        let hit = cache
+            .lookup(0.14, 0.05)
+            .expect("0.1 のフレームに命中すること");
+        assert!(
+            (hit.pts_seconds - 0.1).abs() < 1e-9,
+            "pts={}",
+            hit.pts_seconds
+        );
+        assert!(
+            cache
+                .lookup(0.25, 0.05)
+                .expect("0.2 のフレームに命中すること")
+                .pts_seconds
+                > 0.19
+        );
+        // target 以前で最も近いフレームを返すので、0.05 に対しては 0.0 が命中する。
+        let hit = cache
+            .lookup(0.05, 0.01)
+            .expect("0.0 のフレームに命中すること");
+        assert!((hit.pts_seconds - 0.0).abs() < 1e-9);
+        assert!(
+            cache.lookup(-0.5, 0.01).is_none(),
+            "先頭より前では命中しないこと"
+        );
+    }
+
+    #[test]
+    fn p4_cache_004_clear_resets_byte_accounting() {
+        let mut cache = FrameCache::new(1 << 20);
+        cache.push(frame(0.0, 64, 48));
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn p4_cache_005_duplicate_pts_push_is_skipped() {
+        let mut cache = FrameCache::new(1024 * 1024);
+        let frame = TimedYuv420Frame {
+            pts_seconds: 0.5,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![0; 1],
+                v: vec![0; 1],
+            },
+        };
+        cache.push(frame.clone());
+        cache.push(frame);
+        assert_eq!(cache.len(), 1, "同一 pts の重複投入はスキップされるべき");
     }
 }
 
