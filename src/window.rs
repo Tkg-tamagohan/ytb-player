@@ -394,7 +394,7 @@ fn numeric_window_id(window: &Window) -> Option<u64> {
         #[cfg(all(unix, not(target_os = "macos")))]
         RawWindowHandle::Xlib(handle) => Some(handle.window as u64),
         #[cfg(all(unix, not(target_os = "macos")))]
-        RawWindowHandle::Xcb(handle) => Some(u64::from(handle.window)),
+        RawWindowHandle::Xcb(handle) => Some(u64::from(handle.window.get())),
         _ => None,
     }
 }
