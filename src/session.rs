@@ -986,7 +986,17 @@ impl PlayerSession {
                 .map(|playback| playback.position_seconds())
                 .unwrap_or_else(|| fallback_position(&core))
         };
-        let mut target = position + f64::from(direction) * interval;
+        // 逆方向は表示中フレームの pts を起点にする。
+        // 再生終了時など position が最終フレームの末端にあると、
+        // position - interval が同じフレームへ落ちて最初の 1 回が動かないため。
+        let mut target = if direction < 0 {
+            match video.shared().cache_lookup(position, interval * 0.5) {
+                Some(current) => current.pts_seconds - interval,
+                None => position - interval,
+            }
+        } else {
+            position + interval
+        };
         if target < 0.0 {
             target = 0.0;
         }
@@ -1114,16 +1124,26 @@ impl PlayerSession {
             } else {
                 return;
             };
+            // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
+            // 達した映像 only 入力でも終了せず A へ戻るため。
+            // pause 中は発火させない。一時停止したまま B 以降へシークした
+            // 位置を上書きしないための mpv 準拠の振る舞い。
+            if !core.pause {
+                if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
+                    if a < b && position >= b {
+                        drop(core);
+                        // seek のイベントを垂れ流さず配信する。短いループでは
+                        // 毎周期この分岐に入るため、ここで time-pos を出さないと
+                        // 購読側へ位置が届かなくなる。
+                        let seek_events = self.seek_to(a, None).events;
+                        self.emit_events(seek_events);
+                        return;
+                    }
+                }
+            }
             let video_eof = core.playback.is_none() && video_eof_reached(&core);
             if video_eof && !core.eof_reached {
                 video_eof_generation = Some(core.generation);
-            }
-            if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
-                if a < b && position >= b && video_eof_generation.is_none() {
-                    drop(core);
-                    self.seek_to(a, None);
-                    return;
-                }
             }
             if core
                 .last_time_pos

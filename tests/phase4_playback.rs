@@ -633,6 +633,121 @@ where
     let loop_a = get_property(&mut reader, &mut writer, &mut events, 57, "ab-loop-a").await;
     assert_eq!(loop_a.as_str().unwrap_or_default(), "no");
 
+    // --- 回帰: 一時停止したまま B 以降へシークしてもループで上書きしない ---
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        59,
+        "pause",
+        json!(true),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        60,
+        "ab-loop-a",
+        json!(0.1),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        61,
+        "ab-loop-b",
+        json!(0.4),
+    )
+    .await;
+    send_command(
+        &mut writer,
+        json!({"command":["seek",0.8,"absolute"],"request_id":62}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 62).await["error"],
+        "success"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let paused_pos = get_property(&mut reader, &mut writer, &mut events, 63, "time-pos")
+        .await
+        .as_f64()
+        .unwrap();
+    assert!(
+        paused_pos >= 0.75,
+        "pause 中のシークがループで上書きされた: pos={paused_pos}"
+    );
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        64,
+        "ab-loop-a",
+        json!("no"),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        65,
+        "ab-loop-b",
+        json!("no"),
+    )
+    .await;
+
+    // --- 回帰: EOF 後の逆コマ送りは表示中フレームから 1 コマ戻る ---
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        70,
+        "pause",
+        json!(false),
+    )
+    .await;
+    send_command(
+        &mut writer,
+        json!({"command":["seek",1.1,"absolute"],"request_id":71}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 71).await["error"],
+        "success"
+    );
+    // EOF へ達するまで待つ（keep-open で pause=true になる）。
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let eof = get_property(&mut reader, &mut writer, &mut events, 1000, "eof-reached").await;
+        if eof == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "EOF に到達しませんでした");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    send_command(
+        &mut writer,
+        json!({"command":["frame-back-step"],"request_id":72}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 72).await["error"],
+        "success"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stepped = get_property(&mut reader, &mut writer, &mut events, 73, "time-pos")
+        .await
+        .as_f64()
+        .unwrap();
+    // 最終フレーム pts(≈1.1) の 1 コマ前なので 1.0 付近。
+    // 終端起点のままだと 1.1 へ落ちて表示が変わらない回帰だった。
+    assert!(
+        (stepped - 1.0).abs() < 0.05,
+        "EOF 後の逆コマ送りが表示コマ起点になっていない: pos={stepped}"
+    );
+
     send_command(&mut writer, json!({"command":["quit"],"request_id":99})).await;
     assert_eq!(wait_response(&mut reader, 99).await["error"], "success");
 }
