@@ -268,6 +268,24 @@ impl VideoPlaybackShared {
         Some(selection.frame)
     }
 
+    /// 表示キューを通さずキャッシュへだけ積む。シーク目標より前の
+    /// GOP 先行フレームを逆コマ送り用に保持するために使う。
+    pub fn cache_only_frame(&self, frame: TimedYuv420Frame) {
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .push(frame);
+    }
+
+    /// 表示キューと step フレームだけをクリアし、フレームキャッシュは保持する。
+    /// コマ送りのパイプライン再整列用。通常のシークでは使わない。
+    pub fn clear_queue_keep_cache(&self) {
+        self.queue.lock().expect("video queue poisoned").clear();
+        *self.step_frame.lock().expect("step frame poisoned") = None;
+        self.eof_reached.store(false, Ordering::Release);
+        *self.error.lock().expect("video error poisoned") = None;
+    }
+
     fn push_frame(&self, frame: TimedYuv420Frame) {
         self.frame_cache
             .lock()
@@ -354,7 +372,22 @@ impl VideoPlaybackHandle {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        self.spawn_decoder(seconds);
+        self.spawn_decoder_with_cache_mode(seconds, false);
+    }
+
+    /// コマ送り用のパイプライン再整列。同一動画・同一世代なので
+    /// フレームキャッシュを保持したままデコード位置だけ巻き戻す。
+    pub fn seek_keep_cache(&self, seconds: f64) {
+        let _operation = self.operation.lock().expect("video operation poisoned");
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        self.stop_task();
+        self.shared.clear_queue_keep_cache();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        self.spawn_decoder_with_cache_mode(seconds, true);
     }
 
     pub fn stop(&self) {
@@ -364,12 +397,19 @@ impl VideoPlaybackHandle {
     }
 
     fn spawn_decoder(&self, start_seconds: f64) {
+        self.spawn_decoder_with_cache_mode(start_seconds, false);
+    }
+
+    /// cache_leading_frames は逆コマ送り専用の再整列でのみ true。
+    /// 通常シークではキャッシュを空にして始める仕様（P4-BSTEP-003）を守るため、
+    /// GOP 先行フレームはキャッシュへ積まない。
+    fn spawn_decoder_with_cache_mode(&self, start_seconds: f64, cache_leading_frames: bool) {
         let cancel = Arc::new(AtomicBool::new(false));
         let join = thread::spawn({
             let input = self.input.clone();
             let shared = Arc::clone(&self.shared);
             let cancel = Arc::clone(&cancel);
-            move || run_video_decoder(input, start_seconds, shared, cancel)
+            move || run_video_decoder(input, start_seconds, shared, cancel, cache_leading_frames)
         });
         *self.task.lock().expect("video task poisoned") = Some(DecodeTask { cancel, join });
     }
@@ -394,8 +434,15 @@ fn run_video_decoder(
     start_seconds: f64,
     shared: Arc<VideoPlaybackShared>,
     cancel: Arc<AtomicBool>,
+    cache_leading_frames: bool,
 ) {
-    if let Err(error) = decode_video_stream(&input, start_seconds, &shared, &cancel) {
+    if let Err(error) = decode_video_stream(
+        &input,
+        start_seconds,
+        &shared,
+        &cancel,
+        cache_leading_frames,
+    ) {
         if !cancel.load(Ordering::Acquire) {
             shared.set_error(error.to_string());
         }
@@ -407,6 +454,7 @@ fn decode_video_stream(
     start_seconds: f64,
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
+    cache_leading_frames: bool,
 ) -> Result<(), YtbError> {
     ffmpeg::init()?;
     let mut ictx = open_media_input_with_cancel(input, Arc::clone(cancel))?;
@@ -447,6 +495,7 @@ fn decode_video_stream(
             cancel,
             &mut scaler_state,
             &mut seek_edge,
+            cache_leading_frames,
         )?;
     }
     if cancel.load(Ordering::Acquire) {
@@ -460,6 +509,7 @@ fn decode_video_stream(
         cancel,
         &mut scaler_state,
         &mut seek_edge,
+        cache_leading_frames,
     )?;
     if !cancel.load(Ordering::Acquire) {
         if !seek_edge.pushed_any
@@ -494,6 +544,7 @@ fn drain_video_frames(
     cancel: &Arc<AtomicBool>,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
     seek_edge: &mut SeekEdgeFrame,
+    cache_leading_frames: bool,
 ) -> Result<(), YtbError> {
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -515,6 +566,14 @@ fn drain_video_frames(
                 };
                 let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
                 if pts_seconds + frame_duration < timeline.start_seconds {
+                    // コマ送りの再整列では、シーク目標より前の GOP 先行フレームを
+                    // 逆コマ送り用にキャッシュへ積む。通常シークでは積まない。
+                    if cache_leading_frames {
+                        shared.cache_only_frame(TimedYuv420Frame {
+                            pts_seconds,
+                            frame: yuv.clone(),
+                        });
+                    }
                     seek_edge.latest_skipped = Some(TimedYuv420Frame {
                         pts_seconds,
                         frame: yuv,

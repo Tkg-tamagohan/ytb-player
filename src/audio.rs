@@ -116,16 +116,6 @@ impl PlaybackShared {
             .speed = speed;
     }
 
-    /// コマ送りで音声を鳴らさずにクロックだけを移動する。
-    pub fn step_clock_to(&self, seconds: f64) {
-        self.clock.seek_to(seconds, self.total_frames());
-        self.eof_notified.store(false, Ordering::Release);
-        self.speed_state
-            .lock()
-            .expect("speed state poisoned")
-            .reset();
-    }
-
     pub fn request_stop(&self) {
         self.control.lock().expect("playback control poisoned").stop = true;
     }
@@ -749,15 +739,6 @@ mod tests {
         assert_eq!(playback.clock.consumed_frames(), 1);
     }
 
-    #[test]
-    fn p4_speed_004_step_clock_to_repositions_without_audio_output() {
-        let playback =
-            PlaybackShared::new(test_track(4800), PlaybackControl::new(false, 100.0), 0.0);
-        playback.mark_ready();
-        playback.step_clock_to(0.05);
-        let position = playback.position_seconds();
-        assert!((position - 0.05).abs() < 0.001, "position={position}");
-    }
     #[test]
     fn p4_speed_005_streaming_roundtrip_to_normal_speed_does_not_drop_frames() {
         // 倍速から等速へ戻したとき、scratch に取り出し済みのフレームが

@@ -529,6 +529,8 @@ impl PlayerSession {
             "eof-reached",
             "media-title",
             "video-params",
+            "ab-loop-a",
+            "ab-loop-b",
         ] {
             if let Some(value) = self.property_value(property) {
                 events.extend(self.observer_events(property, value));
@@ -548,9 +550,31 @@ impl PlayerSession {
         self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
     }
 
-    fn on_eof(&self, generation: u64, audio_epoch: Option<u64>) {
+    fn on_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
         if !self.is_current_generation(generation) {
             return;
+        }
+        // 音声付き入力では音声スレッドが位置監視より先に終端へ達する。
+        // 有効なループ区間の B を越えた終端では EOF 処理をせず A へ戻る。
+        // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲する。
+        {
+            let core = self.core.lock().expect("session core poisoned");
+            if !core.pause && !core.seek_in_progress {
+                if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
+                    let position = core
+                        .playback
+                        .as_ref()
+                        .map(|playback| playback.position_seconds())
+                        .unwrap_or_else(|| fallback_position(&core));
+                    if a < b && position >= b {
+                        let session = Arc::clone(self);
+                        std::thread::spawn(move || {
+                            session.loop_seek_if_still_valid(a, b, generation);
+                        });
+                        return;
+                    }
+                }
+            }
         }
         let (playback, position, seek_seq) = {
             let core = self.core.lock().expect("session core poisoned");
@@ -791,6 +815,17 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
+        self.seek_to_locked(seconds, request_id, false)
+    }
+
+    /// playback_operation ロック保持中に実行するシーク本体。
+    /// keep_cache はコマ送り専用で、同一動画のフレームキャッシュを保持する。
+    fn seek_to_locked(
+        &self,
+        seconds: f64,
+        request_id: Option<u64>,
+        keep_cache: bool,
+    ) -> CommandOutcome {
         let (generation, playback, streaming_audio, video, has_media, duration) = {
             let core = self.core.lock().expect("session core poisoned");
             (
@@ -822,7 +857,11 @@ impl PlayerSession {
             }
         }
         if let Some(video) = &video {
-            video.seek(target);
+            if keep_cache {
+                video.seek_keep_cache(target);
+            } else {
+                video.seek(target);
+            }
         }
         {
             let mut core = self.core.lock().expect("session core poisoned");
@@ -927,7 +966,9 @@ impl PlayerSession {
                 outcome(CommandResponse::property_unavailable(request_id))
             };
         }
-        let events = self.observer_events(property, value);
+        // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
+        let notify_value = self.property_value(property).unwrap_or(value);
+        let events = self.observer_events(property, notify_value);
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
@@ -1019,12 +1060,14 @@ impl PlayerSession {
             events.extend(self.observer_events("pause", Value::Bool(true)));
         }
         // キャッシュに目標フレームがあればシーク後の初提示へ使う。
-        // 逆方向はデコードパイプラインの位置が巻き戻るため、命中時もシークで
-        // GOP 遡及再デコードを行い再生再開の一貫性を保つ。
+        // 逆方向はデコードパイプラインの位置が巻き戻るため、命中時も
+        // GOP 遡及再デコードで再生再開の一貫性を保つ。ただし通常シークと違い
+        // フレームキャッシュは保持し、連続した逆コマ送りで命中し続けるようにする。
+        // パイプライン再整列から step フレーム提示まで同一ロック区間で行い、
+        // 割り込みシークによる古いフレームの注入を防ぐ。
         let tolerance = interval * 0.5;
         let cache_hit = video.shared().cache_lookup(target, tolerance);
-        drop(_operation);
-        let seek_outcome = self.seek_to(target, request_id);
+        let seek_outcome = self.seek_to_locked(target, request_id, true);
         events.extend(seek_outcome.events);
         if let Some(frame) = cache_hit {
             video.shared().present_step_frame(frame);
@@ -1034,6 +1077,28 @@ impl PlayerSession {
             events,
             shutdown: false,
         }
+    }
+
+    /// A-B ループ発火時のシーク。ロック取得後に世代・pause・ループ設定を
+    /// 再検証し、競合する操作（loadfile・手動シーク・ループ解除）を上書きしない。
+    fn loop_seek_if_still_valid(self: &Arc<Self>, a: f64, b: f64, generation: u64) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        {
+            let core = self.core.lock().expect("session core poisoned");
+            let still_valid = core.generation == generation
+                && !core.pause
+                && core.ab_loop_a == Some(a)
+                && core.ab_loop_b == Some(b)
+                && (core.playback.is_some() || core.video.is_some());
+            if !still_valid {
+                return;
+            }
+        }
+        let outcome = self.seek_to_locked(a, None, false);
+        self.emit_events(outcome.events);
     }
 
     fn observer_events(&self, property: &str, value: Value) -> Vec<SessionEvent> {
@@ -1131,12 +1196,10 @@ impl PlayerSession {
             if !core.pause {
                 if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
                     if a < b && position >= b {
+                        let generation = core.generation;
                         drop(core);
-                        // seek のイベントを垂れ流さず配信する。短いループでは
-                        // 毎周期この分岐に入るため、ここで time-pos を出さないと
-                        // 購読側へ位置が届かなくなる。
-                        let seek_events = self.seek_to(a, None).events;
-                        self.emit_events(seek_events);
+                        // 世代・pause・ループ設定をロック下で再検証してから戻る。
+                        self.loop_seek_if_still_valid(a, b, generation);
                         return;
                     }
                 }

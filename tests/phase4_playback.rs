@@ -748,6 +748,187 @@ where
         "EOF 後の逆コマ送りが表示コマ起点になっていない: pos={stepped}"
     );
 
+    // --- 回帰: ab-loop-b == duration の音声付き入力でも EOF で止まらずループする ---
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile",media.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":80}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 80).await["error"],
+        "success"
+    );
+    wait_file_loaded(&mut reader).await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        81,
+        "ab-loop-a",
+        json!(0.1),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        82,
+        "ab-loop-b",
+        json!(1.2),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        83,
+        "pause",
+        json!(false),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_high = false;
+    let mut looped_at_end = false;
+    let mut eof_seen = false;
+    while Instant::now() < deadline {
+        let position = get_property(&mut reader, &mut writer, &mut events, 1000, "time-pos")
+            .await
+            .as_f64()
+            .unwrap_or(0.0);
+        let eof = get_property(&mut reader, &mut writer, &mut events, 1000, "eof-reached").await;
+        if eof == true {
+            eof_seen = true;
+        }
+        if position >= 1.1 {
+            saw_high = true;
+        } else if saw_high && position < 0.5 {
+            looped_at_end = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!eof_seen, "ループ終端で eof-reached=true が出ました");
+    assert!(
+        looped_at_end,
+        "ab-loop-b == duration でループしませんでした"
+    );
+
+    // --- 回帰: 連続した逆コマ送りが 1 コマずつ戻る ---
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        200,
+        "ab-loop-a",
+        json!("no"),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        201,
+        "ab-loop-b",
+        json!("no"),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        202,
+        "pause",
+        json!(true),
+    )
+    .await;
+    send_command(
+        &mut writer,
+        json!({"command":["seek",0.8,"absolute"],"request_id":84}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 84).await["error"],
+        "success"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut positions = Vec::new();
+    for request_id in 85..87 {
+        send_command(
+            &mut writer,
+            json!({"command":["frame-back-step"],"request_id":request_id}),
+        )
+        .await;
+        assert_eq!(
+            wait_response_collecting(&mut reader, &mut events, request_id).await["error"],
+            "success"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        positions.push(
+            get_property(&mut reader, &mut writer, &mut events, 1000, "time-pos")
+                .await
+                .as_f64()
+                .unwrap(),
+        );
+    }
+    assert!(
+        (positions[0] - 0.7).abs() < 0.15,
+        "1 回目の逆コマ送り位置が不正: {positions:?}"
+    );
+    assert!(
+        (positions[1] - 0.6).abs() < 0.15,
+        "2 回目の逆コマ送りがさらに 1 コマ戻っていない: {positions:?}"
+    );
+
+    // --- 回帰: speed クランプ時の通知値が実状態と一致する ---
+    send_command(
+        &mut writer,
+        json!({"command":["observe_property",300,"speed"],"request_id":90}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 90).await["error"],
+        "success"
+    );
+    // シナリオ前半の speed 変更通知が残っている可能性があるため、
+    // クランプ後の値 16.0 を持つ通知だけを探す。
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        91,
+        "speed",
+        json!(100.0),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let is_speed_change = |value: &Value| {
+        value.get("event").and_then(Value::as_str) == Some("property-change")
+            && value.get("name").and_then(Value::as_str) == Some("speed")
+    };
+    let mut notified = None;
+    while Instant::now() < deadline {
+        if let Some(index) = events.iter().position(is_speed_change) {
+            let value = events.remove(index);
+            notified = value.get("data").and_then(Value::as_f64);
+            if notified == Some(16.0) {
+                break;
+            }
+            continue;
+        }
+        let value = read_json_line(&mut reader, &mut events).await;
+        if is_speed_change(&value) {
+            notified = value.get("data").and_then(Value::as_f64);
+            if notified == Some(16.0) {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        notified,
+        Some(16.0),
+        "通知値がクランプ後の実状態でない: {notified:?}"
+    );
+
     send_command(&mut writer, json!({"command":["quit"],"request_id":99})).await;
     assert_eq!(wait_response(&mut reader, 99).await["error"], "success");
 }
