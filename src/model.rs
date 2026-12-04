@@ -446,6 +446,15 @@ impl FrameCache {
         if bytes > self.capacity_bytes {
             return;
         }
+        // GOP 遡及の再デコードで同じ pts のフレームが重複投入されると
+        // 容量を無駄に消費して直近フレームの eviction を早めるため除外する。
+        if self
+            .frames
+            .iter()
+            .any(|existing| (existing.pts_seconds - frame.pts_seconds).abs() < 1e-6)
+        {
+            return;
+        }
         while self.total_bytes + bytes > self.capacity_bytes {
             let Some(oldest) = self.frames.pop_front() else {
                 break;
@@ -468,6 +477,10 @@ impl FrameCache {
                     .partial_cmp(&b.pts_seconds)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
     }
 
     pub fn len(&self) -> usize {
@@ -652,6 +665,24 @@ mod frame_cache_tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn p4_cache_005_duplicate_pts_push_is_skipped() {
+        let mut cache = FrameCache::new(1024 * 1024);
+        let frame = TimedYuv420Frame {
+            pts_seconds: 0.5,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![0; 1],
+                v: vec![0; 1],
+            },
+        };
+        cache.push(frame.clone());
+        cache.push(frame);
+        assert_eq!(cache.len(), 1, "同一 pts の重複投入はスキップされるべき");
     }
 }
 

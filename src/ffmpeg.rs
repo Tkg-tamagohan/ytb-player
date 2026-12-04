@@ -268,6 +268,13 @@ impl VideoPlaybackShared {
         Some(selection.frame)
     }
 
+    pub fn cache_capacity_bytes(&self) -> usize {
+        self.frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .capacity_bytes()
+    }
+
     /// 表示キューを通さずキャッシュへだけ積む。シーク目標より前の
     /// GOP 先行フレームを逆コマ送り用に保持するために使う。
     pub fn cache_only_frame(&self, frame: TimedYuv420Frame) {
@@ -567,12 +574,27 @@ fn drain_video_frames(
                 let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
                 if pts_seconds + frame_duration < timeline.start_seconds {
                     // コマ送りの再整列では、シーク目標より前の GOP 先行フレームを
-                    // 逆コマ送り用にキャッシュへ積む。通常シークでは積まない。
+                    // 逆コマ送り用にキャッシュへ積む。ただし容量で保持できる枚数分の
+                    // 直近区間だけに限定する。GOP 先頭から無制限に積むと FIFO eviction
+                    // で目標直前のキャッシュが追い出され、逆コマ送りが数秒前へ
+                    // ワープする原因になる。通常シークでは積まない。
                     if cache_leading_frames {
-                        shared.cache_only_frame(TimedYuv420Frame {
-                            pts_seconds,
-                            frame: yuv.clone(),
-                        });
+                        let params = shared.params();
+                        let frame_bytes =
+                            usize::try_from(params.width * params.height).unwrap_or(0) * 3 / 2;
+                        if frame_bytes > 0 {
+                            let capacity_frames =
+                                shared.cache_capacity_bytes() / frame_bytes.max(1);
+                            let window_frames =
+                                capacity_frames.saturating_sub(VIDEO_QUEUE_CAPACITY);
+                            let window_seconds = window_frames as f64 * params.frame_interval();
+                            if pts_seconds >= timeline.start_seconds - window_seconds {
+                                shared.cache_only_frame(TimedYuv420Frame {
+                                    pts_seconds,
+                                    frame: yuv.clone(),
+                                });
+                            }
+                        }
                     }
                     seek_edge.latest_skipped = Some(TimedYuv420Frame {
                         pts_seconds,

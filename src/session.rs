@@ -555,8 +555,12 @@ impl PlayerSession {
             return;
         }
         // 音声付き入力では音声スレッドが位置監視より先に終端へ達する。
-        // 有効なループ区間の B を越えた終端では EOF 処理をせず A へ戻る。
-        // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲する。
+        // 有効なループ区間の終端到達では EOF 処理をせず A へ戻る。
+        // 音声トラックが映像より短いコンテナや yt-dlp メタデータの丸めで
+        // position が b に届かないことがあるため、EOF 到達済みである事実を
+        // もとに実効終端を duration まで引き上げて比較する。
+        // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲し、
+        // 委譲先でループ条件が失効していた場合は EOF 確定処理へフォールバックする。
         {
             let core = self.core.lock().expect("session core poisoned");
             if !core.pause && !core.seek_in_progress {
@@ -566,10 +570,18 @@ impl PlayerSession {
                         .as_ref()
                         .map(|playback| playback.position_seconds())
                         .unwrap_or_else(|| fallback_position(&core));
-                    if a < b && position >= b {
+                    let effective_end = core.duration.unwrap_or(position).max(position);
+                    if a < b && effective_end >= b && a + 1e-3 < position {
+                        let seek_seq = core.seek_seq;
                         let session = Arc::clone(self);
                         std::thread::spawn(move || {
-                            session.loop_seek_if_still_valid(a, b, generation);
+                            if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
+                                // ループ解除や手動シークと競合した場合でも、世代と
+                                // シーク系列が変わっていなければ EOF は確定させる。
+                                // eof_notified はワンショットで消費済みのため、
+                                // ここでフォールバックしないと EOF が永久に失われる。
+                                session.on_eof(generation, audio_epoch);
+                            }
                         });
                         return;
                     }
@@ -1030,10 +1042,15 @@ impl PlayerSession {
         // 逆方向は表示中フレームの pts を起点にする。
         // 再生終了時など position が最終フレームの末端にあると、
         // position - interval が同じフレームへ落ちて最初の 1 回が動かないため。
+        // 起点フレームは表示中フレームに限る。GOP 遡及デコード途中の古い先行
+        // フレームを起点にすると数秒前へのワープになるため、現在位置から
+        // 1.5 フレーム期間以内のものだけを採用する。
         let mut target = if direction < 0 {
             match video.shared().cache_lookup(position, interval * 0.5) {
-                Some(current) => current.pts_seconds - interval,
-                None => position - interval,
+                Some(current) if (position - current.pts_seconds) <= interval * 1.5 => {
+                    current.pts_seconds - interval
+                }
+                _ => position - interval,
             }
         } else {
             position + interval
@@ -1065,8 +1082,14 @@ impl PlayerSession {
         // フレームキャッシュは保持し、連続した逆コマ送りで命中し続けるようにする。
         // パイプライン再整列から step フレーム提示まで同一ロック区間で行い、
         // 割り込みシークによる古いフレームの注入を防ぐ。
+        // 初提示に使うのは目標時刻の前後 tolerance 以内の近傍フレームだけ。
+        // 下限を設けないとキャッシュ未命中時に移動前の古いフレームや
+        // GOP 先頭側の無関係なフレームが提示される。
         let tolerance = interval * 0.5;
-        let cache_hit = video.shared().cache_lookup(target, tolerance);
+        let cache_hit = video
+            .shared()
+            .cache_lookup(target, tolerance)
+            .filter(|frame| (frame.pts_seconds - target).abs() <= tolerance);
         let seek_outcome = self.seek_to_locked(target, request_id, true);
         events.extend(seek_outcome.events);
         if let Some(frame) = cache_hit {
@@ -1081,24 +1104,37 @@ impl PlayerSession {
 
     /// A-B ループ発火時のシーク。ロック取得後に世代・pause・ループ設定を
     /// 再検証し、競合する操作（loadfile・手動シーク・ループ解除）を上書きしない。
-    fn loop_seek_if_still_valid(self: &Arc<Self>, a: f64, b: f64, generation: u64) {
+    /// 戻り値はシークを実行したかどうか。偽の場合、呼び出し側は
+    /// EOF 確定などのフォールバックを行う。
+    fn loop_seek_if_still_valid(
+        self: &Arc<Self>,
+        a: f64,
+        b: f64,
+        generation: u64,
+        expected_seek_seq: u64,
+    ) -> bool {
         let _operation = self
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
         {
             let core = self.core.lock().expect("session core poisoned");
+            // seek_seq の一致も確認する。発火後に手動シークが完了していると
+            // generation・pause・ループ値は変わらないため、これがないと
+            // ユーザーの手動シーク結果をループで上書きしてしまう。
             let still_valid = core.generation == generation
+                && core.seek_seq == expected_seek_seq
                 && !core.pause
                 && core.ab_loop_a == Some(a)
                 && core.ab_loop_b == Some(b)
                 && (core.playback.is_some() || core.video.is_some());
             if !still_valid {
-                return;
+                return false;
             }
         }
         let outcome = self.seek_to_locked(a, None, false);
         self.emit_events(outcome.events);
+        true
     }
 
     fn observer_events(&self, property: &str, value: Value) -> Vec<SessionEvent> {
@@ -1197,9 +1233,10 @@ impl PlayerSession {
                 if let (Some(a), Some(b)) = (core.ab_loop_a, core.ab_loop_b) {
                     if a < b && position >= b {
                         let generation = core.generation;
+                        let seek_seq = core.seek_seq;
                         drop(core);
-                        // 世代・pause・ループ設定をロック下で再検証してから戻る。
-                        self.loop_seek_if_still_valid(a, b, generation);
+                        // 世代・シーク系列・pause・ループ設定をロック下で再検証してから戻る。
+                        self.loop_seek_if_still_valid(a, b, generation, seek_seq);
                         return;
                     }
                 }

@@ -77,6 +77,36 @@ fn generate_mp4_av(path: &Path) {
     );
 }
 
+/// 音声が映像より短い素材（映像 1.2s / 音声 1.0s）。
+/// ab-loop-b に duration（1.2）を設定してもループするかの検証用。
+fn generate_mp4_short_audio(path: &Path) {
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x48:rate=10:duration=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.0",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "12",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+        ],
+        path,
+    );
+}
+
 fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
@@ -812,6 +842,95 @@ where
         looped_at_end,
         "ab-loop-b == duration でループしませんでした"
     );
+
+    // --- 回帰: 音声が映像より短い素材で ab-loop-b == duration でもループする ---
+    let short_dir = tempfile::tempdir().unwrap();
+    let short_audio = short_dir.path().join("short_audio.mp4");
+    generate_mp4_short_audio(&short_audio);
+    send_command(
+        &mut writer,
+        json!({"command":["loadfile",short_audio.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":95}),
+    )
+    .await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 95).await["error"],
+        "success"
+    );
+    wait_file_loaded(&mut reader).await;
+    let duration = get_property(&mut reader, &mut writer, &mut events, 1000, "duration")
+        .await
+        .as_f64()
+        .expect("duration");
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        96,
+        "ab-loop-a",
+        json!(0.1),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        97,
+        "ab-loop-b",
+        json!(duration),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        98,
+        "pause",
+        json!(false),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_high = false;
+    let mut looped_short = false;
+    let mut eof_seen = false;
+    while Instant::now() < deadline {
+        let position = get_property(&mut reader, &mut writer, &mut events, 1000, "time-pos")
+            .await
+            .as_f64()
+            .unwrap_or(0.0);
+        let eof = get_property(&mut reader, &mut writer, &mut events, 1000, "eof-reached").await;
+        if eof == true {
+            eof_seen = true;
+        }
+        // 音声は duration より短く終端へ達するため、音声終端（約 1.0s）を
+        // 超えられる閾値で高位到達を判定する。
+        if position >= duration - 0.25 {
+            saw_high = true;
+        } else if saw_high && position < 0.5 {
+            looped_short = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!eof_seen, "短い音声の終端で eof-reached=true が出ました");
+    assert!(looped_short, "音声が短い素材でループしませんでした");
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        210,
+        "ab-loop-a",
+        json!("no"),
+    )
+    .await;
+    set_property(
+        &mut reader,
+        &mut writer,
+        &mut events,
+        211,
+        "ab-loop-b",
+        json!("no"),
+    )
+    .await;
 
     // --- 回帰: 連続した逆コマ送りが 1 コマずつ戻る ---
     set_property(
