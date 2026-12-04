@@ -447,17 +447,23 @@ fn output_device_name(device: &cpal::Device) -> String {
 }
 
 fn output_device_matches(device: &cpal::Device, device_name: &str) -> bool {
-    if device_name == output_device_name(device) || device_name == device.to_string() {
-        return true;
-    }
     #[cfg(windows)]
-    if let Ok(id) = device.id() {
-        if id.host() == cpal::HostId::Wasapi {
-            let requested = device_name.strip_prefix("wasapi/").unwrap_or(device_name);
-            return requested == id.id() || requested == strip_wasapi_endpoint_prefix(id.id());
+    {
+        if device_name == output_device_name(device) || device_name == device.to_string() {
+            return true;
         }
+        if let Ok(id) = device.id() {
+            if id.host() == cpal::HostId::Wasapi {
+                let requested = device_name.strip_prefix("wasapi/").unwrap_or(device_name);
+                return requested == id.id() || requested == strip_wasapi_endpoint_prefix(id.id());
+            }
+        }
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        device_name == device.to_string()
+    }
 }
 
 fn output_device_description(device: &cpal::Device) -> String {

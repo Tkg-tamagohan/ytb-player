@@ -386,13 +386,23 @@ fn apply_geometry_to_window(window: &Window, spec: GeometrySpec, monitor: Option
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos"), target_pointer_width = "64"))]
+fn xlib_window_id(window: std::ffi::c_ulong) -> u64 {
+    window
+}
+
+#[cfg(all(unix, not(target_os = "macos"), target_pointer_width = "32"))]
+fn xlib_window_id(window: std::ffi::c_ulong) -> u64 {
+    u64::from(window)
+}
+
 fn numeric_window_id(window: &Window) -> Option<u64> {
     let raw = window.window_handle().ok()?.as_raw();
     match raw {
         #[cfg(windows)]
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as u64),
         #[cfg(all(unix, not(target_os = "macos")))]
-        RawWindowHandle::Xlib(handle) => Some(handle.window as u64),
+        RawWindowHandle::Xlib(handle) => Some(xlib_window_id(handle.window)),
         #[cfg(all(unix, not(target_os = "macos")))]
         RawWindowHandle::Xcb(handle) => Some(u64::from(handle.window.get())),
         _ => None,
