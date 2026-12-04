@@ -255,6 +255,13 @@ fn validate_resolved_manifest_urls(manifest: &StreamManifest) -> Result<(), YtbE
             ));
         }
     }
+    for subtitle in &manifest.subtitles {
+        if !(subtitle.url.starts_with("https://") || subtitle.url.starts_with("http://")) {
+            return Err(YtbError::StreamResolution(
+                "yt-dlp が http/https 以外の字幕 URL を返しました".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 

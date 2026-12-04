@@ -225,6 +225,12 @@ impl VideoPlaybackShared {
             .total_bytes()
     }
 
+    /// 指定時刻に表示されるフレームを decode キャッシュから返す。
+    /// 表示選択と同じ半フレームの許容誤差を使う。
+    pub fn frame_for_screenshot(&self, position_seconds: f64) -> Option<TimedYuv420Frame> {
+        self.cache_lookup(position_seconds, self.params.frame_interval() * 0.5)
+    }
+
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
     pub fn present_step_frame(&self, frame: TimedYuv420Frame) {
         *self.step_frame.lock().expect("step frame poisoned") = Some(frame);

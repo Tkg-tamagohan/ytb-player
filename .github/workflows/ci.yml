@@ -51,7 +51,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libclang-dev libvulkan1 mesa-vulkan-drivers libasound2-dev pkg-config
+          sudo apt-get install -y libclang-dev libvulkan1 mesa-vulkan-drivers libasound2-dev pkg-config fonts-dejavu-core
       - name: Install LLVM on Windows when missing
         if: runner.os == 'Windows'
         shell: pwsh
