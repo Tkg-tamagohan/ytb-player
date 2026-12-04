@@ -5,10 +5,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use serde_json::Value;
 
 use crate::error::YtbError;
 use crate::model::{StreamManifest, StreamSource, SubtitleStream};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// yt-dlp 呼び出し設定。`raw_options` は mpv `--ytdl-raw-options` の値を保持する。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,17 +86,19 @@ impl YtdlResolver {
 impl StreamResolver for YtdlResolver {
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError> {
         let args = self.resolution_args(url, format_expression);
-        let mut child = Command::new(&self.options.executable)
+        let mut command = Command::new(&self.options.executable);
+        command
             .args(&args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                YtbError::StreamResolution(format!(
-                    "yt-dlp を起動できません（{}）: {error}",
-                    self.options.executable
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command.spawn().map_err(|error| {
+            YtbError::StreamResolution(format!(
+                "yt-dlp を起動できません（{}）: {error}",
+                self.options.executable
+            ))
+        })?;
         let mut stdout = child.stdout.take().expect("stdout pipe を確保済み");
         let mut stderr = child.stderr.take().expect("stderr pipe を確保済み");
         let stdout_reader = std::thread::spawn(move || {

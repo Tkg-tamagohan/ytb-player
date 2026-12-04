@@ -122,9 +122,13 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P3-ERROR-001`: HTTP 403 以外または再解決後のストリームエラーでは再生を停止し、`end-file` の `reason=error` を 1 回送出する。
 - `P3-SEEK-001`: シーク完了前は音声シンクが PCM とマスタークロックを消費しない。
 - `P3-SEEK-002`: FFmpeg `avformat_seek` の目標へ `start_time` オフセットを加算する。
+- `P3-SEEK-003`: シーク中はエラー回収と位置通知を保留し、完了後の目標位置で再解決判定する。
 - `P3-SEC-001`: yt-dlp 呼び出しでは `--` でオプション終端を明示し、URL を引数として解釈させない。
 - `P3-SEC-002`: yt-dlp 解決結果の映像・音声 URL は HTTP(S) 以外を拒否する。
 - `P3-SEC-003`: YouTube URL 判定はホスト境界と `/watch`、`/shorts/`、youtu.be パスを厳密に照合する。
+- `P3-CANCEL-001`: 旧世代の `spawn_load` は新世代のキャンセル登録を上書きしない。
+- `P3-CANCEL-002`: シャットダウン後の `spawn_load` はキャンセル登録とロード起動を行わない。
+- `P3-LOAD-001`: `source_url` と `stream_retry_used` はロード世代更新と同じロック区間で初期化する。
 - `P3-FMT-001`: `ytdl-format` を実行時に `set_property` で更新でき、`change-list ytdl-raw-options append verbose=` を次回解決へ反映できる。
 - `P3-IPC-001`: YouTube watch URL と `youtu.be` URL の `loadfile` を ytb-player 内部の yt-dlp 解決経路へ振り分け、ローカルファイルや直接メディア URL は従来経路へ残す。
 - `P3-YOUTUBE-001`: 実 YouTube 動画で `loadfile` 後に `file-loaded`、duration、time-pos 進行、video-params を確認できる。cookie や PO Token はコマンド実行時の環境だけに留め、リポジトリへ書かない。

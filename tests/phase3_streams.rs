@@ -10,6 +10,8 @@ use ytb_player::decode::StreamingAudioDecodeHandle;
 use ytb_player::demux::open_media_input;
 use ytb_player::model::{AudioSpec, MediaInput};
 
+static HTTP_FFMPEG_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
 struct HttpServer {
     url: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -182,6 +184,9 @@ fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
 
 #[test]
 fn p3_http_002_ffmpeg_receives_ytdl_headers_on_streaming_audio_input() {
+    let _serial = HTTP_FFMPEG_TEST_MUTEX
+        .lock()
+        .expect("http test mutex poisoned");
     let server = HttpServer::start(wav_bytes());
     let headers = BTreeMap::from([
         ("User-Agent".to_string(), "ytb-player-test".to_string()),
@@ -217,6 +222,9 @@ fn p3_http_002_ffmpeg_receives_ytdl_headers_on_streaming_audio_input() {
 
 #[test]
 fn p3_retry_003_ffmpeg_http_403_is_classified_for_reresolution() {
+    let _serial = HTTP_FFMPEG_TEST_MUTEX
+        .lock()
+        .expect("http test mutex poisoned");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
