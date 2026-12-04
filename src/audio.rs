@@ -281,7 +281,8 @@ impl AudioSink for NullAudioSink {
         playback: Arc<PlaybackShared>,
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
-        let join = thread::spawn(move || run_null_sink(playback, on_eof));
+        let output_epoch = playback.output_epoch();
+        let join = thread::spawn(move || run_null_sink(playback, output_epoch, on_eof));
         Ok(AudioSinkHandle { join: Some(join) })
     }
 
@@ -301,8 +302,11 @@ impl AudioSink for NullAudioSink {
     }
 }
 
-fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn(u64) + Send>) {
-    let output_epoch = playback.output_epoch();
+fn run_null_sink(
+    playback: Arc<PlaybackShared>,
+    output_epoch: u64,
+    on_eof: Box<dyn Fn(u64) + Send>,
+) {
     let mut last = Instant::now();
     let mut fractional_frames = 0.0;
     loop {
@@ -492,9 +496,18 @@ fn start_cpal_output(
     playback: Arc<PlaybackShared>,
     on_eof: Box<dyn Fn(u64) + Send>,
 ) -> Result<AudioSinkHandle, YtbError> {
+    let output_epoch = playback.output_epoch();
     let (startup_tx, startup_rx) = sync_channel(1);
     let join = thread::spawn(move || {
-        run_cpal_sink(device, spec, sample_format, playback, on_eof, startup_tx);
+        run_cpal_sink(
+            device,
+            spec,
+            sample_format,
+            playback,
+            output_epoch,
+            on_eof,
+            startup_tx,
+        );
     });
     match startup_rx.recv() {
         Ok(Ok(())) => Ok(AudioSinkHandle { join: Some(join) }),
@@ -516,10 +529,10 @@ fn run_cpal_sink(
     spec: AudioSpec,
     sample_format: OutputSampleFormat,
     playback: Arc<PlaybackShared>,
+    output_epoch: u64,
     on_eof: Box<dyn Fn(u64) + Send>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
 ) {
-    let output_epoch = playback.output_epoch();
     let config = cpal::StreamConfig {
         channels: spec.channels,
         sample_rate: spec.sample_rate,

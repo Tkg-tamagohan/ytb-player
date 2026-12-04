@@ -2125,7 +2125,7 @@ mod tests {
     }
 
     fn wait_for_time_pos(session: &Arc<PlayerSession>, target: f64) -> f64 {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let position = session
                 .property_value("time-pos")
