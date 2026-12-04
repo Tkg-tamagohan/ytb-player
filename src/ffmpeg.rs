@@ -258,19 +258,24 @@ impl VideoPlaybackShared {
             .expect("frame cache poisoned")
             .lookup(target, tolerance)
             .cloned();
-        let queue_frame = self
-            .queue
-            .lock()
-            .expect("video queue poisoned")
-            .iter()
-            .filter(|frame| frame.pts_seconds <= target + tolerance)
-            .max_by(|a, b| {
-                a.pts_seconds
-                    .partial_cmp(&b.pts_seconds)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .cloned();
-        let frame = match (cache_frame, queue_frame) {
+        let (queue_frame, has_future_frame) = {
+            let queue = self.queue.lock().expect("video queue poisoned");
+            (
+                queue
+                    .iter()
+                    .filter(|frame| frame.pts_seconds <= target + tolerance)
+                    .max_by(|a, b| {
+                        a.pts_seconds
+                            .partial_cmp(&b.pts_seconds)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .cloned(),
+                queue
+                    .iter()
+                    .any(|frame| frame.pts_seconds > target + tolerance),
+            )
+        };
+        let candidate = match (cache_frame, queue_frame) {
             (Some(cache), Some(queue)) => {
                 if cache.pts_seconds >= queue.pts_seconds {
                     Some(cache)
@@ -281,13 +286,19 @@ impl VideoPlaybackShared {
             (Some(frame), None) | (None, Some(frame)) => Some(frame),
             (None, None) => None,
         };
-        frame.or_else(|| {
-            self.last_presented
-                .lock()
-                .expect("last presented poisoned")
-                .as_ref()
-                .cloned()
-        })
+        if let Some(frame) = candidate {
+            let reached = (frame.pts_seconds - target).abs() <= tolerance
+                || self.is_eof()
+                || has_future_frame;
+            if reached {
+                return Some(frame);
+            }
+        }
+        self.last_presented
+            .lock()
+            .expect("last presented poisoned")
+            .as_ref()
+            .cloned()
     }
 
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
@@ -856,6 +867,7 @@ mod tests {
 
         let long_frame_video = VideoPlaybackShared::new(params);
         long_frame_video.push_frame(make(10.0));
+        long_frame_video.push_frame(make(12.0));
         assert_eq!(
             long_frame_video
                 .frame_for_screenshot(10.5)

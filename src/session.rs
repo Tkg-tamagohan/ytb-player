@@ -1155,11 +1155,11 @@ impl PlayerSession {
             crate::render::write_png(&rgba, path)
         })();
         let events = {
-            let after_track_list = {
+            let (same_generation, after_track_list) = {
                 let core = self.core.lock().expect("session core poisoned");
-                track_list_json(&core)
+                (core.generation == generation, track_list_json(&core))
             };
-            if after_track_list == before_track_list {
+            if !same_generation || after_track_list == before_track_list {
                 Vec::new()
             } else {
                 self.observer_events("track-list", after_track_list)
@@ -1502,6 +1502,7 @@ fn selected_subtitle_lines(
             .filter(|track| !track.automatic)
             .chain(tracks.iter().filter(|track| track.automatic))
             .filter(|track| !track.is_failed())
+            .take(2)
             .find_map(|track| loaded_subtitle_lines(track, position, cancel))
             .unwrap_or_default(),
     }
