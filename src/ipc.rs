@@ -100,16 +100,27 @@ async fn run_windows_pipe_server(
     Ok(())
 }
 
+enum IpcOutbound {
+    Message(Value),
+    Shutdown,
+}
+
 async fn handle_client<S>(stream: S, session: Arc<PlayerSession>, client_id: u64)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<IpcOutbound>();
+    let writer_session = Arc::clone(&session);
     tokio::spawn(async move {
         while let Some(value) = outbound_rx.recv().await {
-            if write_event(&mut writer, value).await.is_err() {
-                break;
+            match value {
+                IpcOutbound::Message(value) => {
+                    if write_event(&mut writer, value).await.is_err() {
+                        break;
+                    }
+                }
+                IpcOutbound::Shutdown => writer_session.request_shutdown(),
             }
         }
     });
@@ -166,7 +177,7 @@ where
                 match event {
                     Ok(event) => {
                         if event_targets_client(&event, client_id)
-                            && outbound_tx.send(event_value(event)).is_err()
+                            && outbound_tx.send(IpcOutbound::Message(event_value(event))).is_err()
                         {
                             break;
                         }
@@ -184,7 +195,7 @@ fn execute_client_command(
     session: Arc<PlayerSession>,
     client_id: u64,
     request: Result<CommandRequest, ()>,
-    outbound: tokio::sync::mpsc::UnboundedSender<Value>,
+    outbound: tokio::sync::mpsc::UnboundedSender<IpcOutbound>,
 ) {
     let outcome = match request {
         Ok(request) => session.handle_command(client_id, request),
@@ -195,7 +206,9 @@ fn execute_client_command(
         },
     };
     if outbound
-        .send(serde_json::to_value(&outcome.response).expect("コマンド応答は JSON 化できる"))
+        .send(IpcOutbound::Message(
+            serde_json::to_value(&outcome.response).expect("コマンド応答は JSON 化できる"),
+        ))
         .is_err()
     {
         return;
@@ -206,12 +219,15 @@ fn execute_client_command(
             session.emit_events(vec![event]);
             continue;
         }
-        if outbound.send(event_value(event)).is_err() {
+        if outbound
+            .send(IpcOutbound::Message(event_value(event)))
+            .is_err()
+        {
             return;
         }
     }
     if shutdown {
-        session.request_shutdown();
+        let _ = outbound.send(IpcOutbound::Shutdown);
     }
 }
 
