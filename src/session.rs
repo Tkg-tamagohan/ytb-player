@@ -17,7 +17,7 @@ use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
 use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
-use crate::window::WindowPlaybackLink;
+use crate::window::{parse_geometry, WindowPlaybackLink};
 use crate::ytdl::{StreamResolver, YtdlOptions, YtdlResolver};
 
 const OBSERVABLE_PROPERTIES: &[&str] = &[
@@ -37,6 +37,12 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "ytdl-format",
     "ab-loop-a",
     "ab-loop-b",
+    "fullscreen",
+    "window-maximized",
+    "window-id",
+    "geometry",
+    "ontop",
+    "border",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,13 +494,12 @@ impl PlayerSession {
                     .clock
                     .seek_to(start, audio_playback.total_frames());
             }
-            let weak: Weak<PlayerSession> = Arc::downgrade(self);
-            let on_eof: Box<dyn Fn(u64) + Send> = Box::new(move |eof_epoch| {
-                if let Some(session) = weak.upgrade() {
-                    session.on_eof(generation, Some(eof_epoch));
-                }
-            });
-            match self.sink.start(audio_playback.clone(), on_eof) {
+            let on_eof = self.eof_callback(generation);
+            let audio_device = self.current_audio_device();
+            match self
+                .sink
+                .start_on_device(audio_playback.clone(), &audio_device, on_eof)
+            {
                 Ok(handle) => {
                     sink_handle = Some(handle);
                     playback = Some(audio_playback);
@@ -751,6 +756,82 @@ impl PlayerSession {
         self.core.lock().expect("session core poisoned").speed
     }
 
+    fn current_audio_device(&self) -> String {
+        self.core
+            .lock()
+            .expect("session core poisoned")
+            .audio_device
+            .clone()
+    }
+
+    fn eof_callback(self: &Arc<Self>, generation: u64) -> Box<dyn Fn(u64) + Send> {
+        let weak: Weak<PlayerSession> = Arc::downgrade(self);
+        Box::new(move |eof_epoch| {
+            if let Some(session) = weak.upgrade() {
+                session.on_eof(generation, Some(eof_epoch));
+            }
+        })
+    }
+
+    /// 音声出力先をストリーム再構築で切り替える。
+    /// PlaybackShared と AudioClock は同一インスタンスを使い回し、再生位置を巻き戻さない。
+    fn switch_audio_device(self: &Arc<Self>, device: &str) -> bool {
+        if !self.sink.supports_output_device(device) {
+            return false;
+        }
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let (playback, generation, previous_device, mut old_handle) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.audio_device == device {
+                return true;
+            }
+            let Some(playback) = core.playback.clone() else {
+                core.audio_device = device.to_string();
+                return true;
+            };
+            (
+                playback,
+                core.generation,
+                core.audio_device.clone(),
+                core.sink_handle.take(),
+            )
+        };
+        playback.request_output_rebuild();
+        if let Some(handle) = old_handle.as_mut() {
+            handle.stop_and_join();
+        }
+        match self
+            .sink
+            .start_on_device(playback.clone(), device, self.eof_callback(generation))
+        {
+            Ok(handle) => {
+                let mut core = self.core.lock().expect("session core poisoned");
+                core.sink_handle = Some(handle);
+                core.audio_device = device.to_string();
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, %device, "音声出力デバイスの切替に失敗");
+                match self.sink.start_on_device(
+                    playback.clone(),
+                    &previous_device,
+                    self.eof_callback(generation),
+                ) {
+                    Ok(handle) => {
+                        self.core.lock().expect("session core poisoned").sink_handle = Some(handle);
+                    }
+                    Err(restore_error) => {
+                        tracing::warn!(%restore_error, "切替失敗後の音声出力復帰に失敗");
+                    }
+                }
+                false
+            }
+        }
+    }
+
     fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
         self.stop_current_playback_matching(advance_generation, None, None)
             .expect("generation を限定しない停止は必ず実行できる")
@@ -858,6 +939,21 @@ impl PlayerSession {
             }),
             "track-list" => Some(track_list_json(&core)),
             "sid" => Some(sid_json(core.sid)),
+            "fullscreen" => Some(Value::Bool(
+                self.window_link.window_control_state().fullscreen,
+            )),
+            "window-maximized" => Some(Value::Bool(
+                self.window_link.window_control_state().maximized,
+            )),
+            "window-id" => self.window_link.window_id().map(serde_json::Value::from),
+            "geometry" => Some(Value::String(
+                self.window_link
+                    .window_control_state()
+                    .geometry
+                    .unwrap_or_default(),
+            )),
+            "ontop" => Some(Value::Bool(self.window_link.window_control_state().ontop)),
+            "border" => Some(Value::Bool(self.window_link.window_control_state().border)),
             "video-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 serde_json::json!({
@@ -990,7 +1086,7 @@ impl PlayerSession {
     }
 
     fn set_property(
-        &self,
+        self: &Arc<Self>,
         property: &str,
         value: Value,
         request_id: Option<u64>,
@@ -1026,12 +1122,10 @@ impl PlayerSession {
                         playback.set_volume(volume);
                     }
                 }),
-            "audio-device" => value.as_str().map(|device| {
-                self.core
-                    .lock()
-                    .expect("session core poisoned")
-                    .audio_device = device.to_string();
-            }),
+            "audio-device" => value
+                .as_str()
+                .filter(|device| !device.is_empty())
+                .and_then(|device| self.switch_audio_device(device).then_some(())),
             "ytdl-format" => value.as_str().map(|format| {
                 self.core.lock().expect("session core poisoned").ytdl_format = format.to_string();
             }),
@@ -1055,6 +1149,25 @@ impl PlayerSession {
             "ab-loop-a" => self.set_ab_loop_value(value.clone(), true).then_some(()),
             "ab-loop-b" => self.set_ab_loop_value(value.clone(), false).then_some(()),
             "sid" => self.set_sid_value(value.clone()).then_some(()),
+            "fullscreen" => value.as_bool().map(|fullscreen| {
+                self.window_link.set_fullscreen(fullscreen);
+            }),
+            "window-maximized" => value.as_bool().map(|maximized| {
+                self.window_link.set_maximized(maximized);
+            }),
+            "ontop" => value.as_bool().map(|ontop| {
+                self.window_link.set_ontop(ontop);
+            }),
+            "border" => value.as_bool().map(|border| {
+                self.window_link.set_border(border);
+            }),
+            "geometry" => value
+                .as_str()
+                .filter(|geometry| parse_geometry(geometry).is_ok())
+                .map(|geometry| {
+                    self.window_link
+                        .set_geometry((!geometry.is_empty()).then(|| geometry.to_string()));
+                }),
             _ => None,
         };
         if valid.is_none() {
@@ -1874,6 +1987,159 @@ mod tests {
             },
         );
         assert_eq!(outcome.response.error, "property unavailable");
+    }
+
+    #[test]
+    fn p6_ipc_001_window_properties_are_runtime_writable_and_observable() {
+        let session = session();
+        for (index, property) in [
+            "fullscreen",
+            "window-maximized",
+            "geometry",
+            "ontop",
+            "border",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outcome = session.handle_command(
+                1,
+                CommandRequest {
+                    command: vec![
+                        Value::from("observe_property"),
+                        Value::from(80 + index as u64),
+                        Value::from(property),
+                    ],
+                    request_id: Some(10 + index as u64),
+                },
+            );
+            assert_eq!(outcome.response.error, "success", "{property}");
+        }
+
+        for (property, value, expected) in [
+            ("fullscreen", Value::from(true), Value::from(true)),
+            ("window-maximized", Value::from(true), Value::from(true)),
+            (
+                "geometry",
+                Value::from("480x270-40-40"),
+                Value::from("480x270-40-40"),
+            ),
+            ("ontop", Value::from(true), Value::from(true)),
+            ("border", Value::from(false), Value::from(false)),
+        ] {
+            let outcome = session.handle_command(
+                1,
+                CommandRequest {
+                    command: vec![Value::from("set_property"), Value::from(property), value],
+                    request_id: Some(30),
+                },
+            );
+            assert_eq!(outcome.response.error, "success", "{property}");
+            assert!(
+                outcome.events.iter().any(|event| match event {
+                    SessionEvent::Targeted { value, .. } => {
+                        value.get("name").and_then(Value::as_str) == Some(property)
+                            && value.get("data") == Some(&expected)
+                    }
+                    SessionEvent::Broadcast(_) => false,
+                }),
+                "{property} の property-change がありません"
+            );
+            assert_eq!(session.property_value(property), Some(expected));
+        }
+
+        let outcome = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("set_property"),
+                    Value::from("geometry"),
+                    Value::from(""),
+                ],
+                request_id: Some(31),
+            },
+        );
+        assert_eq!(outcome.response.error, "success");
+        assert_eq!(session.property_value("geometry"), Some(Value::from("")));
+    }
+
+    #[test]
+    fn p6_geo_001_invalid_geometry_uses_mpv_error_words() {
+        let session = session();
+        let outcome = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("set_property"),
+                    Value::from("geometry"),
+                    Value::from("garbage"),
+                ],
+                request_id: Some(32),
+            },
+        );
+        assert_eq!(outcome.response.error, "invalid parameter");
+    }
+
+    #[test]
+    fn p6_aud_001_device_switch_rebuilds_stream_without_rewinding_clock() {
+        let session = session();
+        let spec = session.sink.spec();
+        let frames = spec.sample_rate as usize * 5;
+        let track = crate::model::AudioTrack {
+            spec,
+            samples: vec![0.0; frames * usize::from(spec.channels)],
+            duration: 5.0,
+            title: "device-switch".to_string(),
+        };
+        session.finish_load(0, track, 0.0);
+        let before = wait_for_time_pos(&session, 0.03);
+        let outcome = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("set_property"),
+                    Value::from("audio-device"),
+                    Value::from("virtual-output"),
+                ],
+                request_id: Some(33),
+            },
+        );
+        assert_eq!(outcome.response.error, "success");
+        let playback = session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .playback
+            .clone()
+            .expect("再生中であること");
+        assert_eq!(playback.output_epoch(), 1);
+        let after = playback.position_seconds();
+        assert!(after + 1e-6 >= before, "before={before}, after={after}");
+        let continued = wait_for_time_pos(&session, after + 0.01);
+        assert!(continued >= after, "after={after}, continued={continued}");
+        assert_eq!(
+            session.property_value("audio-device"),
+            Some(Value::from("virtual-output"))
+        );
+        session.stop_current_playback(false);
+    }
+
+    fn wait_for_time_pos(session: &Arc<PlayerSession>, target: f64) -> f64 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let position = session
+                .property_value("time-pos")
+                .and_then(|value| value.as_f64())
+                .expect("time-pos が取得できること");
+            if position >= target {
+                return position;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "time-pos が {target} へ達しません"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]

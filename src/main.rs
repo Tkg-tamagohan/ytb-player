@@ -63,6 +63,15 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
             options.audio_device.clone(),
             options.ytdl_options.clone(),
         );
+        session
+            .window_link()
+            .configure_window_control(ytb_player::window::WindowControlState {
+                fullscreen: false,
+                maximized: false,
+                ontop: options.ontop,
+                border: options.border,
+                geometry: options.geometry.clone(),
+            });
         session.start_position_notifier();
         match ytb_player::ipc::run_ipc_server(&options.ipc_server, session).await {
             Ok(()) => 0,
@@ -84,6 +93,15 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
         options.audio_device.clone(),
         options.ytdl_options.clone(),
     );
+    session
+        .window_link()
+        .configure_window_control(ytb_player::window::WindowControlState {
+            fullscreen: false,
+            maximized: false,
+            ontop: options.ontop,
+            border: options.border,
+            geometry: options.geometry.clone(),
+        });
     let window_link = session.window_link();
     let endpoint = options.ipc_server.clone();
     let server_session = std::sync::Arc::clone(&session);
@@ -103,7 +121,8 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
             }
         })
     });
-    let window_result = ytb_player::window::run_player_window(window_link, options.title);
+    let window_result =
+        ytb_player::window::run_player_window(window_link, options.title, options.screen_index);
     session.request_shutdown();
     let server_exit = server_thread.join().unwrap_or(1);
     if let Err(error) = window_result {

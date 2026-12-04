@@ -168,3 +168,16 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P5-SHOT-002`: 終端保持と長尺フレーム間隔の中間時刻でも screenshot 用フレームを引ける。
 - `P5-SID-001`: 同一 URL の再読込では `sid` を維持し、別 URL では `auto` へ戻す。
 - `P5-YTD-001`: yt-dlp が同じ言語へ WebVTT と SRV3 を返したとき、Phase 5 では WebVTT だけを選択対象とし、SRV3 を `track-list` へ出さない。
+
+## Phase 6 の検証 ID
+
+- `P6-GEO-001`: mpv geometry 形式 `WxH` と `WxH±x±y` を受理し、空文字を既定配置（640x360 の中央）への解除、不正文字列を `invalid parameter` とする。
+- `P6-GEO-002`: 起動引数 `--screen`、`--ontop`、`--border`、`--geometry` を PiP 起動へ使える。
+- `P6-IPC-001`: `fullscreen`、`window-maximized`、`geometry`、`ontop`、`border` を `get_property` / `set_property` / `observe_property` で扱える。
+- `P6-WIN-001`: Windows 実ウィンドウで PiP 相当の最前面・枠なし・小窓配置と、格子整列で使う右下基準の負座標 geometry が反映される。
+- `P6-WIN-002`: Windows 実ウィンドウで最大化・全画面・通常窓の遷移後も映像表示と IPC 制御が継続する。
+- `P6-WIN-003`: 映像アスペクトへ合わせて本体が算出した実行時 geometry を、最大化と全画面の解除後に適用できる。
+- `P6-WIN-004`: Windows 実ウィンドウで `window-id` が 0 以外の HWND として取得できる。
+- `P6-AUD-001`: `audio-device` 実行時変更で出力ストリームだけを再構築し、`AudioClock` の再生位置が巻き戻らない。
+- `P6-AUD-002`: `--audio-device=help` の列挙が本体 UI の `'name' (description)` パーサで利用できる。
+- `P6-AUD-003`: Windows/WASAPI のデバイス名を mpv 互換の `wasapi/{guid}` 形で列挙し、同じ値で出力先を解釈できる。

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::window::parse_geometry;
 use crate::ytdl::YtdlOptions;
 
 /// CLI の実行モード。
@@ -22,6 +23,10 @@ pub struct PlayerOptions {
     pub audio_device: String,
     pub force_window: bool,
     pub title: String,
+    pub screen_index: Option<usize>,
+    pub ontop: bool,
+    pub border: bool,
+    pub geometry: Option<String>,
     pub ytdl_options: YtdlOptions,
 }
 
@@ -48,6 +53,10 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut audio_device = "auto".to_string();
     let mut force_window = false;
     let mut title = "ytb-player".to_string();
+    let mut screen_index = None;
+    let mut ontop = false;
+    let mut border = true;
+    let mut geometry = None;
     let mut ytdl_enabled = false;
     let mut ytdl_format = String::new();
     let mut ytdl_path = "yt-dlp".to_string();
@@ -68,6 +77,17 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
             force_window = parse_yes(value);
         } else if let Some(value) = arg.strip_prefix("--title=") {
             title = value.to_string();
+        } else if let Some(value) = arg.strip_prefix("--screen=") {
+            screen_index = value.parse::<usize>().ok();
+        } else if let Some(value) = arg.strip_prefix("--ontop=") {
+            ontop = parse_yes(value);
+        } else if let Some(value) = arg.strip_prefix("--border=") {
+            border = parse_yes(value);
+        } else if let Some(value) = arg.strip_prefix("--geometry=") {
+            if parse_geometry(value).is_err() {
+                return Err(format!("invalid --geometry value: {value}"));
+            }
+            geometry = (!value.is_empty()).then(|| value.to_string());
         } else if let Some(value) = arg.strip_prefix("--ytdl=") {
             ytdl_enabled = parse_yes(value);
         } else if let Some(value) = arg.strip_prefix("--ytdl-format=") {
@@ -107,6 +127,10 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         audio_device,
         force_window,
         title,
+        screen_index,
+        ontop,
+        border,
+        geometry,
         ytdl_options: YtdlOptions {
             enabled: ytdl_enabled,
             executable: ytdl_path,
@@ -195,6 +219,26 @@ mod tests {
     fn player_requires_ipc_server() {
         let err = parse_args(&["ytb-player".to_string(), "--idle=yes".to_string()]).unwrap_err();
         assert!(err.contains("--input-ipc-server"));
+    }
+
+    #[test]
+    fn p6_geo_002_startup_window_args_are_parsed() {
+        let mode = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--screen=1".to_string(),
+            "--ontop=yes".to_string(),
+            "--border=no".to_string(),
+            "--geometry=480x270-40-40".to_string(),
+        ])
+        .unwrap();
+        let CliMode::Player(options) = mode else {
+            panic!("player mode になること");
+        };
+        assert_eq!(options.screen_index, Some(1));
+        assert!(options.ontop);
+        assert!(!options.border);
+        assert_eq!(options.geometry.as_deref(), Some("480x270-40-40"));
     }
 
     #[test]

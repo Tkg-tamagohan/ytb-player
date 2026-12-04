@@ -120,6 +120,20 @@ impl PlaybackShared {
         self.control.lock().expect("playback control poisoned").stop = true;
     }
 
+    /// 出力ストリームだけを再構築させる。再生位置は AudioClock をそのまま引き継ぐ。
+    pub fn request_output_rebuild(&self) -> u64 {
+        let mut control = self.control.lock().expect("playback control poisoned");
+        control.output_epoch = control.output_epoch.wrapping_add(1);
+        control.output_epoch
+    }
+
+    pub fn output_epoch(&self) -> u64 {
+        self.control
+            .lock()
+            .expect("playback control poisoned")
+            .output_epoch
+    }
+
     pub fn position_seconds(&self) -> f64 {
         self.clock.position_seconds(self.track.duration)
     }
@@ -200,6 +214,29 @@ pub trait AudioSink: Send + Sync {
         playback: Arc<PlaybackShared>,
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError>;
+
+    /// 出力先名がこのシンクで解釈できるかを返す。
+    /// デバイス選択を持たないシンクは `auto` だけを受理する。
+    fn supports_output_device(&self, device_name: &str) -> bool {
+        device_name == "auto"
+    }
+
+    /// 実行時の出力先指定でストリームを開始する。
+    /// デバイス選択を持たないシンクは `auto` だけを受理する。
+    fn start_on_device(
+        &self,
+        playback: Arc<PlaybackShared>,
+        device_name: &str,
+        on_eof: Box<dyn Fn(u64) + Send>,
+    ) -> Result<AudioSinkHandle, YtbError> {
+        if device_name == "auto" {
+            self.start(playback, on_eof)
+        } else {
+            Err(YtbError::InvalidInput(format!(
+                "この音声シンクでは出力デバイスを選択できません: {device_name}"
+            )))
+        }
+    }
 }
 
 /// スレッド終了待ちだけを持つ音声シンクハンドル。
@@ -247,15 +284,31 @@ impl AudioSink for NullAudioSink {
         let join = thread::spawn(move || run_null_sink(playback, on_eof));
         Ok(AudioSinkHandle { join: Some(join) })
     }
+
+    fn supports_output_device(&self, _device_name: &str) -> bool {
+        true
+    }
+
+    fn start_on_device(
+        &self,
+        playback: Arc<PlaybackShared>,
+        _device_name: &str,
+        on_eof: Box<dyn Fn(u64) + Send>,
+    ) -> Result<AudioSinkHandle, YtbError> {
+        // NullAudioSink はヘッドレス検証用の仮想デバイスなので、任意の名前を受理して
+        // ストリーム再構築と AudioClock 連続性の検証に使えるようにする。
+        self.start(playback, on_eof)
+    }
 }
 
 fn run_null_sink(playback: Arc<PlaybackShared>, on_eof: Box<dyn Fn(u64) + Send>) {
+    let output_epoch = playback.output_epoch();
     let mut last = Instant::now();
     let mut fractional_frames = 0.0;
     loop {
         thread::sleep(Duration::from_millis(5));
         let control = playback.control();
-        if control.stop {
+        if control.stop || control.output_epoch != output_epoch {
             return;
         }
         if !playback.is_ready() {
@@ -341,25 +394,113 @@ impl AudioSink for CpalAudioSink {
         playback: Arc<PlaybackShared>,
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
-        let device = self.device.clone();
-        let spec = self.spec;
-        let sample_format = self.sample_format;
-        let (startup_tx, startup_rx) = sync_channel(1);
-        let join = thread::spawn(move || {
-            run_cpal_sink(device, spec, sample_format, playback, on_eof, startup_tx);
-        });
-        match startup_rx.recv() {
-            Ok(Ok(())) => Ok(AudioSinkHandle { join: Some(join) }),
-            Ok(Err(error)) => {
-                let _ = join.join();
-                Err(error)
-            }
-            Err(_) => {
-                let _ = join.join();
-                Err(YtbError::InvalidInput(
-                    "音声出力スレッドが開始前に終了しました".to_string(),
-                ))
-            }
+        start_cpal_output(
+            self.device.clone(),
+            self.spec,
+            self.sample_format,
+            playback,
+            on_eof,
+        )
+    }
+
+    fn supports_output_device(&self, device_name: &str) -> bool {
+        device_name == "auto" || find_output_device(device_name).is_ok()
+    }
+
+    fn start_on_device(
+        &self,
+        playback: Arc<PlaybackShared>,
+        device_name: &str,
+        on_eof: Box<dyn Fn(u64) + Send>,
+    ) -> Result<AudioSinkHandle, YtbError> {
+        let device = if device_name == "auto" {
+            self.device.clone()
+        } else {
+            find_output_device(device_name)?
+        };
+        start_cpal_output(device, self.spec, self.sample_format, playback, on_eof)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_wasapi_endpoint_prefix(endpoint_id: &str) -> &str {
+    endpoint_id
+        .strip_prefix("{0.0.0.00000000}.")
+        .unwrap_or(endpoint_id)
+}
+
+#[cfg(any(windows, test))]
+fn wasapi_mpv_device_name(endpoint_id: &str) -> String {
+    format!("wasapi/{}", strip_wasapi_endpoint_prefix(endpoint_id))
+}
+
+/// mpv の `audio-device` 値に合わせたデバイス名。Windows/WASAPI では mpv の
+/// `wasapi/{guid}` 形へ合わせ、それ以外では cpal の表示名を使う。
+fn output_device_name(device: &cpal::Device) -> String {
+    #[cfg(windows)]
+    if let Ok(id) = device.id() {
+        if id.host() == cpal::HostId::Wasapi {
+            return wasapi_mpv_device_name(id.id());
+        }
+    }
+    device.to_string()
+}
+
+fn output_device_matches(device: &cpal::Device, device_name: &str) -> bool {
+    if device_name == output_device_name(device) || device_name == device.to_string() {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Ok(id) = device.id() {
+        if id.host() == cpal::HostId::Wasapi {
+            let requested = device_name.strip_prefix("wasapi/").unwrap_or(device_name);
+            return requested == id.id() || requested == strip_wasapi_endpoint_prefix(id.id());
+        }
+    }
+    false
+}
+
+fn output_device_description(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|description| description.name().to_string())
+        .unwrap_or_else(|_| device.to_string())
+}
+
+fn find_output_device(device_name: &str) -> Result<cpal::Device, YtbError> {
+    let host = cpal::default_host();
+    let mut devices = host.output_devices().map_err(|error| {
+        YtbError::InvalidInput(format!("音声出力デバイスを列挙できません: {error}"))
+    })?;
+    devices
+        .find(|device| output_device_matches(device, device_name))
+        .ok_or_else(|| {
+            YtbError::InvalidInput(format!("音声出力デバイスが見つかりません: {device_name}"))
+        })
+}
+
+fn start_cpal_output(
+    device: cpal::Device,
+    spec: AudioSpec,
+    sample_format: OutputSampleFormat,
+    playback: Arc<PlaybackShared>,
+    on_eof: Box<dyn Fn(u64) + Send>,
+) -> Result<AudioSinkHandle, YtbError> {
+    let (startup_tx, startup_rx) = sync_channel(1);
+    let join = thread::spawn(move || {
+        run_cpal_sink(device, spec, sample_format, playback, on_eof, startup_tx);
+    });
+    match startup_rx.recv() {
+        Ok(Ok(())) => Ok(AudioSinkHandle { join: Some(join) }),
+        Ok(Err(error)) => {
+            let _ = join.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err(YtbError::InvalidInput(
+                "音声出力スレッドが開始前に終了しました".to_string(),
+            ))
         }
     }
 }
@@ -372,6 +513,7 @@ fn run_cpal_sink(
     on_eof: Box<dyn Fn(u64) + Send>,
     startup_tx: std::sync::mpsc::SyncSender<Result<(), YtbError>>,
 ) {
+    let output_epoch = playback.output_epoch();
     let config = cpal::StreamConfig {
         channels: spec.channels,
         sample_rate: spec.sample_rate,
@@ -403,7 +545,8 @@ fn run_cpal_sink(
     }
     let _ = startup_tx.send(Ok(()));
     loop {
-        if playback.control().stop {
+        let control = playback.control();
+        if control.stop || control.output_epoch != output_epoch {
             drop(stream);
             return;
         }
@@ -629,8 +772,9 @@ pub fn audio_device_help() -> String {
     let host = cpal::default_host();
     if let Ok(devices) = host.output_devices() {
         for device in devices {
-            let name = device.to_string().replace('\'', "_");
-            output.push_str(&format!("  '{name}' ({name})\n"));
+            let name = output_device_name(&device).replace('\'', "_");
+            let description = output_device_description(&device);
+            output.push_str(&format!("  '{name}' ({description})\n"));
         }
     }
     output
@@ -687,9 +831,21 @@ mod tests {
     }
 
     #[test]
-    fn audio_device_help_uses_mpv_line_shape() {
+    fn p6_aud_002_audio_device_help_uses_host_ui_line_shape() {
         let help = audio_device_help();
         assert!(help.lines().any(|line| line.trim().starts_with("'auto' (")));
+    }
+
+    #[test]
+    fn p6_aud_003_wasapi_device_name_uses_mpv_endpoint_shape() {
+        assert_eq!(
+            wasapi_mpv_device_name("{0.0.0.00000000}.{518d0545-7f74-4937-8b72-f451bd455d1a}"),
+            "wasapi/{518d0545-7f74-4937-8b72-f451bd455d1a}"
+        );
+        assert_eq!(
+            wasapi_mpv_device_name("{518d0545-7f74-4937-8b72-f451bd455d1a}"),
+            "wasapi/{518d0545-7f74-4937-8b72-f451bd455d1a}"
+        );
     }
     #[test]
     fn p3_seek_001_output_does_not_consume_while_seek_is_in_progress() {
