@@ -780,12 +780,15 @@ impl PlayerSession {
                 cancel.store(true, Ordering::Release);
             }
             if let Some(url) = new_source_url {
+                let same_source = core.source_url.as_deref() == Some(url);
                 core.source_url = Some(url.to_string());
                 core.stream_retry_used = false;
                 core.ab_loop_a = None;
                 core.ab_loop_b = None;
-                core.subtitles.clear();
-                core.sid = SidSelection::Auto;
+                if !same_source {
+                    core.subtitles.clear();
+                    core.sid = SidSelection::Auto;
+                }
             }
             if advance_generation {
                 core.generation += 1;
@@ -1090,9 +1093,10 @@ impl PlayerSession {
         };
         let mut core = self.core.lock().expect("session core poisoned");
         if let SidSelection::Track(id) = selection {
-            if !core.subtitles.iter().any(|track| track.id == id) {
+            let Some(track) = core.subtitles.iter().find(|track| track.id == id) else {
                 return false;
-            }
+            };
+            track.reset_failed();
         }
         core.sid = selection;
         true
@@ -1100,11 +1104,7 @@ impl PlayerSession {
 
     /// 現在の decode 済みフレームを PNG へ保存し、選択字幕を合成する。
     fn screenshot_to_file(&self, path: &Path, request_id: Option<u64>) -> CommandOutcome {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
-        let (video, position, sid, tracks, cancel) = {
+        let (video, position, sid, tracks, cancel, generation, before_track_list) = {
             let core = self.core.lock().expect("session core poisoned");
             let position = core
                 .playback
@@ -1117,10 +1117,24 @@ impl PlayerSession {
                 core.sid,
                 core.subtitles.clone(),
                 core.active_load_cancel.clone(),
+                core.generation,
+                track_list_json(&core),
             )
         };
         let lines = selected_subtitle_lines(sid, &tracks, position, cancel.as_ref());
         let result = (|| -> Result<(), crate::error::YtbError> {
+            let _operation = self
+                .playback_operation
+                .lock()
+                .expect("playback operation poisoned");
+            {
+                let core = self.core.lock().expect("session core poisoned");
+                if core.generation != generation {
+                    return Err(crate::error::YtbError::InvalidInput(
+                        "screenshot 実行中に再生対象が変更されました".to_string(),
+                    ));
+                }
+            }
             let video = video.ok_or_else(|| {
                 crate::error::YtbError::InvalidInput(
                     "screenshot 対象の映像がありません".to_string(),
@@ -1140,11 +1154,30 @@ impl PlayerSession {
             }
             crate::render::write_png(&rgba, path)
         })();
+        let events = {
+            let after_track_list = {
+                let core = self.core.lock().expect("session core poisoned");
+                track_list_json(&core)
+            };
+            if after_track_list == before_track_list {
+                Vec::new()
+            } else {
+                self.observer_events("track-list", after_track_list)
+            }
+        };
         match result {
-            Ok(()) => outcome(CommandResponse::success(None, request_id)),
+            Ok(()) => CommandOutcome {
+                response: CommandResponse::success(None, request_id),
+                events,
+                shutdown: false,
+            },
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "screenshot-to-file に失敗");
-                outcome(CommandResponse::operation_error(request_id))
+                CommandOutcome {
+                    response: CommandResponse::operation_error(request_id),
+                    events,
+                    shutdown: false,
+                }
             }
         }
     }
@@ -2179,6 +2212,27 @@ mod tests {
             Some("https://www.youtube.com/watch?v=test")
         );
         assert!(!core.stream_retry_used);
+    }
+
+    #[test]
+    fn p5_sid_001_same_source_load_preserves_sid_and_other_source_resets_it() {
+        let session = session();
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.source_url = Some("https://www.youtube.com/watch?v=test".to_string());
+            core.sid = SidSelection::Track(2);
+        }
+        session.stop_current_playback_for_load("https://www.youtube.com/watch?v=test");
+        assert_eq!(
+            session.core.lock().expect("session core poisoned").sid,
+            SidSelection::Track(2)
+        );
+
+        session.stop_current_playback_for_load("https://www.youtube.com/watch?v=other");
+        assert_eq!(
+            session.core.lock().expect("session core poisoned").sid,
+            SidSelection::Auto
+        );
     }
 
     #[test]

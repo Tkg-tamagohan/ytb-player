@@ -104,7 +104,8 @@ async fn handle_client<S>(stream: S, session: Arc<PlayerSession>, client_id: u64
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (reader, mut writer) = tokio::io::split(stream);
+    let (reader, writer) = tokio::io::split(stream);
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let mut lines = BufReader::new(reader).lines();
     let mut events = session.subscribe();
     loop {
@@ -115,29 +116,49 @@ where
                         if line.trim().is_empty() {
                             continue;
                         }
-                        let outcome = match serde_json::from_str::<CommandRequest>(&line) {
-                            Ok(request) => session.handle_command(client_id, request),
-                            Err(_) => crate::session::CommandOutcome {
-                                response: crate::protocol::CommandResponse::invalid_parameter(None),
-                                events: Vec::new(),
-                                shutdown: false,
-                            },
-                        };
-                        if write_response(&mut writer, &outcome.response).await.is_err() {
-                            break;
-                        }
-                        let shutdown = outcome.shutdown;
-                        for event in outcome.events {
-                            if !event_targets_client(&event, client_id) {
-                                session.emit_events(vec![event]);
-                                continue;
+                        match serde_json::from_str::<CommandRequest>(&line) {
+                            Ok(request) => {
+                                let command_session = Arc::clone(&session);
+                                let command_writer = Arc::clone(&writer);
+                                tokio::spawn(async move {
+                                    let execute_session = Arc::clone(&command_session);
+                                    let outcome = match tokio::task::spawn_blocking(move || {
+                                        execute_session.handle_command(client_id, request)
+                                    })
+                                    .await
+                                    {
+                                        Ok(outcome) => outcome,
+                                        Err(_) => return,
+                                    };
+                                    {
+                                        let mut writer = command_writer.lock().await;
+                                        if write_response(&mut *writer, &outcome.response).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    let shutdown = outcome.shutdown;
+                                    for event in outcome.events {
+                                        if !event_targets_client(&event, client_id) {
+                                            command_session.emit_events(vec![event]);
+                                            continue;
+                                        }
+                                        let mut writer = command_writer.lock().await;
+                                        if write_event(&mut *writer, event_value(event)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    if shutdown {
+                                        command_session.request_shutdown();
+                                    }
+                                });
                             }
-                            if write_event(&mut writer, event_value(event)).await.is_err() {
-                                break;
+                            Err(_) => {
+                                let response = crate::protocol::CommandResponse::invalid_parameter(None);
+                                let mut writer = writer.lock().await;
+                                if write_response(&mut *writer, &response).await.is_err() {
+                                    break;
+                                }
                             }
-                        }
-                        if shutdown {
-                            session.request_shutdown();
                         }
                     }
                     Ok(None) | Err(_) => break,
@@ -149,7 +170,8 @@ where
                         if !event_targets_client(&event, client_id) {
                             continue;
                         }
-                        if write_event(&mut writer, event_value(event)).await.is_err() {
+                        let mut writer = writer.lock().await;
+                        if write_event(&mut *writer, event_value(event)).await.is_err() {
                             break;
                         }
                     }

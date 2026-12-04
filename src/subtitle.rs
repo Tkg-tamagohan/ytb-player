@@ -117,6 +117,14 @@ impl SubtitleTrack {
         )
     }
 
+    /// 明示的な再選択に備えて失敗状態だけを未取得へ戻す。
+    pub fn reset_failed(&self) {
+        let mut state = self.state.lock().expect("subtitle state poisoned");
+        if matches!(*state, SubtitleTrackState::Failed) {
+            *state = SubtitleTrackState::NotLoaded;
+        }
+    }
+
     /// 指定時刻に有効な全キューの表示行を返す。未取得または失敗時は空列を返す。
     pub fn lines_at(&self, seconds: f64) -> Vec<String> {
         let state = self.state.lock().expect("subtitle state poisoned");

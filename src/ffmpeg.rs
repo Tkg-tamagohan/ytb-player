@@ -244,49 +244,50 @@ impl VideoPlaybackShared {
     }
 
     fn frame_at_position(&self, target: f64, tolerance: f64) -> Option<TimedYuv420Frame> {
-        let within = |frame: &TimedYuv420Frame| (frame.pts_seconds - target).abs() <= tolerance;
         if let Some(frame) = self
             .step_frame
             .lock()
             .expect("step frame poisoned")
             .as_ref()
         {
-            if within(frame) {
-                return Some(frame.clone());
-            }
+            return Some(frame.clone());
         }
-        if let Some(frame) = self
+        let cache_frame = self
             .frame_cache
             .lock()
             .expect("frame cache poisoned")
             .lookup(target, tolerance)
-            .filter(|frame| within(frame))
-            .cloned()
-        {
-            return Some(frame);
-        }
-        if let Some(frame) = self
+            .cloned();
+        let queue_frame = self
             .queue
             .lock()
             .expect("video queue poisoned")
             .iter()
-            .filter(|frame| within(frame))
-            .min_by(|a, b| {
-                (a.pts_seconds - target)
-                    .abs()
-                    .partial_cmp(&(b.pts_seconds - target).abs())
+            .filter(|frame| frame.pts_seconds <= target + tolerance)
+            .max_by(|a, b| {
+                a.pts_seconds
+                    .partial_cmp(&b.pts_seconds)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .cloned()
-        {
-            return Some(frame);
-        }
-        self.last_presented
-            .lock()
-            .expect("last presented poisoned")
-            .as_ref()
-            .filter(|frame| within(frame))
-            .cloned()
+            .cloned();
+        let frame = match (cache_frame, queue_frame) {
+            (Some(cache), Some(queue)) => {
+                if cache.pts_seconds >= queue.pts_seconds {
+                    Some(cache)
+                } else {
+                    Some(queue)
+                }
+            }
+            (Some(frame), None) | (None, Some(frame)) => Some(frame),
+            (None, None) => None,
+        };
+        frame.or_else(|| {
+            self.last_presented
+                .lock()
+                .expect("last presented poisoned")
+                .as_ref()
+                .cloned()
+        })
     }
 
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
@@ -826,6 +827,42 @@ mod tests {
         }
         assert!(shared.cache_len() <= 5);
         assert_eq!(shared.frame_for_screenshot(0.0).unwrap().pts_seconds, 0.0);
+    }
+
+    #[test]
+    fn p5_shot_002_end_of_stream_and_long_frame_interval_remain_visible() {
+        let make = |pts_seconds| TimedYuv420Frame {
+            pts_seconds,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![128; 1],
+                v: vec![128; 1],
+            },
+        };
+        let params = VideoParams {
+            width: 2,
+            height: 2,
+            fps: 10.0,
+        };
+        let eof_video = VideoPlaybackShared::new(params);
+        eof_video.push_frame(make(1.1));
+        eof_video.set_eof();
+        assert_eq!(
+            eof_video.frame_for_screenshot(1.2).unwrap().pts_seconds,
+            1.1
+        );
+
+        let long_frame_video = VideoPlaybackShared::new(params);
+        long_frame_video.push_frame(make(10.0));
+        assert_eq!(
+            long_frame_video
+                .frame_for_screenshot(10.5)
+                .unwrap()
+                .pts_seconds,
+            10.0
+        );
     }
 
     #[test]

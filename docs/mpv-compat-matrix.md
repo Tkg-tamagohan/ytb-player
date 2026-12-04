@@ -164,4 +164,6 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P5-PNG-001`: システムフォントで字幕グリフを RGBA フレームへ合成できる。
 - `P5-IPC-001`: `track-list` へ WebVTT 字幕だけを載せ、`sid` の `auto` / `no` / 数値切替を IPC から行える。`sid` 切替で `track-list` の選択状態通知も行い、シーク直後 1 回の `screenshot-to-file` が成功し、PNG で字幕あり・切替後・`sid=no` の差分を確認できる。非文字列の描画モードは `invalid parameter` とする。
 - `P5-SHOT-001`: フレームキャッシュ eviction 後も最後に提示した現在フレームを screenshot 用へ引ける。
+- `P5-SHOT-002`: 終端保持と長尺フレーム間隔の中間時刻でも screenshot 用フレームを引ける。
+- `P5-SID-001`: 同一 URL の再読込では `sid` を維持し、別 URL では `auto` へ戻す。
 - `P5-YTD-001`: yt-dlp が同じ言語へ WebVTT と SRV3 を返したとき、Phase 5 では WebVTT だけを選択対象とし、SRV3 を `track-list` へ出さない。
