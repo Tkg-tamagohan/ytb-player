@@ -117,6 +117,14 @@ where
             match value {
                 IpcOutbound::Message(value) => {
                     if write_event(&mut writer, value).await.is_err() {
+                        outbound_rx.close();
+                        let mut shutdown_requested = false;
+                        while let Some(value) = outbound_rx.recv().await {
+                            shutdown_requested |= matches!(value, IpcOutbound::Shutdown);
+                        }
+                        if shutdown_requested {
+                            writer_session.request_shutdown();
+                        }
                         break;
                     }
                 }
@@ -205,29 +213,27 @@ fn execute_client_command(
             shutdown: false,
         },
     };
-    if outbound
+    let mut client_connected = !outbound
         .send(IpcOutbound::Message(
             serde_json::to_value(&outcome.response).expect("コマンド応答は JSON 化できる"),
         ))
-        .is_err()
-    {
-        return;
-    }
+        .is_err();
     let shutdown = outcome.shutdown;
     for event in outcome.events {
         if !event_targets_client(&event, client_id) {
             session.emit_events(vec![event]);
             continue;
         }
-        if outbound
-            .send(IpcOutbound::Message(event_value(event)))
-            .is_err()
+        if client_connected
+            && outbound
+                .send(IpcOutbound::Message(event_value(event)))
+                .is_err()
         {
-            return;
+            client_connected = false;
         }
     }
-    if shutdown {
-        let _ = outbound.send(IpcOutbound::Shutdown);
+    if shutdown && (!client_connected || outbound.send(IpcOutbound::Shutdown).is_err()) {
+        session.request_shutdown();
     }
 }
 
