@@ -1,3 +1,304 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+/// FFmpeg へ渡す 1 入力の場所、HTTP ヘッダ、lavf オプション。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaInput {
+    pub location: String,
+    pub headers: BTreeMap<String, String>,
+    pub lavf_options: BTreeMap<String, String>,
+}
+
+impl MediaInput {
+    pub fn local(path: &Path) -> Self {
+        Self {
+            location: path.to_string_lossy().to_string(),
+            headers: BTreeMap::new(),
+            lavf_options: BTreeMap::new(),
+        }
+    }
+
+    pub fn remote(
+        location: String,
+        headers: BTreeMap<String, String>,
+        lavf_options: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            location,
+            headers,
+            lavf_options,
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.location.starts_with("http://") || self.location.starts_with("https://")
+    }
+
+    /// FFmpeg HTTP プロトコルの `headers` オプション形式を返す。
+    /// 値そのものは認証情報を含み得るため、ログへ出さない。
+    pub fn ffmpeg_headers_payload(&self) -> Option<String> {
+        if self.headers.is_empty() {
+            return None;
+        }
+        let mut payload = String::new();
+        for (name, value) in &self.headers {
+            if name.contains('\r')
+                || name.contains('\n')
+                || value.contains('\r')
+                || value.contains('\n')
+            {
+                continue;
+            }
+            payload.push_str(name);
+            payload.push_str(": ");
+            payload.push_str(value);
+            payload.push_str("\r\n");
+        }
+        if payload.is_empty() {
+            return None;
+        }
+        Some(payload)
+    }
+}
+
+/// yt-dlp が返した 1 ストリームの解決結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamSource {
+    pub url: String,
+    pub format_id: String,
+    pub protocol: String,
+    pub extension: String,
+    pub headers: BTreeMap<String, String>,
+    pub codec: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+}
+
+impl StreamSource {
+    pub fn to_media_input(&self, lavf_options: &BTreeMap<String, String>) -> MediaInput {
+        MediaInput::remote(self.url.clone(), self.headers.clone(), lavf_options.clone())
+    }
+}
+
+/// yt-dlp が返した字幕トラック。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleStream {
+    pub url: String,
+    pub language: String,
+    pub extension: String,
+    pub automatic: bool,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// yt-dlp JSON を正規化した内部マニフェスト。
+/// `resolution_args` には PO Token 等を含み得るため表示・ログ出力へ使わない。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamManifest {
+    pub original_url: String,
+    pub title: String,
+    pub duration_seconds: f64,
+    pub format_expression: String,
+    pub selected_format_id: String,
+    pub video: Option<StreamSource>,
+    pub audio: Option<StreamSource>,
+    pub subtitles: Vec<SubtitleStream>,
+    pub expires_at_unix: Option<u64>,
+    pub resolution_args: Vec<String>,
+}
+
+impl StreamManifest {
+    pub fn has_media(&self) -> bool {
+        self.video.is_some() || self.audio.is_some()
+    }
+}
+
+/// PCM キューへの追加がキャンセルまたは形式不正で中断されたことを示す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamingPcmPushError;
+
+/// 分離音声ストリーム decode 用の有界 PCM キュー。
+/// 音声出力側が消費した分だけ decoder が先へ進めるようにする。
+pub struct StreamingPcmBuffer {
+    spec: AudioSpec,
+    capacity_values: usize,
+    queue: Mutex<VecDeque<f32>>,
+    space_available: Condvar,
+    eof: AtomicBool,
+    error: Mutex<Option<String>>,
+    produced_frames: AtomicU64,
+    consumed_frames: AtomicU64,
+}
+
+impl StreamingPcmBuffer {
+    pub fn new(spec: AudioSpec, capacity_seconds: f64) -> Self {
+        let capacity_frames = (f64::from(spec.sample_rate) * capacity_seconds.max(1.0)) as usize;
+        Self {
+            spec,
+            capacity_values: capacity_frames
+                .saturating_mul(usize::from(spec.channels))
+                .max(1),
+            queue: Mutex::new(VecDeque::new()),
+            space_available: Condvar::new(),
+            eof: AtomicBool::new(false),
+            error: Mutex::new(None),
+            produced_frames: AtomicU64::new(0),
+            consumed_frames: AtomicU64::new(0),
+        }
+    }
+
+    pub fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    /// PCM を追加する。キューが満杯の間は消費またはキャンセルを待つ。
+    pub fn push_samples(
+        &self,
+        samples: &[f32],
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<(), StreamingPcmPushError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let channels = usize::from(self.spec.channels);
+        if channels == 0 || !samples.len().is_multiple_of(channels) {
+            return Err(StreamingPcmPushError);
+        }
+        let mut offset = 0;
+        while offset < samples.len() {
+            if should_cancel() {
+                return Err(StreamingPcmPushError);
+            }
+            let mut queue = self.queue.lock().expect("streaming pcm queue poisoned");
+            while queue.len() >= self.capacity_values {
+                if should_cancel() {
+                    return Err(StreamingPcmPushError);
+                }
+                let timeout = Duration::from_millis(5);
+                let (guard, _) = self
+                    .space_available
+                    .wait_timeout(queue, timeout)
+                    .expect("streaming pcm queue poisoned");
+                queue = guard;
+            }
+            let writable = (self.capacity_values - queue.len()) / channels * channels;
+            let count = writable.min(samples.len() - offset);
+            if count == 0 {
+                drop(queue);
+                std::thread::yield_now();
+                continue;
+            }
+            queue.extend(samples[offset..offset + count].iter().copied());
+            offset += count;
+            self.produced_frames
+                .fetch_add((count / channels) as u64, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// 最大 `max_frames` フレームを取り出し、`write` へインターリーブ順で渡す。
+    /// 返り値は実際に取り出したフレーム数。
+    pub fn pop_frames(&self, max_frames: usize, mut write: impl FnMut(usize, f32)) -> usize {
+        let channels = usize::from(self.spec.channels);
+        if channels == 0 || max_frames == 0 {
+            return 0;
+        }
+        let mut queue = self.queue.lock().expect("streaming pcm queue poisoned");
+        let mut frames = 0;
+        let mut value_index = 0;
+        while frames < max_frames && queue.len() >= channels {
+            for _ in 0..channels {
+                if let Some(sample) = queue.pop_front() {
+                    write(value_index, sample);
+                    value_index += 1;
+                }
+            }
+            frames += 1;
+        }
+        if frames > 0 {
+            self.consumed_frames
+                .fetch_add(frames as u64, Ordering::AcqRel);
+            self.space_available.notify_all();
+        }
+        frames
+    }
+
+    pub fn discard_frames(&self, max_frames: u64) -> u64 {
+        let channels = usize::from(self.spec.channels);
+        if channels == 0 {
+            return 0;
+        }
+        let values =
+            usize::try_from(max_frames.saturating_mul(channels as u64)).unwrap_or(usize::MAX);
+        let mut queue = self.queue.lock().expect("streaming pcm queue poisoned");
+        let count = values.min(queue.len());
+        queue.drain(..count);
+        let frames = count / channels;
+        if frames > 0 {
+            self.consumed_frames
+                .fetch_add(frames as u64, Ordering::AcqRel);
+            self.space_available.notify_all();
+        }
+        frames as u64
+    }
+
+    pub fn clear(&self) {
+        self.queue
+            .lock()
+            .expect("streaming pcm queue poisoned")
+            .clear();
+        self.eof.store(false, Ordering::Release);
+        *self.error.lock().expect("streaming pcm error poisoned") = None;
+        self.produced_frames.store(0, Ordering::Release);
+        self.consumed_frames.store(0, Ordering::Release);
+        self.space_available.notify_all();
+    }
+
+    pub fn buffered_frames(&self) -> usize {
+        self.queue
+            .lock()
+            .expect("streaming pcm queue poisoned")
+            .len()
+            / usize::from(self.spec.channels).max(1)
+    }
+
+    pub fn produced_frames(&self) -> u64 {
+        self.produced_frames.load(Ordering::Acquire)
+    }
+
+    pub fn consumed_frames(&self) -> u64 {
+        self.consumed_frames.load(Ordering::Acquire)
+    }
+
+    pub fn set_eof(&self) {
+        self.eof.store(true, Ordering::Release);
+        self.space_available.notify_all();
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof.load(Ordering::Acquire)
+    }
+
+    pub fn set_error(&self, error: String) {
+        *self.error.lock().expect("streaming pcm error poisoned") = Some(error);
+        self.space_available.notify_all();
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error
+            .lock()
+            .expect("streaming pcm error poisoned")
+            .clone()
+    }
+
+    pub fn wake_waiters(&self) {
+        self.space_available.notify_all();
+    }
+}
+
 /// 8bit YUV420P の映像フレーム。
 /// 各平面は行詰めされていない連続バイト列とする。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,5 +525,60 @@ mod tests {
             v: vec![],
         };
         assert!(frame.validate().is_err());
+    }
+
+    #[test]
+    fn p3_http_001_headers_are_encoded_as_ffmpeg_crlf_payload() {
+        let headers = BTreeMap::from([
+            ("User-Agent".to_string(), "UA".to_string()),
+            ("X-Test".to_string(), "v".to_string()),
+        ]);
+        let input = MediaInput::remote(
+            "https://example.invalid/media".to_string(),
+            headers.clone(),
+            BTreeMap::from([("timeout".to_string(), "5000000".to_string())]),
+        );
+        assert_eq!(
+            input.ffmpeg_headers_payload().unwrap(),
+            "User-Agent: UA\r\nX-Test: v\r\n"
+        );
+        assert_eq!(input.lavf_options["timeout"], "5000000");
+    }
+
+    #[test]
+    fn p3_demux_001_streaming_pcm_buffer_applies_backpressure_accounting() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let buffer = StreamingPcmBuffer::new(spec, 1.0);
+        let samples = vec![0.25_f32; 960];
+        buffer.push_samples(&samples, || false).unwrap();
+        assert_eq!(buffer.produced_frames(), 480);
+        let mut written = Vec::new();
+        assert_eq!(
+            buffer.pop_frames(200, |_, sample| written.push(sample)),
+            200
+        );
+        assert_eq!(written.len(), 400);
+        assert_eq!(buffer.consumed_frames(), 200);
+        assert_eq!(buffer.buffered_frames(), 280);
+        buffer.clear();
+        assert_eq!(buffer.produced_frames(), 0);
+        assert_eq!(buffer.buffered_frames(), 0);
+    }
+    #[test]
+    fn p3_http_003_crlf_header_entries_are_not_forwarded() {
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Bad".to_string(), "ok\r\nInjected: yes".to_string());
+        headers.insert("X-Good".to_string(), "ok".to_string());
+        let input = MediaInput {
+            location: "https://example.test/media".to_string(),
+            headers,
+            lavf_options: BTreeMap::new(),
+        };
+        let payload = input.ffmpeg_headers_payload().unwrap();
+        assert!(!payload.contains("Injected"));
+        assert!(payload.contains("X-Good: ok"));
     }
 }

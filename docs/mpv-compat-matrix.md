@@ -9,8 +9,8 @@
 | --- | --- | --- | --- |
 | P0-ARG-001 | `--idle=yes` | 終了後も待機状態を維持する。 | 受理のみ |
 | P0-ARG-002 | `--input-ipc-server=<path>` | Unix socket または Windows 名前付きパイプを開く。 | 受理のみ |
-| P0-ARG-003 | `--ytdl=yes` | 内部で yt-dlp を呼ぶ互換挙動へ写像する。 | 受理のみ |
-| P0-ARG-004 | `--ytdl-format=<expr>` | format expression を保持し後続解決へ渡す。 | 受理のみ |
+| P0-ARG-003 | `--ytdl=yes` | 内部で yt-dlp を呼ぶ互換挙動へ写像する。 | Phase 3 で実装 |
+| P0-ARG-004 | `--ytdl-format=<expr>` | format expression を保持し後続解決へ渡す。 | Phase 3 で実装 |
 | P0-ARG-005 | `--hr-seek=yes` | 高精度 seek を有効化する。 | 受理のみ |
 | P0-ARG-006 | `--cache=yes` | パケットキャッシュを有効化する。 | 受理のみ |
 | P0-ARG-007 | `--hwdec=<mode>` | 値を保持する。ハードウェア decode は後続 Phase。 | 受理のみ |
@@ -18,9 +18,9 @@
 | P0-ARG-009 | `--auto-window-resize=no` | 映像サイズでウィンドウを自動変更しない。 | 受理のみ |
 | P0-ARG-010 | `--force-window=yes` | 再生前でも映像ウィンドウを保持する。 | Phase 2 で実装 |
 | P0-ARG-011 | `--speed=<value>` `--volume=<value>` `--title=<value>` | 初期状態へ反映する。 | volume は Phase 1、title は Phase 2 で実装 |
-| P0-ARG-012 | `--stream-lavf-o-append=timeout=<us>` | yt-dlp が返す HTTP URL へ引き継ぐ。 | 受理のみ |
+| P0-ARG-012 | `--stream-lavf-o-append=timeout=<us>` | yt-dlp が返す HTTP URL へ引き継ぐ。 | Phase 3 で実装 |
 | P0-ARG-013 | `--log-file=<path>` | ログファイル出力へ反映する。 | 受理のみ |
-| P0-ARG-014 | `--script-opts=<opts>` `--ytdl-raw-options=<opts>` | yt-dlp 呼び出しに必要な値を保持する。 | 受理のみ |
+| P0-ARG-014 | `--script-opts=<opts>` `--ytdl-raw-options=<opts>` | yt-dlp 呼び出しに必要な値を保持する。 | Phase 3 で実装 |
 | P0-ARG-015 | `--screen` `--ontop` `--border` `--geometry` | ウィンドウ状態へ反映する。 | 受理のみ |
 | P0-ARG-016 | `--audio-device=help` | 音声デバイス一覧を返す。 | Phase 1 で実装 |
 | P0-ARG-017 | `--script=<wheel.lua>` | Lua 実装は持たないが、ホイール操作をネイティブ実装へ移すため受理して無視する。 | 警告対象 |
@@ -41,7 +41,7 @@
 | P0-CMD-008 | `script-message yb_frame_step` `script-message yb_frame_back_step` | wheel.lua 相当の操作をネイティブ実装へ写像する。 | Phase 2 以降 |
 | P0-CMD-009 | `screenshot-to-file <path>` | 現在フレームを PNG 出力する。 | Phase 2 以降 |
 | P0-CMD-010 | `show-text` `print-text` `expand-text` | ログ互換として受理する。 | Phase 1 以降 |
-| P0-CMD-011 | `change-list ytdl-raw-options append verbose=` | yt-dlp へ verbose を追加する。 | Phase 1 以降 |
+| P0-CMD-011 | `change-list ytdl-raw-options append verbose=` | yt-dlp へ verbose を追加する。 | Phase 3 で実装 |
 | P0-CMD-012 | `quit` | ワーカーを終了する。 | Phase 1 以降 |
 
 ## プロパティ
@@ -59,7 +59,7 @@
 | P0-PROP-009 | `volume` `speed` `audio-device` | 音声と再生速度の状態を返す。 |
 | P0-PROP-010 | `track-list` `sid` | 字幕トラック一覧と選択状態を返す。 |
 | P0-PROP-011 | `fullscreen` `window-maximized` `window-id` | ウィンドウ状態と HWND を返す。 |
-| P0-PROP-012 | `ytdl-format` `ab-loop-a` `ab-loop-b` | format expression とループ範囲を返す。 |
+| P0-PROP-012 | `ytdl-format` `ab-loop-a` `ab-loop-b` | format expression とループ範囲を返す。`ytdl-format` は Phase 3 で実装し、ループ範囲は後続 Phase とする。 |
 | P0-PROP-013 | `geometry` `ontop` `border` | ウィンドウ配置と装飾状態を返す。 |
 
 ## IPC 応答と EOF
@@ -104,3 +104,33 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P2-WIN-001`: Windows 実ウィンドウでローカル MP4 の映像が連続表示される。
 - `P2-WIN-002`: Windows 実ウィンドウで基本シーク後の映像表示が更新される。
 - `P2-WIN-003`: 再生前待機・音声-only 再生・停止後に黒画面を present し、前動画のフレームを残さない。
+
+## Phase 3 の検証 ID
+
+- `P3-YTD-001`: `--ytdl-raw-options=extractor-args=youtube:po_token=<値>` を yt-dlp の `--extractor-args` へ展開し、`verbose=` をフラグとして扱える。
+- `P3-YTD-002`: yt-dlp `--dump-single-json` の `requested_formats` を映像・音声の分離 `StreamManifest` へ正規化し、トラック別ヘッダ、ルート共通ヘッダ、字幕、期限情報を保持できる。
+- `P3-YTD-003`: yt-browser が渡す `--ytdl`、`--ytdl-format`、`ytdl_hook-ytdl_path`、PO Token 用 raw options、`stream-lavf-o-append` を起動状態へ保持できる。
+- `P3-DEMUX-001`: 分離音声入力を全量メモリ展開せず、有界 PCM キューとバックプレッシャ付きで逐次 decode できる。
+- `P3-HTTP-001`: yt-dlp JSON の HTTP ヘッダを FFmpeg `headers` オプションの CRLF 形式へ変換し、lavf オプションと併用できる。
+- `P3-HTTP-002`: ローカル HTTP サーバーへの逐次音声 decode で `User-Agent` とカスタムヘッダが実際の HTTP リクエストへ届く。
+- `P3-HTTP-003`: CR/LF を含むヘッダ名・値は FFmpeg へ転送せず、ヘッダインジェクションを防ぐ。
+- `P3-SYNC-001`: 分離入力それぞれの `start_time` で映像 PTS を正規化し、音声フレームも target seek 位置未満を除去して仮想音声クロックと同一時間軸でドリフトなく比較できる。
+- `P3-RETRY-001`: 解決済み URL のオープンが HTTP 403 相当で失敗したとき、yt-dlp 解決を 1 回だけやり直す。
+- `P3-RETRY-002`: HTTP 403 以外の失敗では再解決しない。
+- `P3-RETRY-003`: FFmpeg が返す `HTTP error 403 Forbidden` を再解決トリガとして識別できる。
+- `P3-RETRY-004`: 再生中 403 の再解決では再読込前の pause 状態を保持する。
+- `P3-ERROR-001`: HTTP 403 以外または再解決後のストリームエラーでは再生を停止し、`end-file` の `reason=error` を 1 回送出する。
+- `P3-SEEK-001`: シーク完了前は音声シンクが PCM とマスタークロックを消費しない。
+- `P3-SEEK-002`: FFmpeg `avformat_seek` の目標へ `start_time` オフセットを加算する。
+- `P3-SEEK-003`: シーク中はエラー回収と位置通知を保留し、完了後の目標位置で再解決判定する。
+- `P3-SEC-001`: yt-dlp 呼び出しでは `--` でオプション終端を明示し、URL を引数として解釈させない。
+- `P3-SEC-002`: yt-dlp 解決結果の映像・音声 URL は HTTP(S) 以外を拒否する。
+- `P3-SEC-003`: YouTube URL 判定はホスト境界と `/watch`、`/shorts/`、youtu.be パスを厳密に照合する。
+- `P3-CANCEL-001`: 旧世代の `spawn_load` は新世代のキャンセル登録を上書きしない。
+- `P3-CANCEL-002`: シャットダウン後の `spawn_load` はキャンセル登録とロード起動を行わない。
+- `P3-LOAD-001`: `source_url` と `stream_retry_used` はロード世代更新と同じロック区間で初期化する。
+- `P3-FMT-001`: `ytdl-format` を実行時に `set_property` で更新でき、`change-list ytdl-raw-options append verbose=` を次回解決へ反映できる。
+- `P3-IPC-001`: YouTube watch URL と `youtu.be` URL の `loadfile` を ytb-player 内部の yt-dlp 解決経路へ振り分け、ローカルファイルや直接メディア URL は従来経路へ残す。
+- `P3-YOUTUBE-001`: 実 YouTube 動画で `loadfile` 後に `file-loaded`、duration、time-pos 進行、video-params を確認できる。cookie や PO Token はコマンド実行時の環境だけに留め、リポジトリへ書かない。
+- `P3-YOUTUBE-002`: 実 YouTube 動画で `set_property ytdl-format`、現在位置取得、`loadfile <同一 watch URL> ... {"start": <位置>}` の順で画質変更し、現在位置が保持される。
+- `P3-YOUTUBE-003`: 実 YouTube の分離映像・音声で PTS 正規化と音声マスタークロックの同期が成立し、再生開始後の time-pos が単調進行する。

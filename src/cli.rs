@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use crate::ytdl::YtdlOptions;
 
 /// CLI の実行モード。
 #[derive(Debug)]
@@ -19,6 +22,7 @@ pub struct PlayerOptions {
     pub audio_device: String,
     pub force_window: bool,
     pub title: String,
+    pub ytdl_options: YtdlOptions,
 }
 
 /// mpv 互換起動引数のうち Phase 1 が使う範囲を解釈する。
@@ -44,6 +48,11 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut audio_device = "auto".to_string();
     let mut force_window = false;
     let mut title = "ytb-player".to_string();
+    let mut ytdl_enabled = false;
+    let mut ytdl_format = String::new();
+    let mut ytdl_path = "yt-dlp".to_string();
+    let mut ytdl_raw_options = Vec::new();
+    let mut lavf_options = BTreeMap::new();
     for arg in args.iter().skip(1) {
         if let Some(value) = arg.strip_prefix("--input-ipc-server=") {
             ipc_server = Some(PathBuf::from(value));
@@ -59,6 +68,28 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
             force_window = parse_yes(value);
         } else if let Some(value) = arg.strip_prefix("--title=") {
             title = value.to_string();
+        } else if let Some(value) = arg.strip_prefix("--ytdl=") {
+            ytdl_enabled = parse_yes(value);
+        } else if let Some(value) = arg.strip_prefix("--ytdl-format=") {
+            ytdl_format = value.to_string();
+        } else if let Some(value) = arg.strip_prefix("--script-opts=") {
+            for entry in split_mpv_csv(value) {
+                if let Some(path) = entry.strip_prefix("ytdl_hook-ytdl_path=") {
+                    if !path.is_empty() {
+                        ytdl_path = path.to_string();
+                    }
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--ytdl-raw-options=") {
+            ytdl_raw_options.push(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("--stream-lavf-o-append=") {
+            for entry in split_mpv_csv(value) {
+                if let Some((name, option_value)) = entry.split_once('=') {
+                    if !name.is_empty() {
+                        lavf_options.insert(name.to_string(), option_value.to_string());
+                    }
+                }
+            }
         } else if is_known_phase0_argument(arg) {
             // Phase 0 で受理済みの引数はこの Phase では状態だけ保持し、動作への反映は後続 Phase に委ねる。
         } else {
@@ -76,7 +107,35 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         audio_device,
         force_window,
         title,
+        ytdl_options: YtdlOptions {
+            enabled: ytdl_enabled,
+            executable: ytdl_path,
+            format_expression: ytdl_format,
+            raw_options: ytdl_raw_options,
+            lavf_options,
+        },
     }))
+}
+
+fn split_mpv_csv(value: &str) -> Vec<String> {
+    let mut output = Vec::new();
+    let mut current = String::new();
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            if matches!(characters.peek(), Some(',') | Some('\\')) {
+                current.push(characters.next().expect("peeked escape"));
+            } else {
+                current.push(character);
+            }
+        } else if character == ',' {
+            output.push(std::mem::take(&mut current));
+        } else {
+            current.push(character);
+        }
+    }
+    output.push(current);
+    output
 }
 
 fn parse_finite(value: &str, name: &str) -> Result<f64, String> {
@@ -136,5 +195,36 @@ mod tests {
     fn player_requires_ipc_server() {
         let err = parse_args(&["ytb-player".to_string(), "--idle=yes".to_string()]).unwrap_err();
         assert!(err.contains("--input-ipc-server"));
+    }
+
+    #[test]
+    fn p3_ytdl_003_yt_browser_arguments_are_forwarded_to_resolver_state() {
+        let mode = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--ytdl=yes".to_string(),
+            "--ytdl-format=bestvideo[height<=720]+bestaudio/best".to_string(),
+            "--script-opts=ytdl_hook-ytdl_path=C:\\tools\\yt-dlp.exe".to_string(),
+            "--ytdl-raw-options=extractor-args=youtube:po_token=TOKEN_VALUE".to_string(),
+            "--stream-lavf-o-append=timeout=5000000".to_string(),
+        ])
+        .unwrap();
+        let CliMode::Player(options) = mode else {
+            panic!("player mode になること");
+        };
+        assert!(options.ytdl_options.enabled);
+        assert_eq!(options.ytdl_options.executable, "C:\\tools\\yt-dlp.exe");
+        assert_eq!(
+            options.ytdl_options.format_expression,
+            "bestvideo[height<=720]+bestaudio/best"
+        );
+        assert_eq!(
+            options.ytdl_options.raw_options,
+            vec!["extractor-args=youtube:po_token=TOKEN_VALUE".to_string()]
+        );
+        assert_eq!(
+            options.ytdl_options.lavf_options.get("timeout"),
+            Some(&"5000000".to_string())
+        );
     }
 }

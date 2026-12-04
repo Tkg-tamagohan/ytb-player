@@ -14,6 +14,7 @@ pub mod protocol;
 pub mod render;
 pub mod session;
 pub mod window;
+pub mod ytdl;
 
 /// 初期疎通確認用のバージョン文字列を返す。
 pub fn engine_version() -> &'static str {

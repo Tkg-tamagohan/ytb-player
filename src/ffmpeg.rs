@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,11 +10,25 @@ use ffmpeg::media::Type;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 
+use crate::demux::{open_media_input, open_media_input_with_cancel};
 use crate::error::YtbError;
-use crate::model::{select_due_frame, TimedYuv420Frame, VideoParams, Yuv420Frame};
+use crate::model::{select_due_frame, MediaInput, TimedYuv420Frame, VideoParams, Yuv420Frame};
 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
 const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
+
+fn seek_timestamp_seconds(
+    seconds: f64,
+    time_base: ffmpeg::Rational,
+    stream_start_time: i64,
+) -> i64 {
+    let start_seconds = if stream_start_time == ffmpeg::ffi::AV_NOPTS_VALUE {
+        0.0
+    } else {
+        stream_start_time as f64 * f64::from(time_base)
+    };
+    ((seconds + start_seconds).max(0.0) * AV_TIME_BASE_SECONDS) as i64
+}
 
 /// 入力ファイルから最初の映像フレームを YUV420P として取り出す。
 /// Phase 0 では生成テスト映像で使う 8bit YUV420P だけを対象にする。
@@ -101,10 +115,25 @@ pub struct VideoStreamProbe {
     pub duration_seconds: f64,
 }
 
-/// 映像ストリームの寸法、fps、長さを調べる。
+/// ローカル映像ファイルの寸法、fps、長さを調べる。
 pub fn probe_video_file(path: &Path) -> Result<VideoStreamProbe, YtbError> {
+    probe_video_input(&MediaInput::local(path))
+}
+
+/// 映像入力の寸法、fps、長さを調べる。
+pub fn probe_video_input(input: &MediaInput) -> Result<VideoStreamProbe, YtbError> {
+    probe_video_input_with_cancel(input, None)
+}
+
+pub fn probe_video_input_with_cancel(
+    input: &MediaInput,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<VideoStreamProbe, YtbError> {
     ffmpeg::init()?;
-    let ictx = ffmpeg::format::input(path)?;
+    let ictx = match cancel {
+        Some(cancel) => open_media_input_with_cancel(input, cancel)?,
+        None => open_media_input(input)?,
+    };
     let input = ictx
         .streams()
         .best(Type::Video)
@@ -226,7 +255,7 @@ struct DecodeTask {
 /// シークに対応する映像 decode スレッドのハンドル。
 /// Phase 2 ではシーク時に decode を停止し、目標位置から decode を再開する。
 pub struct VideoPlaybackHandle {
-    path: PathBuf,
+    input: MediaInput,
     shared: Arc<VideoPlaybackShared>,
     task: Mutex<Option<DecodeTask>>,
     operation: Mutex<()>,
@@ -235,9 +264,21 @@ pub struct VideoPlaybackHandle {
 
 impl VideoPlaybackHandle {
     pub fn start(path: &Path, start_seconds: f64) -> Result<Self, YtbError> {
-        let probe = probe_video_file(path)?;
+        Self::start_input(MediaInput::local(path), start_seconds)
+    }
+
+    pub fn start_input(input: MediaInput, start_seconds: f64) -> Result<Self, YtbError> {
+        Self::start_input_with_cancel(input, start_seconds, None)
+    }
+
+    pub fn start_input_with_cancel(
+        input: MediaInput,
+        start_seconds: f64,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, YtbError> {
+        let probe = probe_video_input_with_cancel(&input, cancel)?;
         let handle = Self {
-            path: path.to_path_buf(),
+            input,
             shared: Arc::new(VideoPlaybackShared::new(probe.params)),
             task: Mutex::new(None),
             operation: Mutex::new(()),
@@ -273,10 +314,10 @@ impl VideoPlaybackHandle {
     fn spawn_decoder(&self, start_seconds: f64) {
         let cancel = Arc::new(AtomicBool::new(false));
         let join = thread::spawn({
-            let path = self.path.clone();
+            let input = self.input.clone();
             let shared = Arc::clone(&self.shared);
             let cancel = Arc::clone(&cancel);
-            move || run_video_decoder(path, start_seconds, shared, cancel)
+            move || run_video_decoder(input, start_seconds, shared, cancel)
         });
         *self.task.lock().expect("video task poisoned") = Some(DecodeTask { cancel, join });
     }
@@ -297,12 +338,12 @@ impl Drop for VideoPlaybackHandle {
 }
 
 fn run_video_decoder(
-    path: PathBuf,
+    input: MediaInput,
     start_seconds: f64,
     shared: Arc<VideoPlaybackShared>,
     cancel: Arc<AtomicBool>,
 ) {
-    if let Err(error) = decode_video_stream(&path, start_seconds, &shared, &cancel) {
+    if let Err(error) = decode_video_stream(&input, start_seconds, &shared, &cancel) {
         if !cancel.load(Ordering::Acquire) {
             shared.set_error(error.to_string());
         }
@@ -310,27 +351,33 @@ fn run_video_decoder(
 }
 
 fn decode_video_stream(
-    path: &Path,
+    input: &MediaInput,
     start_seconds: f64,
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), YtbError> {
     ffmpeg::init()?;
-    let mut ictx = ffmpeg::format::input(path)?;
+    let mut ictx = open_media_input_with_cancel(input, Arc::clone(cancel))?;
     let input = ictx
         .streams()
         .best(Type::Video)
         .ok_or(ffmpeg::Error::StreamNotFound)?;
     let video_stream_index = input.index();
     let time_base = input.time_base();
+    let stream_start_time = input.start_time();
     let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
     let mut decoder = context_decoder.decoder().video()?;
     if start_seconds > 0.0 {
-        let timestamp = (start_seconds * AV_TIME_BASE_SECONDS) as i64;
+        let timestamp = seek_timestamp_seconds(start_seconds, time_base, stream_start_time);
         ictx.seek(timestamp, ..)?;
         decoder.flush();
     }
 
+    let timeline = VideoDecodeTimeline {
+        time_base,
+        stream_start_time,
+        start_seconds,
+    };
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
     let mut seek_edge = SeekEdgeFrame::default();
     for (stream, packet) in ictx.packets() {
@@ -343,8 +390,7 @@ fn decode_video_stream(
         decoder.send_packet(&packet)?;
         drain_video_frames(
             &mut decoder,
-            time_base,
-            start_seconds,
+            &timeline,
             shared,
             cancel,
             &mut scaler_state,
@@ -357,8 +403,7 @@ fn decode_video_stream(
     decoder.send_eof()?;
     drain_video_frames(
         &mut decoder,
-        time_base,
-        start_seconds,
+        &timeline,
         shared,
         cancel,
         &mut scaler_state,
@@ -384,10 +429,15 @@ struct SeekEdgeFrame {
     pushed_any: bool,
 }
 
+struct VideoDecodeTimeline {
+    time_base: ffmpeg::Rational,
+    stream_start_time: i64,
+    start_seconds: f64,
+}
+
 fn drain_video_frames(
     decoder: &mut ffmpeg::decoder::Video,
-    time_base: ffmpeg::Rational,
-    start_seconds: f64,
+    timeline: &VideoDecodeTimeline,
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
@@ -400,20 +450,19 @@ fn drain_video_frames(
         let mut decoded = Video::empty();
         match decoder.receive_frame(&mut decoded) {
             Ok(()) => {
-                let pts_seconds = decoded
-                    .timestamp()
-                    .or_else(|| decoded.pts())
-                    .map(|pts| pts as f64 * f64::from(time_base));
+                let pts_seconds = decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
+                    normalized_pts_seconds(pts, timeline.time_base, timeline.stream_start_time)
+                });
                 let Some(pts_seconds) = pts_seconds else {
                     continue;
                 };
                 let frame_duration = if decoded.duration() > 0 {
-                    decoded.duration() as f64 * f64::from(time_base)
+                    decoded.duration() as f64 * f64::from(timeline.time_base)
                 } else {
                     shared.params().frame_interval()
                 };
                 let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
-                if pts_seconds + frame_duration < start_seconds {
+                if pts_seconds + frame_duration < timeline.start_seconds {
                     seek_edge.latest_skipped = Some(TimedYuv420Frame {
                         pts_seconds,
                         frame: yuv,
@@ -435,6 +484,15 @@ fn drain_video_frames(
             }
             Err(error) => return Err(error.into()),
         }
+    }
+}
+
+fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, stream_start_time: i64) -> f64 {
+    let raw = pts as f64 * f64::from(time_base);
+    if stream_start_time == ffmpeg::ffi::AV_NOPTS_VALUE {
+        raw
+    } else {
+        raw - stream_start_time as f64 * f64::from(time_base)
     }
 }
 
@@ -515,6 +573,14 @@ mod tests {
     }
 
     #[test]
+    fn separated_stream_pts_offsets_align_to_virtual_clock() {
+        let time_base = ffmpeg::Rational(1, 1000);
+        let video_pts = normalized_pts_seconds(12_340, time_base, 12_000);
+        let audio_clock_seconds = 0.34;
+        assert!((video_pts - audio_clock_seconds).abs() < 0.000_001);
+    }
+
+    #[test]
     fn due_frame_selection_keeps_future_frame() {
         let make = |pts_seconds| TimedYuv420Frame {
             pts_seconds,
@@ -529,5 +595,14 @@ mod tests {
         let mut queue = VecDeque::from([make(1.0)]);
         assert!(select_due_frame(&mut queue, 0.2, 0.1).is_none());
         assert_eq!(queue.len(), 1);
+    }
+    #[test]
+    fn p3_seek_002_stream_start_time_offsets_avformat_seek_timestamp() {
+        let timestamp = seek_timestamp_seconds(5.0, ffmpeg::Rational(1, 1000), 2_000);
+        assert_eq!(timestamp, 7_000_000);
+        assert_eq!(
+            seek_timestamp_seconds(0.0, ffmpeg::Rational(1, 1000), ffmpeg::ffi::AV_NOPTS_VALUE),
+            0
+        );
     }
 }

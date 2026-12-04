@@ -13,6 +13,20 @@ pub enum YtbError {
     UnsupportedPixelFormat(String),
     #[error("入力が不正です: {0}")]
     InvalidInput(String),
+    #[error("ストリーム解決に失敗しました: {0}")]
+    StreamResolution(String),
+}
+
+/// FFmpeg / yt-dlp のエラーが HTTP 403 相当かを判定する。
+pub fn is_http_forbidden_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("403") || lower.contains("forbidden")
+}
+
+impl YtbError {
+    pub fn is_http_forbidden(&self) -> bool {
+        is_http_forbidden_message(&self.to_string())
+    }
 }
 
 impl From<ffmpeg_next::Error> for YtbError {
