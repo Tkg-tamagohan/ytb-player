@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ffmpeg::format::Pixel;
 use ffmpeg::media::Type;
@@ -184,6 +184,7 @@ pub struct VideoPlaybackShared {
     error: Mutex<Option<String>>,
     frame_cache: Mutex<FrameCache>,
     step_frame: Mutex<Option<TimedYuv420Frame>>,
+    last_presented: Mutex<Option<TimedYuv420Frame>>,
 }
 
 impl VideoPlaybackShared {
@@ -200,6 +201,7 @@ impl VideoPlaybackShared {
             error: Mutex::new(None),
             frame_cache: Mutex::new(FrameCache::new(cache_capacity_bytes)),
             step_frame: Mutex::new(None),
+            last_presented: Mutex::new(None),
         }
     }
 
@@ -223,6 +225,80 @@ impl VideoPlaybackShared {
             .lock()
             .expect("frame cache poisoned")
             .total_bytes()
+    }
+
+    /// 指定時刻に表示されるフレームを返す。
+    /// シーク直後の初回デコードだけ上限付きで待ち、容量 eviction 時は提示済みフレームへ退避する。
+    pub fn frame_for_screenshot(&self, position_seconds: f64) -> Option<TimedYuv420Frame> {
+        let tolerance = self.params.frame_interval() * 0.5;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(frame) = self.frame_at_position(position_seconds, tolerance) {
+                return Some(frame);
+            }
+            if self.error().is_some() || self.is_eof() || Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn frame_at_position(&self, target: f64, tolerance: f64) -> Option<TimedYuv420Frame> {
+        if let Some(frame) = self
+            .step_frame
+            .lock()
+            .expect("step frame poisoned")
+            .as_ref()
+        {
+            return Some(frame.clone());
+        }
+        let cache_frame = self
+            .frame_cache
+            .lock()
+            .expect("frame cache poisoned")
+            .lookup(target, tolerance)
+            .cloned();
+        let (queue_frame, has_future_frame) = {
+            let queue = self.queue.lock().expect("video queue poisoned");
+            (
+                queue
+                    .iter()
+                    .filter(|frame| frame.pts_seconds <= target + tolerance)
+                    .max_by(|a, b| {
+                        a.pts_seconds
+                            .partial_cmp(&b.pts_seconds)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .cloned(),
+                queue
+                    .iter()
+                    .any(|frame| frame.pts_seconds > target + tolerance),
+            )
+        };
+        let candidate = match (cache_frame, queue_frame) {
+            (Some(cache), Some(queue)) => {
+                if cache.pts_seconds >= queue.pts_seconds {
+                    Some(cache)
+                } else {
+                    Some(queue)
+                }
+            }
+            (Some(frame), None) | (None, Some(frame)) => Some(frame),
+            (None, None) => None,
+        };
+        if let Some(frame) = candidate {
+            let reached = (frame.pts_seconds - target).abs() <= tolerance
+                || self.is_eof()
+                || has_future_frame;
+            if reached {
+                return Some(frame);
+            }
+        }
+        self.last_presented
+            .lock()
+            .expect("last presented poisoned")
+            .as_ref()
+            .cloned()
     }
 
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
@@ -255,6 +331,7 @@ impl VideoPlaybackShared {
     /// コマ送りで差し込まれたフレームはマスタークロックより優先される。
     pub fn take_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
         if let Some(frame) = self.step_frame.lock().expect("step frame poisoned").take() {
+            *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
             return Some(frame);
         }
         let selection = {
@@ -265,6 +342,8 @@ impl VideoPlaybackShared {
             self.dropped_frames
                 .fetch_add(selection.dropped_before_present as u64, Ordering::AcqRel);
         }
+        *self.last_presented.lock().expect("last presented poisoned") =
+            Some(selection.frame.clone());
         Some(selection.frame)
     }
 
@@ -289,6 +368,7 @@ impl VideoPlaybackShared {
     pub fn clear_queue_keep_cache(&self) {
         self.queue.lock().expect("video queue poisoned").clear();
         *self.step_frame.lock().expect("step frame poisoned") = None;
+        *self.last_presented.lock().expect("last presented poisoned") = None;
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
     }
@@ -311,6 +391,7 @@ impl VideoPlaybackShared {
             .expect("frame cache poisoned")
             .clear();
         *self.step_frame.lock().expect("step frame poisoned") = None;
+        *self.last_presented.lock().expect("last presented poisoned") = None;
         self.eof_reached.store(false, Ordering::Release);
         *self.error.lock().expect("video error poisoned") = None;
     }
@@ -729,6 +810,73 @@ mod tests {
         assert!(select_due_frame(&mut queue, 0.2, 0.1).is_none());
         assert_eq!(queue.len(), 1);
     }
+    #[test]
+    fn p5_shot_001_evicted_current_frame_is_recovered_from_last_presented() {
+        let make = |pts_seconds| TimedYuv420Frame {
+            pts_seconds,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![128; 1],
+                v: vec![128; 1],
+            },
+        };
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+            },
+            30,
+        );
+        let first = make(0.0);
+        shared.present_step_frame(first.clone());
+        assert_eq!(shared.take_due_frame(0.0).unwrap().pts_seconds, 0.0);
+        for index in 1..=8 {
+            shared.push_frame(make(index as f64 / 10.0));
+        }
+        assert!(shared.cache_len() <= 5);
+        assert_eq!(shared.frame_for_screenshot(0.0).unwrap().pts_seconds, 0.0);
+    }
+
+    #[test]
+    fn p5_shot_002_end_of_stream_and_long_frame_interval_remain_visible() {
+        let make = |pts_seconds| TimedYuv420Frame {
+            pts_seconds,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![128; 1],
+                v: vec![128; 1],
+            },
+        };
+        let params = VideoParams {
+            width: 2,
+            height: 2,
+            fps: 10.0,
+        };
+        let eof_video = VideoPlaybackShared::new(params);
+        eof_video.push_frame(make(1.1));
+        eof_video.set_eof();
+        assert_eq!(
+            eof_video.frame_for_screenshot(1.2).unwrap().pts_seconds,
+            1.1
+        );
+
+        let long_frame_video = VideoPlaybackShared::new(params);
+        long_frame_video.push_frame(make(10.0));
+        long_frame_video.push_frame(make(12.0));
+        assert_eq!(
+            long_frame_video
+                .frame_for_screenshot(10.5)
+                .unwrap()
+                .pts_seconds,
+            10.0
+        );
+    }
+
     #[test]
     fn p3_seek_002_stream_start_time_offsets_avformat_seek_timestamp() {
         let timestamp = seek_timestamp_seconds(5.0, ffmpeg::Rational(1, 1000), 2_000);

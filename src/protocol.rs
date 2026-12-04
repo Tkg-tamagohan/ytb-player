@@ -43,6 +43,14 @@ impl CommandResponse {
             request_id,
         }
     }
+
+    pub fn operation_error(request_id: Option<u64>) -> Self {
+        Self {
+            data: None,
+            error: "error".to_string(),
+            request_id,
+        }
+    }
 }
 
 /// observe_property に対応する mpv 互換イベントを作る。

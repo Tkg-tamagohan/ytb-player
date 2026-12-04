@@ -39,7 +39,7 @@
 | P0-CMD-006 | `seek seconds absolute` | 秒数を映像時刻として解釈する。 | Phase 2 で実装 |
 | P0-CMD-007 | `frame-step` `frame-back-step` | 表示コマへ進退する。 | Phase 2 以降 |
 | P0-CMD-008 | `script-message yb_frame_step` `script-message yb_frame_back_step` | wheel.lua 相当の操作をネイティブ実装へ写像する。 | Phase 2 以降 |
-| P0-CMD-009 | `screenshot-to-file <path>` | 現在フレームを PNG 出力する。 | Phase 2 以降 |
+| P0-CMD-009 | `screenshot-to-file <path>` | 現在フレームを PNG 出力する。Phase 5 では `subtitles` モードで選択字幕を PNG へ合成する。再生ウィンドウへの字幕オーバーレイは Phase 5 の対象外。 | Phase 5 で実装 |
 | P0-CMD-010 | `show-text` `print-text` `expand-text` | ログ互換として受理する。 | Phase 1 以降 |
 | P0-CMD-011 | `change-list ytdl-raw-options append verbose=` | yt-dlp へ verbose を追加する。 | Phase 3 で実装 |
 | P0-CMD-012 | `quit` | ワーカーを終了する。 | Phase 1 以降 |
@@ -57,7 +57,7 @@
 | P0-PROP-007 | `media-title` | 入力タイトルまたはファイル名を返す。 |
 | P0-PROP-008 | `video-params` | 映像幅、高さ、pixelformat 等を返す。Phase 2 では描画入力へ統一した `yuv420p` を返し、非正方ピクセルの SAR 反映は後続 Phase とする。 |
 | P0-PROP-009 | `volume` `speed` `audio-device` | 音声と再生速度の状態を返す。 |
-| P0-PROP-010 | `track-list` `sid` | 字幕トラック一覧と選択状態を返す。 |
+| P0-PROP-010 | `track-list` `sid` | 字幕トラック一覧と選択状態を返す。`sid` は字幕なしが `"no"`、自動選択が `"auto"`、個別選択がトラック ID の数値とする。 |
 | P0-PROP-011 | `fullscreen` `window-maximized` `window-id` | ウィンドウ状態と HWND を返す。 |
 | P0-PROP-012 | `ytdl-format` `ab-loop-a` `ab-loop-b` | format expression とループ範囲を返す。`ytdl-format` は Phase 3 で実装し、ループ範囲は後続 Phase とする。 |
 | P0-PROP-013 | `geometry` `ontop` `border` | ウィンドウ配置と装飾状態を返す。 |
@@ -155,3 +155,16 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P4-LOOP-002`: A-B ループ区間では B 到達後に A へシークして再生を繰り返す。
 - `P4-LOOP-003`: A-B ループ設定は `loadfile` による動画切替で引き継がれず、両端が `no` へ戻る。
 
+
+## Phase 5 の検証 ID
+
+- `P5-VTT-001`: WebVTT の timestamp、cue 本文、inline tag 除去、HTML entity 復号を仕様どおり解釈できる。
+- `P5-VTT-002`: WebVTT ヘッダを欠く入力と表示キューを持たない入力を字幕トラックとして受理しない。
+- `P5-VTT-005`: キャンセル済みトークンを持つ字幕読み込みを途中で停止する。
+- `P5-PNG-001`: システムフォントで字幕グリフを RGBA フレームへ合成できる。
+- `P5-IPC-001`: `track-list` へ WebVTT 字幕だけを載せ、`sid` の `auto` / `no` / 数値切替を IPC から行える。`sid` 切替で `track-list` の選択状態通知も行い、シーク直後 1 回の `screenshot-to-file` が成功し、PNG で字幕あり・切替後・`sid=no` の差分を確認できる。非文字列の描画モードは `invalid parameter` とする。
+- `P5-IPC-002`: `quit` 応答を読まず IPC を切断してもプレイヤーが終了する。
+- `P5-SHOT-001`: フレームキャッシュ eviction 後も最後に提示した現在フレームを screenshot 用へ引ける。
+- `P5-SHOT-002`: 終端保持と長尺フレーム間隔の中間時刻でも screenshot 用フレームを引ける。
+- `P5-SID-001`: 同一 URL の再読込では `sid` を維持し、別 URL では `auto` へ戻す。
+- `P5-YTD-001`: yt-dlp が同じ言語へ WebVTT と SRV3 を返したとき、Phase 5 では WebVTT だけを選択対象とし、SRV3 を `track-list` へ出さない。

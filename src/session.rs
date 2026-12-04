@@ -16,6 +16,7 @@ use crate::model::{AudioTrack, PlaybackControl, StreamManifest};
 use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
+use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
 use crate::window::WindowPlaybackLink;
 use crate::ytdl::{StreamResolver, YtdlOptions, YtdlResolver};
 
@@ -31,10 +32,19 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "paused-for-cache",
     "media-title",
     "video-params",
+    "track-list",
+    "sid",
     "ytdl-format",
     "ab-loop-a",
     "ab-loop-b",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidSelection {
+    Auto,
+    No,
+    Track(u64),
+}
 
 /// IPC クライアントへ配信する内部イベント。
 #[derive(Debug, Clone)]
@@ -56,6 +66,7 @@ struct LoadedMedia {
     video: Option<Arc<VideoPlaybackHandle>>,
     duration: f64,
     title: String,
+    subtitles: Vec<SubtitleTrack>,
 }
 
 struct SessionCore {
@@ -84,6 +95,8 @@ struct SessionCore {
     active_load_cancel: Option<Arc<AtomicBool>>,
     ab_loop_a: Option<f64>,
     ab_loop_b: Option<f64>,
+    subtitles: Vec<SubtitleTrack>,
+    sid: SidSelection,
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -159,6 +172,8 @@ impl PlayerSession {
                 active_load_cancel: None,
                 ab_loop_a: None,
                 ab_loop_b: None,
+                subtitles: Vec::new(),
+                sid: SidSelection::Auto,
             }),
             event_tx,
             shutdown_tx,
@@ -297,6 +312,20 @@ impl PlayerSession {
                     _ => outcome(CommandResponse::success(None, request_id)),
                 }
             }
+            "screenshot-to-file" => {
+                let Some(path) = request.command.get(1).and_then(Value::as_str) else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                let mode = match request.command.get(2) {
+                    None => "subtitles",
+                    Some(Value::String(mode)) => mode.as_str(),
+                    Some(_) => return outcome(CommandResponse::invalid_parameter(request_id)),
+                };
+                if mode != "subtitles" {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                }
+                self.screenshot_to_file(Path::new(path), request_id)
+            }
             "quit" => {
                 self.stop_current_playback(true);
                 CommandOutcome {
@@ -424,6 +453,7 @@ impl PlayerSession {
             audio_track: Some(track),
             streaming_audio: None,
             video: None,
+            subtitles: Vec::new(),
         };
         self.finish_media_load(generation, media, start, false);
     }
@@ -503,6 +533,15 @@ impl PlayerSession {
             core.sink_handle = sink_handle;
             core.streaming_audio = streaming_audio;
             core.video = video;
+            let previous_sid = core.sid;
+            core.subtitles = media.subtitles.clone();
+            core.sid = match previous_sid {
+                SidSelection::Track(id) if core.subtitles.iter().any(|track| track.id == id) => {
+                    previous_sid
+                }
+                SidSelection::No => SidSelection::No,
+                _ => SidSelection::Auto,
+            };
             core.last_time_pos = None;
             core.fallback_base = start;
             core.fallback_started = Instant::now();
@@ -529,6 +568,8 @@ impl PlayerSession {
             "eof-reached",
             "media-title",
             "video-params",
+            "track-list",
+            "sid",
             "ab-loop-a",
             "ab-loop-b",
         ] {
@@ -739,10 +780,15 @@ impl PlayerSession {
                 cancel.store(true, Ordering::Release);
             }
             if let Some(url) = new_source_url {
+                let same_source = core.source_url.as_deref() == Some(url);
                 core.source_url = Some(url.to_string());
                 core.stream_retry_used = false;
                 core.ab_loop_a = None;
                 core.ab_loop_b = None;
+                if !same_source {
+                    core.subtitles.clear();
+                    core.sid = SidSelection::Auto;
+                }
             }
             if advance_generation {
                 core.generation += 1;
@@ -810,6 +856,8 @@ impl PlayerSession {
                 Some(value) => serde_json::json!(value),
                 None => Value::String("no".to_string()),
             }),
+            "track-list" => Some(track_list_json(&core)),
+            "sid" => Some(sid_json(core.sid)),
             "video-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 serde_json::json!({
@@ -1006,6 +1054,7 @@ impl PlayerSession {
                 }),
             "ab-loop-a" => self.set_ab_loop_value(value.clone(), true).then_some(()),
             "ab-loop-b" => self.set_ab_loop_value(value.clone(), false).then_some(()),
+            "sid" => self.set_sid_value(value.clone()).then_some(()),
             _ => None,
         };
         if valid.is_none() {
@@ -1017,11 +1066,119 @@ impl PlayerSession {
         }
         // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
         let notify_value = self.property_value(property).unwrap_or(value);
-        let events = self.observer_events(property, notify_value);
+        let mut events = self.observer_events(property, notify_value);
+        if property == "sid" {
+            if let Some(track_list) = self.property_value("track-list") {
+                events.extend(self.observer_events("track-list", track_list));
+            }
+        }
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
             shutdown: false,
+        }
+    }
+
+    fn set_sid_value(&self, value: Value) -> bool {
+        let selection = match &value {
+            Value::String(text) if text == "no" => Some(SidSelection::No),
+            Value::String(text) if text == "auto" => Some(SidSelection::Auto),
+            Value::Bool(false) => Some(SidSelection::No),
+            Value::Bool(true) => Some(SidSelection::Auto),
+            Value::Number(number) => number.as_u64().map(SidSelection::Track),
+            _ => None,
+        };
+        let Some(selection) = selection else {
+            return false;
+        };
+        let mut core = self.core.lock().expect("session core poisoned");
+        if let SidSelection::Track(id) = selection {
+            let Some(track) = core.subtitles.iter().find(|track| track.id == id) else {
+                return false;
+            };
+            track.reset_failed();
+        }
+        core.sid = selection;
+        true
+    }
+
+    /// 現在の decode 済みフレームを PNG へ保存し、選択字幕を合成する。
+    fn screenshot_to_file(&self, path: &Path, request_id: Option<u64>) -> CommandOutcome {
+        let (video, position, sid, tracks, cancel, generation, before_track_list) = {
+            let core = self.core.lock().expect("session core poisoned");
+            let position = core
+                .playback
+                .as_ref()
+                .map(|playback| playback.position_seconds())
+                .unwrap_or_else(|| fallback_position(&core));
+            (
+                core.video.clone(),
+                position,
+                core.sid,
+                core.subtitles.clone(),
+                core.active_load_cancel.clone(),
+                core.generation,
+                track_list_json(&core),
+            )
+        };
+        let lines = selected_subtitle_lines(sid, &tracks, position, cancel.as_ref());
+        let result = (|| -> Result<(), crate::error::YtbError> {
+            let _operation = self
+                .playback_operation
+                .lock()
+                .expect("playback operation poisoned");
+            {
+                let core = self.core.lock().expect("session core poisoned");
+                if core.generation != generation {
+                    return Err(crate::error::YtbError::InvalidInput(
+                        "screenshot 実行中に再生対象が変更されました".to_string(),
+                    ));
+                }
+            }
+            let video = video.ok_or_else(|| {
+                crate::error::YtbError::InvalidInput(
+                    "screenshot 対象の映像がありません".to_string(),
+                )
+            })?;
+            let frame = video
+                .shared()
+                .frame_for_screenshot(position)
+                .ok_or_else(|| {
+                    crate::error::YtbError::InvalidInput(
+                        "screenshot 対象の decode 済みフレームがありません".to_string(),
+                    )
+                })?;
+            let mut rgba = crate::render::render_yuv420_offscreen(&frame.frame)?;
+            if !lines.is_empty() {
+                SubtitleRenderer::system_default()?.render(&mut rgba, &lines)?;
+            }
+            crate::render::write_png(&rgba, path)
+        })();
+        let events = {
+            let (same_generation, after_track_list) = {
+                let core = self.core.lock().expect("session core poisoned");
+                (core.generation == generation, track_list_json(&core))
+            };
+            if !same_generation || after_track_list == before_track_list {
+                Vec::new()
+            } else {
+                self.observer_events("track-list", after_track_list)
+            }
+        };
+        match result {
+            Ok(()) => CommandOutcome {
+                response: CommandResponse::success(None, request_id),
+                events,
+                shutdown: false,
+            },
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "screenshot-to-file に失敗");
+                CommandOutcome {
+                    response: CommandResponse::operation_error(request_id),
+                    events,
+                    shutdown: false,
+                }
+            }
         }
     }
 
@@ -1300,6 +1457,85 @@ impl PlayerSession {
     }
 }
 
+fn selected_subtitle_track(core: &SessionCore) -> Option<&SubtitleTrack> {
+    match core.sid {
+        SidSelection::No => None,
+        SidSelection::Track(id) => core.subtitles.iter().find(|track| track.id == id),
+        SidSelection::Auto => core
+            .subtitles
+            .iter()
+            .filter(|track| !track.is_failed())
+            .find(|track| !track.automatic)
+            .or_else(|| {
+                core.subtitles
+                    .iter()
+                    .find(|track| track.automatic && !track.is_failed())
+            }),
+    }
+}
+
+fn loaded_subtitle_lines(
+    track: &SubtitleTrack,
+    position: f64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<Vec<String>> {
+    track
+        .ensure_loaded_with_cancel(cancel)
+        .then(|| track.lines_at(position))
+}
+
+fn selected_subtitle_lines(
+    selection: SidSelection,
+    tracks: &[SubtitleTrack],
+    position: f64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Vec<String> {
+    match selection {
+        SidSelection::No => Vec::new(),
+        SidSelection::Track(id) => tracks
+            .iter()
+            .find(|track| track.id == id)
+            .and_then(|track| loaded_subtitle_lines(track, position, cancel))
+            .unwrap_or_default(),
+        SidSelection::Auto => tracks
+            .iter()
+            .filter(|track| !track.automatic)
+            .chain(tracks.iter().filter(|track| track.automatic))
+            .filter(|track| !track.is_failed())
+            .take(2)
+            .find_map(|track| loaded_subtitle_lines(track, position, cancel))
+            .unwrap_or_default(),
+    }
+}
+
+fn sid_json(selection: SidSelection) -> Value {
+    match selection {
+        SidSelection::Auto => Value::String("auto".to_string()),
+        SidSelection::No => Value::String("no".to_string()),
+        SidSelection::Track(id) => serde_json::json!(id),
+    }
+}
+
+fn track_list_json(core: &SessionCore) -> Value {
+    let selected_id = selected_subtitle_track(core).map(|track| track.id);
+    Value::Array(
+        core.subtitles
+            .iter()
+            .map(|track| {
+                serde_json::json!({
+                    "id": track.id,
+                    "type": "sub",
+                    "lang": track.language,
+                    "title": if track.automatic { "自動生成" } else { "" },
+                    "selected": Some(track.id) == selected_id && core.sid != SidSelection::No,
+                    "external": true,
+                    "codec": "webvtt",
+                })
+            })
+            .collect(),
+    )
+}
+
 fn video_eof_reached(core: &SessionCore) -> bool {
     if core.pause {
         return false;
@@ -1379,6 +1615,7 @@ fn load_media_file(
         video,
         duration: audio_duration.max(video_duration),
         title,
+        subtitles: Vec::new(),
     })
 }
 
@@ -1551,12 +1788,14 @@ fn load_stream_manifest(
     } else {
         0.0
     };
+    let subtitles = subtitle_tracks_from_streams(&manifest.subtitles);
     Ok(LoadedMedia {
         audio_track,
         streaming_audio,
         video,
         duration,
         title: manifest.title.clone(),
+        subtitles,
     })
 }
 
@@ -1920,6 +2159,7 @@ mod tests {
             audio_track: Some(track),
             streaming_audio: None,
             video: None,
+            subtitles: Vec::new(),
         };
         session.finish_media_load(0, media, 0.0, true);
         assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
@@ -1973,6 +2213,27 @@ mod tests {
             Some("https://www.youtube.com/watch?v=test")
         );
         assert!(!core.stream_retry_used);
+    }
+
+    #[test]
+    fn p5_sid_001_same_source_load_preserves_sid_and_other_source_resets_it() {
+        let session = session();
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.source_url = Some("https://www.youtube.com/watch?v=test".to_string());
+            core.sid = SidSelection::Track(2);
+        }
+        session.stop_current_playback_for_load("https://www.youtube.com/watch?v=test");
+        assert_eq!(
+            session.core.lock().expect("session core poisoned").sid,
+            SidSelection::Track(2)
+        );
+
+        session.stop_current_playback_for_load("https://www.youtube.com/watch?v=other");
+        assert_eq!(
+            session.core.lock().expect("session core poisoned").sid,
+            SidSelection::Auto
+        );
     }
 
     #[test]

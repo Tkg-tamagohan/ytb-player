@@ -353,6 +353,35 @@ async fn p1_ipc_001_audio_playback_and_keep_open_eof_are_mpv_compatible() {
     panic!("quit 後も ytb-player が終了しません");
 }
 
+#[tokio::test]
+async fn p5_ipc_002_quit_without_waiting_for_response_still_shuts_down() {
+    let temp = tempfile::tempdir().unwrap();
+    let endpoint = endpoint(temp.path());
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_ytb-player"))
+            .arg("--idle=yes")
+            .arg(format!("--input-ipc-server={}", endpoint.to_string_lossy()))
+            .env("YTB_PLAYER_AUDIO", "null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("ytb-player を起動できること"),
+    );
+    {
+        let mut stream = connect_ipc(&endpoint).await;
+        send_command(&mut stream, json!({"command":["quit"],"request_id":1})).await;
+    }
+    for _ in 0..200 {
+        if let Ok(Some(_)) = child.0.try_wait() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = child.0.kill();
+    panic!("応答を読まず切断した quit で ytb-player が終了しません");
+}
+
 #[test]
 fn p1_arg_001_audio_device_help_uses_yt_browser_parser_shape() {
     let output = Command::new(env!("CARGO_BIN_EXE_ytb-player"))

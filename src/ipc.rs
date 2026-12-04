@@ -100,11 +100,69 @@ async fn run_windows_pipe_server(
     Ok(())
 }
 
+enum IpcOutbound {
+    Message(Value),
+    Shutdown,
+}
+
 async fn handle_client<S>(stream: S, session: Arc<PlayerSession>, client_id: u64)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (reader, mut writer) = tokio::io::split(stream);
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<IpcOutbound>();
+    let writer_session = Arc::clone(&session);
+    tokio::spawn(async move {
+        while let Some(value) = outbound_rx.recv().await {
+            match value {
+                IpcOutbound::Message(value) => {
+                    if write_event(&mut writer, value).await.is_err() {
+                        outbound_rx.close();
+                        let mut shutdown_requested = false;
+                        while let Some(value) = outbound_rx.recv().await {
+                            shutdown_requested |= matches!(value, IpcOutbound::Shutdown);
+                        }
+                        if shutdown_requested {
+                            writer_session.request_shutdown();
+                        }
+                        break;
+                    }
+                }
+                IpcOutbound::Shutdown => writer_session.request_shutdown(),
+            }
+        }
+    });
+    let (command_tx, mut command_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<CommandRequest, ()>>();
+    {
+        let worker_session = Arc::clone(&session);
+        let worker_outbound = outbound_tx.clone();
+        tokio::spawn(async move {
+            while let Some(request) = command_rx.recv().await {
+                let is_screenshot = request
+                    .as_ref()
+                    .ok()
+                    .and_then(|request| request.command.first())
+                    .and_then(Value::as_str)
+                    == Some("screenshot-to-file");
+                if is_screenshot {
+                    let session = Arc::clone(&worker_session);
+                    let outbound = worker_outbound.clone();
+                    tokio::task::spawn_blocking(move || {
+                        execute_client_command(session, client_id, request, outbound);
+                    });
+                } else {
+                    let session = Arc::clone(&worker_session);
+                    let outbound = worker_outbound.clone();
+                    tokio::task::spawn_blocking(move || {
+                        execute_client_command(session, client_id, request, outbound);
+                    })
+                    .await
+                    .ok();
+                }
+            }
+        });
+    }
     let mut lines = BufReader::new(reader).lines();
     let mut events = session.subscribe();
     loop {
@@ -115,29 +173,9 @@ where
                         if line.trim().is_empty() {
                             continue;
                         }
-                        let outcome = match serde_json::from_str::<CommandRequest>(&line) {
-                            Ok(request) => session.handle_command(client_id, request),
-                            Err(_) => crate::session::CommandOutcome {
-                                response: crate::protocol::CommandResponse::invalid_parameter(None),
-                                events: Vec::new(),
-                                shutdown: false,
-                            },
-                        };
-                        if write_response(&mut writer, &outcome.response).await.is_err() {
+                        let request = serde_json::from_str::<CommandRequest>(&line).map_err(|_| ());
+                        if command_tx.send(request).is_err() {
                             break;
-                        }
-                        let shutdown = outcome.shutdown;
-                        for event in outcome.events {
-                            if !event_targets_client(&event, client_id) {
-                                session.emit_events(vec![event]);
-                                continue;
-                            }
-                            if write_event(&mut writer, event_value(event)).await.is_err() {
-                                break;
-                            }
-                        }
-                        if shutdown {
-                            session.request_shutdown();
                         }
                     }
                     Ok(None) | Err(_) => break,
@@ -146,10 +184,9 @@ where
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        if !event_targets_client(&event, client_id) {
-                            continue;
-                        }
-                        if write_event(&mut writer, event_value(event)).await.is_err() {
+                        if event_targets_client(&event, client_id)
+                            && outbound_tx.send(IpcOutbound::Message(event_value(event))).is_err()
+                        {
                             break;
                         }
                     }
@@ -160,6 +197,44 @@ where
         }
     }
     session.unregister_client(client_id);
+}
+
+fn execute_client_command(
+    session: Arc<PlayerSession>,
+    client_id: u64,
+    request: Result<CommandRequest, ()>,
+    outbound: tokio::sync::mpsc::UnboundedSender<IpcOutbound>,
+) {
+    let outcome = match request {
+        Ok(request) => session.handle_command(client_id, request),
+        Err(()) => crate::session::CommandOutcome {
+            response: crate::protocol::CommandResponse::invalid_parameter(None),
+            events: Vec::new(),
+            shutdown: false,
+        },
+    };
+    let mut client_connected = !outbound
+        .send(IpcOutbound::Message(
+            serde_json::to_value(&outcome.response).expect("コマンド応答は JSON 化できる"),
+        ))
+        .is_err();
+    let shutdown = outcome.shutdown;
+    for event in outcome.events {
+        if !event_targets_client(&event, client_id) {
+            session.emit_events(vec![event]);
+            continue;
+        }
+        if client_connected
+            && outbound
+                .send(IpcOutbound::Message(event_value(event)))
+                .is_err()
+        {
+            client_connected = false;
+        }
+    }
+    if shutdown && (!client_connected || outbound.send(IpcOutbound::Shutdown).is_err()) {
+        session.request_shutdown();
+    }
 }
 
 fn event_targets_client(event: &SessionEvent, client_id: u64) -> bool {
@@ -175,19 +250,6 @@ fn event_value(event: SessionEvent) -> Value {
     match event {
         SessionEvent::Broadcast(value) | SessionEvent::Targeted { value, .. } => value,
     }
-}
-
-async fn write_response<W>(
-    writer: &mut W,
-    response: &crate::protocol::CommandResponse,
-) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut encoded = serde_json::to_vec(response)?;
-    encoded.push(b'\n');
-    writer.write_all(&encoded).await?;
-    writer.flush().await
 }
 
 async fn write_event<W>(writer: &mut W, event: Value) -> std::io::Result<()>
