@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::{decode_audio_file, StreamingAudioDecodeHandle};
@@ -146,6 +146,7 @@ pub struct PlayerSession {
     screenshot_operation: Mutex<()>,
     offscreen_renderer: Mutex<Option<GpuYuvRenderer>>,
     input_worker_started: AtomicBool,
+    state_notify: Arc<Notify>,
     next_client_id: AtomicU64,
     ytdl_options: YtdlOptions,
 }
@@ -183,6 +184,12 @@ impl PlayerSession {
         } else {
             1.0
         };
+        let state_notify = Arc::new(Notify::new());
+        let window_link = Arc::new(WindowPlaybackLink::new());
+        window_link.set_session_notify(Some({
+            let state_notify = Arc::clone(&state_notify);
+            Arc::new(move || state_notify.notify_one())
+        }));
         Arc::new(Self {
             core: Mutex::new(SessionCore {
                 observers: HashMap::new(),
@@ -224,11 +231,12 @@ impl PlayerSession {
             shutdown_tx,
             sink,
             keep_open,
-            window_link: Arc::new(WindowPlaybackLink::new()),
+            window_link,
             playback_operation: Mutex::new(()),
             screenshot_operation: Mutex::new(()),
             offscreen_renderer: Mutex::new(None),
             input_worker_started: AtomicBool::new(false),
+            state_notify,
             next_client_id: AtomicU64::new(1),
             ytdl_options,
         })
@@ -251,6 +259,16 @@ impl PlayerSession {
         }
         self.window_link
             .set_hdr_options(tone_mapping, hdr_compute_peak);
+        if let Some(video) = self
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .video
+            .as_ref()
+        {
+            video.shared().set_hdr_compute_peak(hdr_compute_peak);
+        }
+        self.notify_state_change();
     }
 
     /// 起動引数で与えられた hwdec 方針を保持する。
@@ -259,8 +277,7 @@ impl PlayerSession {
     }
 
     /// mpv 互換の demuxer/cache 上限とホイール音量刻みを保持する。
-    /// 現在の decode 経路は mpv 相当の demuxer cache を持たないため、
-    /// ここでは起動互換と後続実装へ渡す設定値の保持だけを行う。
+    /// demuxer-max-back-bytes は逆コマ送りフレームキャッシュの保持上限へ使う。
     pub fn configure_cache_options(
         &self,
         demuxer_max_bytes: Option<u64>,
@@ -271,6 +288,8 @@ impl PlayerSession {
         core.demuxer_max_bytes = demuxer_max_bytes;
         core.demuxer_max_back_bytes = demuxer_max_back_bytes;
         core.wheel_volume_delta = wheel_volume_delta.clamp(1.0, 20.0);
+        drop(core);
+        self.notify_state_change();
     }
 
     pub fn cache_options(&self) -> (Option<u64>, Option<u64>, f64) {
@@ -353,18 +372,29 @@ impl PlayerSession {
         }
     }
 
+    pub(crate) fn notify_state_change(&self) {
+        self.state_notify.notify_one();
+    }
+
+    fn position_notifier_active(&self) -> bool {
+        let core = self.core.lock().expect("session core poisoned");
+        position_notifier_active(core.pause, core.playback.is_some() || core.video.is_some())
+    }
+
     pub fn start_position_notifier(self: &Arc<Self>) {
         self.start_window_input_worker();
         let session = Arc::clone(self);
+        let notify = Arc::clone(&self.state_notify);
         let mut shutdown = self.shutdown_receiver();
         tokio::spawn(async move {
             let mut position_task = None;
             loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let active = session.position_notifier_active();
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        // current_thread ランタイムでは decoder join やループシークが
-                        // イベントループを止めないよう、位置監視だけ blocking pool へ逃がす。
-                        // 前回が残っている間は追加せず、長時間停止時のタスク滞留も防ぐ。
+                    _ = tokio::time::sleep(Duration::from_millis(100)), if active => {
                         if position_task
                             .as_ref()
                             .is_none_or(tokio::task::JoinHandle::is_finished)
@@ -375,6 +405,19 @@ impl PlayerSession {
                             }));
                         }
                         session.emit_window_notifications();
+                    }
+                    _ = notified.as_mut() => {
+                        session.emit_window_notifications();
+                        if session.position_notifier_active()
+                            && position_task
+                                .as_ref()
+                                .is_none_or(tokio::task::JoinHandle::is_finished)
+                        {
+                            let position_session = Arc::clone(&session);
+                            position_task = Some(tokio::task::spawn_blocking(move || {
+                                position_session.emit_time_position_if_changed();
+                            }));
+                        }
                     }
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
@@ -582,6 +625,13 @@ impl PlayerSession {
         (options, core.ytdl_format.clone())
     }
 
+    fn current_hdr_compute_peak(&self) -> bool {
+        self.core
+            .lock()
+            .expect("session core poisoned")
+            .hdr_compute_peak
+    }
+
     fn spawn_load(self: &Arc<Self>, generation: u64, url: String, start: f64, resume_paused: bool) {
         let _operation = self
             .playback_operation
@@ -590,7 +640,15 @@ impl PlayerSession {
         let session = Arc::clone(self);
         let spec = self.sink.spec();
         let (ytdl_options, format_expression) = self.current_ytdl_options();
-        let hwdec = self.core.lock().expect("session core poisoned").hwdec;
+        let (hwdec, cache_capacity_bytes) = {
+            let core = self.core.lock().expect("session core poisoned");
+            (
+                core.hwdec,
+                core.demuxer_max_back_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES),
+            )
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut core = self.core.lock().expect("session core poisoned");
@@ -608,6 +666,7 @@ impl PlayerSession {
                 &format_expression,
                 Some(cancel),
                 hwdec,
+                cache_capacity_bytes,
             );
             match result {
                 Ok(media) => {
@@ -740,7 +799,7 @@ impl PlayerSession {
             core.fallback_started = Instant::now();
         }
         self.window_link.set_playback(
-            video_shared,
+            video_shared.clone(),
             playback.clone(),
             start,
             media.duration,
@@ -753,6 +812,10 @@ impl PlayerSession {
         if (initial_speed - 1.0).abs() > f64::EPSILON {
             self.window_link.set_speed(initial_speed);
         }
+        if let Some(video) = video_shared.as_ref() {
+            video.set_hdr_compute_peak(self.current_hdr_compute_peak());
+        }
+        self.notify_state_change();
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
             "duration",
@@ -946,6 +1009,7 @@ impl PlayerSession {
         }
         events.push(SessionEvent::Broadcast(end_file_event("eof")));
         self.emit_events(events);
+        self.notify_state_change();
     }
 
     fn is_current_generation(&self, generation: u64) -> bool {
@@ -1393,6 +1457,7 @@ impl PlayerSession {
         let mut events = Vec::new();
         events.extend(self.observer_events("eof-reached", Value::Bool(false)));
         events.extend(self.observer_events("time-pos", serde_json::json!(target)));
+        self.notify_state_change();
         CommandOutcome {
             response: CommandResponse::success(None, request_id),
             events,
@@ -1494,6 +1559,15 @@ impl PlayerSession {
                     };
                     self.window_link
                         .set_hdr_options(tone_mapping, hdr_compute_peak);
+                    if let Some(video) = self
+                        .core
+                        .lock()
+                        .expect("session core poisoned")
+                        .video
+                        .as_ref()
+                    {
+                        video.shared().set_hdr_compute_peak(hdr_compute_peak);
+                    }
                 }),
             "hdr-compute-peak" => value.as_bool().map(|hdr_compute_peak| {
                 let tone_mapping = {
@@ -1503,6 +1577,15 @@ impl PlayerSession {
                 };
                 self.window_link
                     .set_hdr_options(tone_mapping, hdr_compute_peak);
+                if let Some(video) = self
+                    .core
+                    .lock()
+                    .expect("session core poisoned")
+                    .video
+                    .as_ref()
+                {
+                    video.shared().set_hdr_compute_peak(hdr_compute_peak);
+                }
             }),
             "hwdec" => value.as_str().and_then(HwDecodeMode::parse).map(|hwdec| {
                 self.core.lock().expect("session core poisoned").hwdec = hwdec;
@@ -1517,6 +1600,8 @@ impl PlayerSession {
             };
         }
         // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
+        self.notify_state_change();
+        self.window_link.wake();
         let notify_value = self.property_value(property).unwrap_or(value);
         let mut events = self.observer_events(property, notify_value);
         if property == "sid" {
@@ -1612,7 +1697,7 @@ impl PlayerSession {
                 metadata: video.shared().color_metadata(),
                 tone_mapping,
                 hdr_compute_peak,
-                measured_peak_nits: frame.measured_peak_nits,
+                measured_peak_nits: frame.measured_peak_nits(),
                 surface_output: None,
                 sdr_output_is_srgb: false,
             };
@@ -1781,6 +1866,7 @@ impl PlayerSession {
         if let Some(frame) = cache_hit {
             video.shared().present_step_frame(frame);
         }
+        self.notify_state_change();
         CommandOutcome {
             response: seek_outcome.response,
             events,
@@ -2071,6 +2157,10 @@ fn video_eof_reached(core: &SessionCore) -> bool {
     }
 }
 
+fn position_notifier_active(paused: bool, loaded: bool) -> bool {
+    !paused && loaded
+}
+
 fn fallback_position(core: &SessionCore) -> f64 {
     let elapsed = if core.pause {
         0.0
@@ -2089,6 +2179,7 @@ fn load_media_file(
     output_spec: crate::model::AudioSpec,
     start: f64,
     hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let (has_audio, has_video) = probe_stream_types(path)?;
     if !has_audio && !has_video {
@@ -2108,11 +2199,15 @@ fn load_media_file(
         None
     };
     let video = if has_video {
-        Some(Arc::new(VideoPlaybackHandle::start_input(
-            crate::model::MediaInput::local(path),
-            start,
-            hwdec,
-        )?))
+        Some(Arc::new(
+            VideoPlaybackHandle::start_input_with_cancel_and_cache_capacity(
+                crate::model::MediaInput::local(path),
+                start,
+                None,
+                hwdec,
+                cache_capacity_bytes,
+            )?,
+        ))
     } else {
         None
     };
@@ -2153,13 +2248,20 @@ fn load_media_target_with_diagnostics(
     format_expression: &str,
     cancel: Option<Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
 ) {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
         return (
-            load_media_file(Path::new(url), output_spec, start, hwdec),
+            load_media_file(
+                Path::new(url),
+                output_spec,
+                start,
+                hwdec,
+                cache_capacity_bytes,
+            ),
             Vec::new(),
         );
     }
@@ -2176,6 +2278,7 @@ fn load_media_target_with_diagnostics(
         &resolver,
         cancel.as_ref(),
         hwdec,
+        cache_capacity_bytes,
     );
     (result, resolver.take_diagnostics())
 }
@@ -2190,6 +2293,7 @@ fn load_media_target_with_resolver(
     resolver: &dyn StreamResolver,
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
@@ -2200,6 +2304,7 @@ fn load_media_target_with_resolver(
         resolver,
         cancel,
         hwdec,
+        cache_capacity_bytes,
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -2213,6 +2318,7 @@ fn load_media_target_with_resolver(
                 resolver,
                 cancel,
                 hwdec,
+                cache_capacity_bytes,
             )
         }
         result => result,
@@ -2229,6 +2335,7 @@ fn load_resolved_media_once(
     resolver: &dyn StreamResolver,
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -2236,7 +2343,15 @@ fn load_resolved_media_once(
             "loadfile がキャンセルされました".to_string(),
         ));
     }
-    load_stream_manifest(&manifest, output_spec, start, ytdl_options, cancel, hwdec)
+    load_stream_manifest(
+        &manifest,
+        output_spec,
+        start,
+        ytdl_options,
+        cancel,
+        hwdec,
+        cache_capacity_bytes,
+    )
 }
 
 fn should_resolve_with_ytdl(url: &str, enabled: bool) -> bool {
@@ -2288,6 +2403,7 @@ fn load_stream_manifest(
     ytdl_options: &YtdlOptions,
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
+    cache_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !manifest.has_media() {
         return Err(crate::error::YtbError::InvalidInput(
@@ -2298,11 +2414,12 @@ fn load_stream_manifest(
         .video
         .as_ref()
         .map(|source| {
-            VideoPlaybackHandle::start_input_with_cancel(
+            VideoPlaybackHandle::start_input_with_cancel_and_cache_capacity(
                 source.to_media_input(&ytdl_options.lavf_options),
                 start,
                 cancel.cloned(),
                 hwdec,
+                cache_capacity_bytes,
             )
             .map(Arc::new)
         })
@@ -3167,6 +3284,7 @@ mod tests {
             &resolver,
             None,
             HwDecodeMode::No,
+            crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
         )
         .unwrap();
         assert_eq!(resolver.calls.load(Ordering::Acquire), 2);
@@ -3194,6 +3312,7 @@ mod tests {
             &resolver,
             None,
             HwDecodeMode::No,
+            crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
         )
         .is_err());
         assert_eq!(resolver.calls.load(Ordering::Acquire), 1);
@@ -3397,5 +3516,24 @@ mod tests {
             .expect("session core poisoned")
             .playback
             .is_some());
+    }
+
+    #[test]
+    fn p9d_notify_001_position_notifier_is_inactive_when_paused_or_unloaded() {
+        assert!(!position_notifier_active(true, true));
+        assert!(!position_notifier_active(false, false));
+        assert!(position_notifier_active(false, true));
+    }
+
+    #[tokio::test]
+    async fn p9d_notify_002_notify_enable_prevents_lost_wakeup() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_millis(50), notified.as_mut())
+            .await
+            .expect("事前通知を Lost Wakeup 無しで受け取れること");
     }
 }

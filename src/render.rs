@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::mpsc;
@@ -22,6 +23,10 @@ struct ColorParams {
     target_peak_nits: f32,
     range_full: u32,
     bit_depth: u32,
+    sample_scale: f32,
+    plane_layout: u32,
+    padding0: u32,
+    padding1: u32,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -287,9 +292,17 @@ fn decode_yuv(y: f32, u: f32, v: f32) -> vec3<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let y = textureSample(y_tex, plane_sampler, input.uv).r;
-    let u = textureSample(u_tex, plane_sampler, input.uv).r;
-    let v = textureSample(v_tex, plane_sampler, input.uv).r;
+    let y = textureSample(y_tex, plane_sampler, input.uv).r * color_params.sample_scale;
+    var u = 0.0;
+    var v = 0.0;
+    if color_params.plane_layout == 1u {
+        let uv = textureSample(u_tex, plane_sampler, input.uv).rg * color_params.sample_scale;
+        u = uv.x;
+        v = uv.y;
+    } else {
+        u = textureSample(u_tex, plane_sampler, input.uv).r * color_params.sample_scale;
+        v = textureSample(v_tex, plane_sampler, input.uv).r * color_params.sample_scale;
+    }
     let encoded_rgb = decode_yuv(y, u, v);
 
     if color_params.transfer_kind == 0u {
@@ -456,8 +469,13 @@ impl RenderColorOptions {
             .unwrap_or(1000.0)
     }
 
-    fn uniform_bytes(&self, bit_depth: u8) -> [u8; 32] {
-        let mut out = [0_u8; 32];
+    fn uniform_bytes(
+        &self,
+        bit_depth: u8,
+        sample_scale: f32,
+        plane_layout: crate::model::Yuv420PlaneLayout,
+    ) -> [u8; 48] {
+        let mut out = [0_u8; 48];
         for (offset, value) in [
             self.metadata.matrix_kind(),
             self.metadata.transfer_kind(),
@@ -478,8 +496,34 @@ impl RenderColorOptions {
             &(u32::from(self.metadata.range == crate::hdr::VideoColorRange::Full)).to_ne_bytes(),
         );
         out[28..32].copy_from_slice(&(u32::from(bit_depth)).to_ne_bytes());
+        out[32..36].copy_from_slice(&sample_scale.to_ne_bytes());
+        out[36..40].copy_from_slice(
+            &match plane_layout {
+                crate::model::Yuv420PlaneLayout::Planar3 => 0_u32,
+                crate::model::Yuv420PlaneLayout::SemiPlanar2 => 1_u32,
+            }
+            .to_ne_bytes(),
+        );
         out
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PlaneResourceKey {
+    width: u32,
+    height: u32,
+    texture_format: wgpu::TextureFormat,
+    plane_layout: crate::model::Yuv420PlaneLayout,
+}
+
+struct PlaneResources {
+    y_texture: wgpu::Texture,
+    u_texture: wgpu::Texture,
+    v_texture: wgpu::Texture,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    uploaded_frame_id: Option<u64>,
+    texture_uploads: u64,
 }
 
 /// wgpu device/queue を再利用する YUV420P 描画器。
@@ -491,6 +535,7 @@ pub struct GpuYuvRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
 
 impl GpuYuvRenderer {
@@ -600,6 +645,7 @@ impl GpuYuvRenderer {
             bind_group_layout,
             sampler,
             pipelines: Mutex::new(HashMap::new()),
+            plane_resources: Mutex::new(HashMap::new()),
         })
     }
 
@@ -677,7 +723,7 @@ impl GpuYuvRenderer {
             view_formats: &[],
         });
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let (planes, _uniform_buffer, bind_group) = self.frame_resources(frame, options)?;
+        let bind_group = self.frame_resources(frame, options)?;
         let pipeline = self.pipeline_for_format(format)?;
         let mut encoder = self
             .device
@@ -727,7 +773,6 @@ impl GpuYuvRenderer {
         );
         self.queue.submit([encoder.finish()]);
         drop(bind_group);
-        drop(planes);
 
         let slice = output_buffer.slice(..);
         let (sender, receiver) = mpsc::channel();
@@ -804,29 +849,25 @@ impl GpuYuvRenderer {
         let view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let result = self.frame_resources(frame, options).and_then(
-            |(planes, uniform_buffer, bind_group)| {
-                let pipeline = self.pipeline_for_format(config.format)?;
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("yuv420-surface-encoder"),
-                        });
-                encode_draw(
-                    &mut encoder,
-                    &view,
-                    &pipeline,
-                    &bind_group,
-                    "yuv420-surface-pass",
-                    aspect_viewport(config.width, config.height, frame.display_aspect_ratio()),
-                );
-                self.queue.submit([encoder.finish()]);
-                drop(bind_group);
-                drop(uniform_buffer);
-                drop(planes);
-                Ok(())
-            },
-        );
+        let result = self.frame_resources(frame, options).and_then(|bind_group| {
+            let pipeline = self.pipeline_for_format(config.format)?;
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("yuv420-surface-encoder"),
+                });
+            encode_draw(
+                &mut encoder,
+                &view,
+                &pipeline,
+                &bind_group,
+                "yuv420-surface-pass",
+                aspect_viewport(config.width, config.height, frame.display_aspect_ratio()),
+            );
+            self.queue.submit([encoder.finish()]);
+            drop(bind_group);
+            Ok(())
+        });
         match result {
             Ok(()) => {
                 self.queue.present(surface_texture);
@@ -883,11 +924,12 @@ impl GpuYuvRenderer {
         SurfaceDrawResult::Presented
     }
 
+    #[allow(clippy::map_entry)]
     fn frame_resources(
         &self,
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
-    ) -> Result<([wgpu::Texture; 3], wgpu::Buffer, wgpu::BindGroup), YtbError> {
+    ) -> Result<wgpu::BindGroup, YtbError> {
         let chroma_width = frame.chroma_width();
         let chroma_height = frame.chroma_height();
         let supports_16bit = self
@@ -895,102 +937,171 @@ impl GpuYuvRenderer {
             .features()
             .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         let use_16bit = frame.bit_depth > 8 && supports_16bit;
-        let downgraded_planes = if frame.bit_depth > 8 && !supports_16bit {
-            Some((
-                high_bit_plane_to8(&frame.y),
-                high_bit_plane_to8(&frame.u),
-                high_bit_plane_to8(&frame.v),
-            ))
+        let (y_format, uv_format) = if use_16bit {
+            (
+                wgpu::TextureFormat::R16Unorm,
+                match frame.plane_layout {
+                    crate::model::Yuv420PlaneLayout::Planar3 => wgpu::TextureFormat::R16Unorm,
+                    crate::model::Yuv420PlaneLayout::SemiPlanar2 => wgpu::TextureFormat::Rg16Unorm,
+                },
+            )
         } else {
-            None
+            (
+                wgpu::TextureFormat::R8Unorm,
+                match frame.plane_layout {
+                    crate::model::Yuv420PlaneLayout::Planar3 => wgpu::TextureFormat::R8Unorm,
+                    crate::model::Yuv420PlaneLayout::SemiPlanar2 => wgpu::TextureFormat::Rg8Unorm,
+                },
+            )
         };
-        let (y_plane, u_plane, v_plane) = if let Some((y, u, v)) = downgraded_planes.as_ref() {
-            (y.as_slice(), u.as_slice(), v.as_slice())
-        } else {
-            (frame.y.as_slice(), frame.u.as_slice(), frame.v.as_slice())
+        let key = PlaneResourceKey {
+            width: frame.width,
+            height: frame.height,
+            texture_format: y_format,
+            plane_layout: frame.plane_layout,
         };
-        let plane_format = if use_16bit {
-            wgpu::TextureFormat::R16Unorm
-        } else {
-            wgpu::TextureFormat::R8Unorm
-        };
-        let bytes_per_sample = if use_16bit { 2 } else { 1 };
-        let y_texture =
-            create_plane_texture(&self.device, "y", frame.width, frame.height, plane_format);
-        let u_texture =
-            create_plane_texture(&self.device, "u", chroma_width, chroma_height, plane_format);
-        let v_texture =
-            create_plane_texture(&self.device, "v", chroma_width, chroma_height, plane_format);
-        write_plane(
-            &self.queue,
-            &y_texture,
-            y_plane,
-            frame.width,
-            frame.height,
-            bytes_per_sample,
-        );
-        write_plane(
-            &self.queue,
-            &u_texture,
-            u_plane,
-            chroma_width,
-            chroma_height,
-            bytes_per_sample,
-        );
-        write_plane(
-            &self.queue,
-            &v_texture,
-            v_plane,
-            chroma_width,
-            chroma_height,
-            bytes_per_sample,
-        );
+        let mut caches = self
+            .plane_resources
+            .lock()
+            .expect("plane resource cache poisoned");
+        if !caches.contains_key(&key) {
+            let y_texture =
+                create_plane_texture(&self.device, "y", frame.width, frame.height, y_format);
+            let u_texture =
+                create_plane_texture(&self.device, "u", chroma_width, chroma_height, uv_format);
+            let v_texture =
+                create_plane_texture(&self.device, "v", chroma_width, chroma_height, uv_format);
+            let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("color-conversion-uniform"),
+                size: 48,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let v_view = if frame.plane_layout == crate::model::Yuv420PlaneLayout::SemiPlanar2 {
+                u_texture.create_view(&wgpu::TextureViewDescriptor::default())
+            } else {
+                v_texture.create_view(&wgpu::TextureViewDescriptor::default())
+            };
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("yuv420-bind-group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&u_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&v_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            caches.insert(
+                key,
+                PlaneResources {
+                    y_texture,
+                    u_texture,
+                    v_texture,
+                    uniform_buffer,
+                    bind_group,
+                    uploaded_frame_id: None,
+                    texture_uploads: 0,
+                },
+            );
+        }
+        let resources = caches
+            .get_mut(&key)
+            .expect("plane resources は直前に初期化されていること");
         let effective_bit_depth = if use_16bit { frame.bit_depth } else { 8 };
-        let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("color-conversion-uniform"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let sample_scale = if use_16bit { frame.sample_scale() } else { 1.0 };
         self.queue.write_buffer(
-            &uniform_buffer,
+            &resources.uniform_buffer,
             0,
-            &options.uniform_bytes(effective_bit_depth),
+            &options.uniform_bytes(effective_bit_depth, sample_scale, frame.plane_layout),
         );
-        let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let v_view = v_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuv420-bind-group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&u_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&v_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        Ok((
-            [y_texture, u_texture, v_texture],
-            uniform_buffer,
-            bind_group,
-        ))
+        let should_upload = if frame.frame_id == 0 {
+            true
+        } else {
+            resources.uploaded_frame_id != Some(frame.frame_id)
+        };
+        if should_upload {
+            let bytes_per_sample = if use_16bit { 2 } else { 1 };
+            write_plane(
+                &self.queue,
+                &resources.y_texture,
+                &plane_bytes_for_upload(
+                    &frame.y,
+                    frame.bit_depth,
+                    frame.high_bit_upper_aligned,
+                    use_16bit,
+                ),
+                frame.width,
+                frame.height,
+                bytes_per_sample,
+            );
+            match frame.plane_layout {
+                crate::model::Yuv420PlaneLayout::Planar3 => {
+                    write_plane(
+                        &self.queue,
+                        &resources.u_texture,
+                        &plane_bytes_for_upload(
+                            &frame.u,
+                            frame.bit_depth,
+                            frame.high_bit_upper_aligned,
+                            use_16bit,
+                        ),
+                        chroma_width,
+                        chroma_height,
+                        bytes_per_sample,
+                    );
+                    write_plane(
+                        &self.queue,
+                        &resources.v_texture,
+                        &plane_bytes_for_upload(
+                            &frame.v,
+                            frame.bit_depth,
+                            frame.high_bit_upper_aligned,
+                            use_16bit,
+                        ),
+                        chroma_width,
+                        chroma_height,
+                        bytes_per_sample,
+                    );
+                }
+                crate::model::Yuv420PlaneLayout::SemiPlanar2 => {
+                    write_plane(
+                        &self.queue,
+                        &resources.u_texture,
+                        &plane_bytes_for_upload(
+                            &frame.uv,
+                            frame.bit_depth,
+                            frame.high_bit_upper_aligned,
+                            use_16bit,
+                        ),
+                        chroma_width,
+                        chroma_height,
+                        bytes_per_sample * 2,
+                    );
+                }
+            }
+            resources.uploaded_frame_id = (frame.frame_id != 0).then_some(frame.frame_id);
+            resources.texture_uploads += 1;
+        }
+        Ok(resources.bind_group.clone())
     }
 
     fn pipeline_for_format(
@@ -1125,13 +1236,32 @@ fn encode_draw(
     pass.draw(0..3, 0..1);
 }
 
-fn high_bit_plane_to8(plane: &[u8]) -> Vec<u8> {
-    // 16bit 左詰め平面の上位バイトが 8bit 表示用の先頭 8bit に相当する。
+fn plane_bytes_for_upload<'a>(
+    plane: &'a [u8],
+    bit_depth: u8,
+    upper_aligned: bool,
+    use_16bit: bool,
+) -> Cow<'a, [u8]> {
+    if bit_depth > 8 && !use_16bit {
+        Cow::Owned(high_bit_plane_to8(plane, bit_depth, upper_aligned))
+    } else {
+        Cow::Borrowed(plane)
+    }
+}
+
+fn high_bit_plane_to8(plane: &[u8], bit_depth: u8, upper_aligned: bool) -> Vec<u8> {
+    let bit_depth = bit_depth.clamp(9, 16);
+    let max_code = u32::from((1_u16 << bit_depth) - 1);
+    let shift = 16 - bit_depth;
     plane
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|bytes| bytes[1])
+        .map(|bytes| {
+            let raw = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+            let code = if upper_aligned { raw >> shift } else { raw };
+            ((code * 255 + max_code / 2) / max_code) as u8
+        })
         .collect()
 }
 
@@ -1247,30 +1377,27 @@ mod tests {
 
     #[test]
     fn rejects_zero_dimension_frame_before_creating_texture() {
-        let frame = Yuv420Frame {
-            width: 0,
-            height: 0,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![],
-            u: vec![],
-            v: vec![],
-        };
+        let frame = Yuv420Frame::new_planar(0, 0, 8, 1, 1, false, vec![], vec![], vec![]);
         assert!(render_yuv420_offscreen(&frame).is_err());
     }
 
     #[test]
     fn p8_hw_010_gpu_uniform_carries_effective_bit_depth() {
         let options = RenderColorOptions::default();
-        assert_eq!(options.uniform_bytes(10)[28..32], 10_u32.to_ne_bytes());
-        assert_eq!(options.uniform_bytes(8)[28..32], 8_u32.to_ne_bytes());
+        assert_eq!(
+            options.uniform_bytes(10, 1.0, crate::model::Yuv420PlaneLayout::Planar3)[28..32],
+            10_u32.to_ne_bytes()
+        );
+        assert_eq!(
+            options.uniform_bytes(8, 1.0, crate::model::Yuv420PlaneLayout::Planar3)[28..32],
+            8_u32.to_ne_bytes()
+        );
     }
 
     #[test]
     fn p8_hw_008_high_bit_plane_fallback_uses_upper_byte() {
         let input = [0x00, 0x40, 0xc0, 0xff, 0x40, 0x30];
-        assert_eq!(high_bit_plane_to8(&input), vec![0x40, 0xff, 0x30]);
+        assert_eq!(high_bit_plane_to8(&input, 10, true), vec![0x40, 0xff, 0x30]);
     }
 
     #[test]
@@ -1279,16 +1406,17 @@ mod tests {
         let width = 4;
         let height = 4;
         // BT.601 limited range の純赤に近い YUV 値。
-        let frame = Yuv420Frame {
+        let frame = Yuv420Frame::new_planar(
             width,
             height,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![81; (width * height) as usize],
-            u: vec![90; ((width / 2) * (height / 2)) as usize],
-            v: vec![240; ((width / 2) * (height / 2)) as usize],
-        };
+            8,
+            1,
+            1,
+            false,
+            vec![81; (width * height) as usize],
+            vec![90; ((width / 2) * (height / 2)) as usize],
+            vec![240; ((width / 2) * (height / 2)) as usize],
+        );
         let rgba = render_yuv420_offscreen(&frame).unwrap();
         let center = rgba.pixel(2, 2);
         assert!(center[0] > 180, "red channel: {center:?}");
@@ -1297,16 +1425,7 @@ mod tests {
     }
 
     fn gray_bt601_frame(y_value: u8) -> Yuv420Frame {
-        Yuv420Frame {
-            width: 2,
-            height: 2,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![y_value; 4],
-            u: vec![128],
-            v: vec![128],
-        }
+        Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![y_value; 4], vec![128], vec![128])
     }
 
     #[test]
@@ -1407,16 +1526,17 @@ mod tests {
         let renderer = GpuYuvRenderer::new_headless().unwrap();
         let width = 90;
         let height = 160;
-        let frame = Yuv420Frame {
+        let frame = Yuv420Frame::new_planar(
             width,
             height,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![235; (width * height) as usize],
-            u: vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
-            v: vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
-        };
+            8,
+            1,
+            1,
+            false,
+            vec![235; (width * height) as usize],
+            vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
+            vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
+        );
         let dar = frame.display_aspect_ratio();
         let viewport = aspect_viewport(160, 90, dar);
         let (_, _, pixels) = renderer
@@ -1461,16 +1581,7 @@ mod tests {
     }
 
     fn neutral_hdr_frame(y_value: u8) -> Yuv420Frame {
-        Yuv420Frame {
-            width: 2,
-            height: 2,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![y_value; 4],
-            u: vec![128],
-            v: vec![128],
-        }
+        Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![y_value; 4], vec![128], vec![128])
     }
 
     fn extended_srgb_options(measured_peak_nits: f64) -> RenderColorOptions {
@@ -1552,5 +1663,69 @@ mod tests {
             ..RenderColorOptions::default()
         };
         assert_eq!(computed.source_peak_nits(), 50.0);
+    }
+
+    #[test]
+    fn p9d_gpu_001_semiplanar_and_planar_frames_render_same_color() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let planar =
+            Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90], vec![240]);
+        let semi_planar =
+            Yuv420Frame::new_semi_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90, 240]);
+        let options = RenderColorOptions::default();
+        let planar_render = renderer
+            .render_offscreen_with_options(&planar, &options)
+            .unwrap();
+        let semi_render = renderer
+            .render_offscreen_with_options(&semi_planar, &options)
+            .unwrap();
+        assert_eq!(planar_render.pixels, semi_render.pixels);
+    }
+
+    #[test]
+    fn p9d_gpu_002_p010_semiplanar_matches_10bit_planar_conversion() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let y = 0x3c00_u16.to_le_bytes().repeat(4);
+        let u = 0x2000_u16.to_le_bytes().to_vec();
+        let v = 0x3c00_u16.to_le_bytes().to_vec();
+        let planar = Yuv420Frame::new_planar(2, 2, 10, 1, 1, true, y.clone(), u.clone(), v.clone());
+        let semi_planar = Yuv420Frame::new_semi_planar(2, 2, 10, 1, 1, true, y, [u, v].concat());
+        let options = RenderColorOptions::default();
+        let planar_render = renderer
+            .render_offscreen_with_options(&planar, &options)
+            .unwrap();
+        let semi_render = renderer
+            .render_offscreen_with_options(&semi_planar, &options)
+            .unwrap();
+        assert_eq!(planar_render.pixels, semi_render.pixels);
+    }
+
+    #[test]
+    fn p9d_gpu_003_same_frame_id_skips_duplicate_texture_upload() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let frame = neutral_hdr_frame(128);
+        let options = RenderColorOptions::default();
+        renderer
+            .render_offscreen_with_options(&frame, &options)
+            .unwrap();
+        renderer
+            .render_offscreen_with_options(&frame.clone(), &options)
+            .unwrap();
+        let cache = renderer
+            .plane_resources
+            .lock()
+            .expect("plane resource cache poisoned");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache
+                .values()
+                .map(|entry| entry.texture_uploads)
+                .sum::<u64>(),
+            1,
+            "同一 frame_id の 2 回目描画ではテクスチャ転送をしないこと"
+        );
     }
 }

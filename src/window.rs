@@ -145,6 +145,7 @@ pub enum WindowInputEvent {
 }
 
 type WindowInputNotify = Arc<dyn Fn() + Send + Sync>;
+type WindowWakeNotify = Arc<dyn Fn() + Send + Sync>;
 
 const WINDOW_INPUT_QUEUE_CAPACITY: usize = 64;
 
@@ -167,6 +168,8 @@ pub struct WindowPlaybackLink {
     hdr_compute_peak: AtomicBool,
     input_events: Mutex<VecDeque<WindowInputEvent>>,
     input_notify: Mutex<Option<WindowInputNotify>>,
+    wake_notify: Mutex<Option<WindowWakeNotify>>,
+    session_notify: Mutex<Option<WindowWakeNotify>>,
 }
 
 impl WindowPlaybackLink {
@@ -187,6 +190,8 @@ impl WindowPlaybackLink {
             hdr_compute_peak: AtomicBool::new(false),
             input_events: Mutex::new(VecDeque::new()),
             input_notify: Mutex::new(None),
+            wake_notify: Mutex::new(None),
+            session_notify: Mutex::new(None),
         }
     }
 
@@ -194,6 +199,7 @@ impl WindowPlaybackLink {
         *self.tone_mapping.lock().expect("tone mapping poisoned") = tone_mapping;
         self.hdr_compute_peak
             .store(hdr_compute_peak, Ordering::Release);
+        self.notify_wake();
     }
 
     pub fn hdr_options(&self) -> (ToneMapping, bool) {
@@ -209,6 +215,52 @@ impl WindowPlaybackLink {
             .input_notify
             .lock()
             .expect("window input notify poisoned") = callback;
+    }
+
+    /// イベントループを即時起床させるコールバックを登録する。
+    pub fn set_wake_notify(&self, callback: Option<WindowWakeNotify>) {
+        *self
+            .wake_notify
+            .lock()
+            .expect("window wake notify poisoned") = callback;
+    }
+
+    pub fn set_session_notify(&self, callback: Option<WindowWakeNotify>) {
+        *self
+            .session_notify
+            .lock()
+            .expect("window session notify poisoned") = callback;
+    }
+
+    pub fn wake(&self) {
+        self.notify_wake();
+    }
+
+    fn notify_wake(&self) {
+        for callback in [
+            self.wake_notify
+                .lock()
+                .expect("window wake notify poisoned")
+                .clone(),
+            self.session_notify
+                .lock()
+                .expect("window session notify poisoned")
+                .clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            callback();
+        }
+    }
+
+    fn playback_paused(&self) -> bool {
+        self.state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .map(|(_, _, paused, _, _)| paused)
+            .unwrap_or(true)
     }
 
     pub(crate) fn push_input_event(&self, event: WindowInputEvent) {
@@ -254,7 +306,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_playback(
-        &self,
+        self: &Arc<Self>,
         video: Option<Arc<VideoPlaybackShared>>,
         audio: Option<Arc<PlaybackShared>>,
         start_seconds: f64,
@@ -269,6 +321,16 @@ impl WindowPlaybackLink {
         state.video = video;
         state.audio = audio;
         state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
+        drop(state);
+        if let Some(video) = self.playback().0 {
+            let weak = Arc::downgrade(self);
+            video.set_frame_arrival_notify(Some(Arc::new(move || {
+                if let Some(link) = weak.upgrade() {
+                    link.notify_wake();
+                }
+            })));
+        }
+        self.notify_wake();
     }
 
     pub fn notify_seek(&self, seconds: f64, generation: u64) {
@@ -280,6 +342,7 @@ impl WindowPlaybackLink {
             *instant = Instant::now();
             *base = clamp_media_seconds(seconds, *duration);
         }
+        self.notify_wake();
     }
 
     /// 倍速をフォールバッククロックへ反映する。位置の連続性を保つため基準を畳み込む。
@@ -300,6 +363,7 @@ impl WindowPlaybackLink {
             }
             *current = speed;
         }
+        self.notify_wake();
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -323,6 +387,7 @@ impl WindowPlaybackLink {
             }
             *current = paused;
         }
+        self.notify_wake();
     }
 
     pub fn fallback_seconds(&self) -> f64 {
@@ -358,11 +423,14 @@ impl WindowPlaybackLink {
         state.video = None;
         state.audio = None;
         state.fallback_clock = None;
+        drop(state);
+        self.notify_wake();
     }
 
     pub fn configure_window_control(&self, state: WindowControlState) {
         *self.window_control.lock().expect("window control poisoned") = state;
         self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+        self.notify_wake();
     }
 
     pub fn window_control_revision(&self) -> u64 {
@@ -371,6 +439,7 @@ impl WindowPlaybackLink {
 
     fn bump_window_control_revision(&self) {
         self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+        self.notify_wake();
     }
 
     fn remove_pending_window_notification_locked(
@@ -490,6 +559,7 @@ impl WindowPlaybackLink {
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.notify_wake();
         self.input_notify
             .lock()
             .expect("window input notify poisoned")
@@ -982,7 +1052,7 @@ impl PlayerWindowApp {
             metadata,
             tone_mapping,
             hdr_compute_peak,
-            measured_peak_nits: frame.measured_peak_nits,
+            measured_peak_nits: frame.measured_peak_nits(),
             surface_output,
             sdr_output_is_srgb: self
                 .surface_config
@@ -1007,12 +1077,52 @@ impl PlayerWindowApp {
     }
 }
 
-impl ApplicationHandler for PlayerWindowApp {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowUserEvent {
+    Wake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowWakeSchedule {
+    Wait,
+    WakeAt(Instant),
+}
+
+fn window_wake_schedule(
+    now: Instant,
+    playing: bool,
+    step_pending: bool,
+    next_pts_seconds: Option<f64>,
+    master_seconds: f64,
+    speed: f64,
+) -> WindowWakeSchedule {
+    if !playing {
+        return WindowWakeSchedule::Wait;
+    }
+    if step_pending {
+        return WindowWakeSchedule::WakeAt(now);
+    }
+    let Some(pts_seconds) = next_pts_seconds else {
+        return WindowWakeSchedule::Wait;
+    };
+    let delay = ((pts_seconds - master_seconds) / speed.max(0.01)).max(0.0);
+    WindowWakeSchedule::WakeAt(now + Duration::from_secs_f64(delay))
+}
+
+impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.initialize(event_loop) {
             tracing::warn!(%error, "映像ウィンドウの初期化に失敗");
             self.init_error = Some(error.to_string());
             event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: WindowUserEvent) {
+        if matches!(event, WindowUserEvent::Wake) {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 
@@ -1045,9 +1155,8 @@ impl ApplicationHandler for PlayerWindowApp {
                         config.height = size.height;
                         surface.configure(renderer.device(), config);
                     }
-                    if self.current_frame.is_none() {
-                        self.surface_cleared = false;
-                        self.clear_surface_once();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
                     }
                 }
             }
@@ -1080,12 +1189,36 @@ impl ApplicationHandler for PlayerWindowApp {
             event_loop.exit();
             return;
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(8),
-        ));
         self.apply_window_state(event_loop);
-        if let Some(window) = &self.window {
-            window.request_redraw();
+        let (video, audio, _) = self.link.playback();
+        let playing = video.is_some() && !self.link.playback_paused();
+        let speed = audio
+            .as_ref()
+            .map(|playback| playback.control().speed)
+            .unwrap_or(1.0);
+        let master_seconds = audio
+            .as_ref()
+            .map(|playback| playback.position_seconds())
+            .unwrap_or_else(|| self.link.fallback_seconds());
+        let step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
+        let next_pts = video.and_then(|video| video.front_pts_seconds());
+        match window_wake_schedule(
+            Instant::now(),
+            playing,
+            step_pending,
+            next_pts,
+            master_seconds,
+            speed,
+        ) {
+            WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
+            WindowWakeSchedule::WakeAt(deadline) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                if deadline <= Instant::now() {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
         }
     }
 }
@@ -1097,14 +1230,18 @@ pub fn run_player_window(
     title: String,
     screen_index: Option<usize>,
 ) -> Result<(), YtbError> {
-    let event_loop = EventLoop::new()
+    let event_loop = EventLoop::<WindowUserEvent>::with_user_event()
+        .build()
         .map_err(|error| YtbError::Render(format!("winit event loop を作成できません: {error}")))?;
-    event_loop.set_control_flow(ControlFlow::WaitUntil(
-        Instant::now() + Duration::from_millis(8),
-    ));
-    let mut app = PlayerWindowApp::new(link, title, screen_index);
-    event_loop
-        .run_app(&mut app)
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    link.set_wake_notify(Some(Arc::new(move || {
+        let _ = proxy.send_event(WindowUserEvent::Wake);
+    })));
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), title, screen_index);
+    let run_result = event_loop.run_app(&mut app);
+    link.set_wake_notify(None);
+    run_result
         .map_err(|error| YtbError::Render(format!("winit event loop を実行できません: {error}")))?;
     if let Some(error) = app.init_error {
         return Err(YtbError::Render(error));
@@ -1176,7 +1313,7 @@ mod tests {
 
     #[test]
     fn p2_sync_002_video_only_fallback_clock_pauses_and_resumes() {
-        let link = WindowPlaybackLink::new();
+        let link = Arc::new(WindowPlaybackLink::new());
         link.set_playback(None, None, 0.2, 1.0, 1);
         std::thread::sleep(Duration::from_millis(10));
         link.set_paused(true);
@@ -1230,6 +1367,32 @@ mod tests {
         assert_eq!(
             unmodified_frame_step_key("x", ModifiersState::empty()),
             None
+        );
+    }
+
+    #[test]
+    fn p9d_window_001_paused_or_empty_queue_waits_without_timer_wakeup() {
+        let now = Instant::now();
+        assert_eq!(
+            window_wake_schedule(now, false, false, Some(1.0), 0.0, 1.0),
+            WindowWakeSchedule::Wait
+        );
+        assert_eq!(
+            window_wake_schedule(now, true, false, None, 0.0, 1.0),
+            WindowWakeSchedule::Wait
+        );
+    }
+
+    #[test]
+    fn p9d_window_002_playing_frame_deadline_and_step_frame_are_scheduled() {
+        let now = Instant::now();
+        assert_eq!(
+            window_wake_schedule(now, true, true, None, 0.0, 1.0),
+            WindowWakeSchedule::WakeAt(now)
+        );
+        assert_eq!(
+            window_wake_schedule(now, true, false, Some(0.2), 0.0, 2.0),
+            WindowWakeSchedule::WakeAt(now + Duration::from_millis(100))
         );
     }
 }
