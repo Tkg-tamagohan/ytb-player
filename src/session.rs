@@ -19,7 +19,7 @@ use crate::protocol::{
 };
 use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
 use crate::window::{parse_geometry, WindowPlaybackLink, WindowPropertyValue};
-use crate::ytdl::{StreamResolver, YtdlOptions, YtdlResolver};
+use crate::ytdl::{StreamResolver, YtdlDiagnostic, YtdlOptions, YtdlResolver};
 
 const OBSERVABLE_PROPERTIES: &[&str] = &[
     "mpv-version",
@@ -81,6 +81,7 @@ struct LoadedMedia {
 
 struct SessionCore {
     observers: HashMap<u64, Vec<(u64, String)>>,
+    log_levels: HashMap<u64, String>,
     playback: Option<Arc<PlaybackShared>>,
     sink_handle: Option<AudioSinkHandle>,
     streaming_audio: Option<Arc<StreamingAudioDecodeHandle>>,
@@ -110,6 +111,9 @@ struct SessionCore {
     tone_mapping: ToneMapping,
     hdr_compute_peak: bool,
     hwdec: HwDecodeMode,
+    demuxer_max_bytes: Option<u64>,
+    demuxer_max_back_bytes: Option<u64>,
+    wheel_volume_delta: f64,
 }
 
 fn color_matrix_name(color_space: YuvColorSpace) -> &'static str {
@@ -177,6 +181,7 @@ impl PlayerSession {
         Arc::new(Self {
             core: Mutex::new(SessionCore {
                 observers: HashMap::new(),
+                log_levels: HashMap::new(),
                 playback: None,
                 sink_handle: None,
                 streaming_audio: None,
@@ -206,6 +211,9 @@ impl PlayerSession {
                 tone_mapping: ToneMapping::Clip,
                 hdr_compute_peak: false,
                 hwdec: HwDecodeMode::No,
+                demuxer_max_bytes: None,
+                demuxer_max_back_bytes: None,
+                wheel_volume_delta: 5.0,
             }),
             event_tx,
             shutdown_tx,
@@ -242,6 +250,30 @@ impl PlayerSession {
         self.core.lock().expect("session core poisoned").hwdec = hwdec;
     }
 
+    /// mpv 互換の demuxer/cache 上限とホイール音量刻みを保持する。
+    /// 現在の decode 経路は mpv 相当の demuxer cache を持たないため、
+    /// ここでは起動互換と後続実装へ渡す設定値の保持だけを行う。
+    pub fn configure_cache_options(
+        &self,
+        demuxer_max_bytes: Option<u64>,
+        demuxer_max_back_bytes: Option<u64>,
+        wheel_volume_delta: f64,
+    ) {
+        let mut core = self.core.lock().expect("session core poisoned");
+        core.demuxer_max_bytes = demuxer_max_bytes;
+        core.demuxer_max_back_bytes = demuxer_max_back_bytes;
+        core.wheel_volume_delta = wheel_volume_delta.clamp(1.0, 20.0);
+    }
+
+    pub fn cache_options(&self) -> (Option<u64>, Option<u64>, f64) {
+        let core = self.core.lock().expect("session core poisoned");
+        (
+            core.demuxer_max_bytes,
+            core.demuxer_max_back_bytes,
+            core.wheel_volume_delta,
+        )
+    }
+
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
     }
@@ -251,11 +283,9 @@ impl PlayerSession {
     }
 
     pub fn unregister_client(&self, client_id: u64) {
-        self.core
-            .lock()
-            .expect("session core poisoned")
-            .observers
-            .remove(&client_id);
+        let mut core = self.core.lock().expect("session core poisoned");
+        core.observers.remove(&client_id);
+        core.log_levels.remove(&client_id);
     }
 
     pub fn start_position_notifier(self: &Arc<Self>) {
@@ -329,6 +359,18 @@ impl PlayerSession {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 };
                 self.observe_property(client_id, id, property, request_id)
+            }
+            "unobserve_property" => {
+                let Some(id) = request.command.get(1).and_then(Value::as_u64) else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                self.unobserve_property(client_id, id, request_id)
+            }
+            "request_log_messages" => {
+                let Some(level) = request.command.get(1).and_then(Value::as_str) else {
+                    return outcome(CommandResponse::invalid_parameter(request_id));
+                };
+                self.request_log_messages(client_id, level, request_id)
             }
             "change-list" => self.change_list(&request.command, request_id),
             "seek" => {
@@ -480,7 +522,7 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         tokio::task::spawn_blocking(move || {
-            let result = load_media_target(
+            let (result, diagnostics) = load_media_target_with_diagnostics(
                 &url,
                 spec,
                 start,
@@ -489,6 +531,7 @@ impl PlayerSession {
                 Some(cancel),
                 hwdec,
             );
+            session.emit_ytdl_log_messages(&diagnostics);
             match result {
                 Ok(media) => session.finish_media_load(generation, media, start, resume_paused),
                 Err(error) => session.fail_load(generation, error.to_string()),
@@ -1098,6 +1141,86 @@ impl PlayerSession {
             events,
             shutdown: false,
         }
+    }
+
+    fn unobserve_property(
+        &self,
+        client_id: u64,
+        id: u64,
+        request_id: Option<u64>,
+    ) -> CommandOutcome {
+        if let Some(entries) = self
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .observers
+            .get_mut(&client_id)
+        {
+            entries.retain(|(existing_id, _)| *existing_id != id);
+        }
+        outcome(CommandResponse::success(None, request_id))
+    }
+
+    fn request_log_messages(
+        &self,
+        client_id: u64,
+        level: &str,
+        request_id: Option<u64>,
+    ) -> CommandOutcome {
+        const LEVELS: &[&str] = &[
+            "no", "silent", "fatal", "error", "warn", "info", "status", "v", "debug", "trace",
+        ];
+        if !LEVELS.contains(&level) {
+            return outcome(CommandResponse::invalid_parameter(request_id));
+        }
+        let mut core = self.core.lock().expect("session core poisoned");
+        if matches!(level, "no" | "silent") {
+            core.log_levels.remove(&client_id);
+        } else {
+            core.log_levels.insert(client_id, level.to_string());
+        }
+        outcome(CommandResponse::success(None, request_id))
+    }
+
+    fn ytdl_log_events(&self, diagnostics: &[YtdlDiagnostic]) -> Vec<SessionEvent> {
+        if diagnostics.is_empty() {
+            return Vec::new();
+        }
+        let subscriptions = self
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .log_levels
+            .clone();
+        let mut events = Vec::new();
+        for (client_id, minimum_level) in subscriptions {
+            let Some(minimum_rank) = log_level_rank(&minimum_level) else {
+                continue;
+            };
+            for diagnostic in diagnostics {
+                let Some(rank) = log_level_rank(&diagnostic.level) else {
+                    continue;
+                };
+                if rank > minimum_rank {
+                    continue;
+                }
+                events.push(SessionEvent::Targeted {
+                    client_id,
+                    value: serde_json::json!({
+                        "event": "log-message",
+                        "prefix": "ytdl_hook",
+                        "level": diagnostic.level,
+                        "text": diagnostic.text,
+                    }),
+                });
+            }
+        }
+        events
+    }
+
+    fn emit_ytdl_log_messages(&self, diagnostics: &[YtdlDiagnostic]) {
+        let events = self.ytdl_log_events(diagnostics);
+        self.emit_events(events);
     }
 
     fn seek_to(&self, seconds: f64, request_id: Option<u64>) -> CommandOutcome {
@@ -1901,7 +2024,8 @@ fn load_media_file(
     })
 }
 
-fn load_media_target(
+#[allow(clippy::too_many_arguments)]
+fn load_media_target_with_diagnostics(
     url: &str,
     output_spec: crate::model::AudioSpec,
     start: f64,
@@ -1909,15 +2033,21 @@ fn load_media_target(
     format_expression: &str,
     cancel: Option<Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
-) -> Result<LoadedMedia, crate::error::YtbError> {
+) -> (
+    Result<LoadedMedia, crate::error::YtbError>,
+    Vec<YtdlDiagnostic>,
+) {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
-        return load_media_file(Path::new(url), output_spec, start, hwdec);
+        return (
+            load_media_file(Path::new(url), output_spec, start, hwdec),
+            Vec::new(),
+        );
     }
     let resolver = match cancel.clone() {
         Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
         None => YtdlResolver::new(ytdl_options.clone()),
     };
-    load_media_target_with_resolver(
+    let result = load_media_target_with_resolver(
         url,
         output_spec,
         start,
@@ -1926,7 +2056,8 @@ fn load_media_target(
         &resolver,
         cancel.as_ref(),
         hwdec,
-    )
+    );
+    (result, resolver.take_diagnostics())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2089,6 +2220,20 @@ fn load_stream_manifest(
         title: manifest.title.clone(),
         subtitles,
     })
+}
+
+fn log_level_rank(level: &str) -> Option<u8> {
+    match level {
+        "fatal" => Some(0),
+        "error" => Some(1),
+        "warn" => Some(2),
+        "info" => Some(3),
+        "status" => Some(4),
+        "v" => Some(5),
+        "debug" => Some(6),
+        "trace" => Some(7),
+        _ => None,
+    }
 }
 
 fn outcome(response: CommandResponse) -> CommandOutcome {

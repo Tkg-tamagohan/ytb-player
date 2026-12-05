@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -38,15 +38,27 @@ impl Default for YtdlOptions {
     }
 }
 
+/// yt-dlp stderr から抽出した診断ログ行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtdlDiagnostic {
+    pub level: String,
+    pub text: String,
+}
+
 /// yt-dlp 解決器の境界。テストではプロセスを使わない偽解決器を注入する。
 pub trait StreamResolver: Send + Sync {
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError>;
+
+    fn take_diagnostics(&self) -> Vec<YtdlDiagnostic> {
+        Vec::new()
+    }
 }
 
 /// 実際の yt-dlp プロセスを呼ぶ解決器。
 pub struct YtdlResolver {
     options: YtdlOptions,
     cancel: Option<Arc<AtomicBool>>,
+    diagnostics: Mutex<Vec<YtdlDiagnostic>>,
 }
 
 impl YtdlResolver {
@@ -54,6 +66,7 @@ impl YtdlResolver {
         Self {
             options,
             cancel: None,
+            diagnostics: Mutex::new(Vec::new()),
         }
     }
 
@@ -61,6 +74,7 @@ impl YtdlResolver {
         Self {
             options,
             cancel: Some(cancel),
+            diagnostics: Mutex::new(Vec::new()),
         }
     }
 
@@ -84,6 +98,15 @@ impl YtdlResolver {
 }
 
 impl StreamResolver for YtdlResolver {
+    fn take_diagnostics(&self) -> Vec<YtdlDiagnostic> {
+        std::mem::take(
+            &mut self
+                .diagnostics
+                .lock()
+                .expect("yt-dlp diagnostics poisoned"),
+        )
+    }
+
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError> {
         let args = self.resolution_args(url, format_expression);
         let mut command = Command::new(&self.options.executable);
@@ -154,6 +177,10 @@ impl StreamResolver for YtdlResolver {
             stdout,
             stderr,
         };
+        *self
+            .diagnostics
+            .lock()
+            .expect("yt-dlp diagnostics poisoned") = extract_ytdl_diagnostics(&output.stderr);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail =
@@ -171,6 +198,90 @@ impl StreamResolver for YtdlResolver {
         validate_resolved_manifest_urls(&manifest)?;
         Ok(manifest)
     }
+}
+
+fn extract_ytdl_diagnostics(stderr: &[u8]) -> Vec<YtdlDiagnostic> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter_map(|line| {
+            let level = if line.contains("ERROR:") {
+                "error"
+            } else if line.contains("WARNING:") {
+                "warn"
+            } else {
+                return None;
+            };
+            let mut text = redact_ytdl_sensitive_text(line);
+            text.push('\n');
+            Some(YtdlDiagnostic {
+                level: level.to_string(),
+                text,
+            })
+        })
+        .collect()
+}
+
+fn redact_ytdl_sensitive_text(text: &str) -> String {
+    const SENSITIVE_KEY_PARTS: &[&str] = &[
+        "token",
+        "cookie",
+        "authorization",
+        "auth",
+        "secret",
+        "password",
+        "signature",
+        "session",
+    ];
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let starts_key =
+            bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' || bytes[index] == b'-';
+        let bounded = index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric()
+                || bytes[index - 1] == b'_'
+                || bytes[index - 1] == b'-');
+        if starts_key && bounded {
+            let mut key_end = index;
+            while key_end < text.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || bytes[key_end] == b'_'
+                    || bytes[key_end] == b'-')
+            {
+                key_end += 1;
+            }
+            if key_end < text.len() && matches!(bytes[key_end], b'=' | b':') {
+                let key = text[index..key_end].to_ascii_lowercase();
+                let separator = bytes[key_end];
+                let sensitive = SENSITIVE_KEY_PARTS.iter().any(|part| key.contains(part));
+                output.push_str(&text[index..=key_end]);
+                index = key_end + 1;
+                if sensitive {
+                    if separator == b':' {
+                        while index < text.len() && matches!(bytes[index], b' ' | b'\t') {
+                            index += 1;
+                        }
+                    }
+                    while index < text.len()
+                        && (separator == b':'
+                            || !matches!(
+                                bytes[index],
+                                b' ' | b'\t' | b'\r' | b'\n' | b'&' | b',' | b';' | b'\'' | b'"'
+                            ))
+                    {
+                        index += 1;
+                    }
+                    output.push_str("<redacted>");
+                }
+                continue;
+            }
+        }
+        let character = text[index..].chars().next().expect("index は文字境界");
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
 }
 
 /// mpv の `--ytdl-raw-options=key=value,...` を yt-dlp 引数へ展開する。
@@ -555,5 +666,28 @@ mod tests {
         )
         .unwrap();
         assert!(validate_resolved_manifest_urls(&manifest).is_err());
+    }
+
+    #[test]
+    fn p9_ytdl_001_error_and_warning_lines_become_diagnostics() {
+        let diagnostics = extract_ytdl_diagnostics(
+            b"WARNING: unable to download\nERROR: [youtube] abc: Private video\nINFO: ignored\n",
+        );
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].level, "warn");
+        assert_eq!(diagnostics[0].text, "WARNING: unable to download\n");
+        assert_eq!(diagnostics[1].level, "error");
+        assert_eq!(diagnostics[1].text, "ERROR: [youtube] abc: Private video\n");
+    }
+
+    #[test]
+    fn p9_sec_ytdl_001_sensitive_query_and_header_values_are_redacted() {
+        let redacted = redact_ytdl_sensitive_text(
+            "ERROR: https://x.test/v?po_token=SECRET_TOKEN&id=1 Cookie: SESSION=SECRET authorization: Bearer SECRET",
+        );
+        assert!(!redacted.contains("SECRET_TOKEN"));
+        assert!(!redacted.contains("SESSION=SECRET"));
+        assert!(!redacted.contains("Bearer SECRET"));
+        assert!(redacted.contains("po_token=<redacted>"));
     }
 }

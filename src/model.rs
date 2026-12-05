@@ -124,6 +124,7 @@ pub enum HwDecodeMode {
     No,
     Auto,
     AutoCopy,
+    AutoSafe,
     D3d11vaCopy,
     NvdecCopy,
     VulkanCopy,
@@ -136,6 +137,7 @@ impl HwDecodeMode {
             "no" => Some(Self::No),
             "auto" => Some(Self::Auto),
             "auto-copy" | "auto-copy-safe" => Some(Self::AutoCopy),
+            "auto-safe" => Some(Self::AutoSafe),
             "d3d11va-copy" | "dxva2-copy" => Some(Self::D3d11vaCopy),
             "nvdec-copy" | "cuda-copy" => Some(Self::NvdecCopy),
             "vulkan-copy" => Some(Self::VulkanCopy),
@@ -151,6 +153,7 @@ impl HwDecodeMode {
             Self::No => "no",
             Self::Auto => "auto",
             Self::AutoCopy => "auto-copy",
+            Self::AutoSafe => "auto-safe",
             Self::D3d11vaCopy => "d3d11va-copy",
             Self::NvdecCopy => "nvdec-copy",
             Self::VulkanCopy => "vulkan-copy",
@@ -799,6 +802,13 @@ mod tests {
         let mode = HwDecodeMode::parse("zero-copy-experimental").unwrap();
         assert_eq!(mode, HwDecodeMode::ZeroCopyExperimental);
         assert_eq!(mode.as_mpv_name(), "zero-copy-experimental");
+    }
+
+    #[test]
+    fn p9_hw_001_auto_safe_value_roundtrips() {
+        let mode = HwDecodeMode::parse("auto-safe").unwrap();
+        assert_eq!(mode, HwDecodeMode::AutoSafe);
+        assert_eq!(mode.as_mpv_name(), "auto-safe");
     }
 
     #[test]
