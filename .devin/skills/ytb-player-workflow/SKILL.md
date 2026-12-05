@@ -16,10 +16,11 @@ description: ytb-player でフェーズ実装・PR作成・スタックPR運用�
 
 1. `python3 -m py_compile scripts/*.py` または Windows での同等コマンド
 2. `python3 scripts/check_consistency.py` または `python scripts/check_consistency.py`
-3. `python scripts/download_ffmpeg.py`
-4. `cargo fmt --check`
-5. `cargo clippy --locked --all-targets -- -D warnings`
-6. `cargo test --locked --all-targets`
+3. `python3 scripts/test_check_consistency.py` または `python scripts/test_check_consistency.py`
+4. `python scripts/download_ffmpeg.py`
+5. `cargo fmt --check`
+6. `cargo clippy --locked --all-targets -- -D warnings`
+7. `cargo test --locked --all-targets`
 
 編集や一時ファイルの削除はすべて検証ゲート実行前に済ませ、ゲート通過後は一切ファイルを触らずに commit / push する。
 

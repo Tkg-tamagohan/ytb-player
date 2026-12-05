@@ -1,9 +1,11 @@
-use std::io::Read;
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use ffmpeg_next as ffmpeg;
 use fontdue::{Font, FontSettings};
 
 use crate::error::YtbError;
@@ -41,7 +43,7 @@ pub struct SubtitleTrack {
     pub language: String,
     pub automatic: bool,
     source: SubtitleStream,
-    state: Arc<Mutex<SubtitleTrackState>>,
+    state: Arc<(Mutex<SubtitleTrackState>, Condvar)>,
 }
 
 impl SubtitleTrack {
@@ -51,7 +53,7 @@ impl SubtitleTrack {
             language: source.language.clone(),
             automatic: source.automatic,
             source,
-            state: Arc::new(Mutex::new(SubtitleTrackState::NotLoaded)),
+            state: Arc::new((Mutex::new(SubtitleTrackState::NotLoaded), Condvar::new())),
         }
     }
 
@@ -62,16 +64,29 @@ impl SubtitleTrack {
     }
 
     pub fn ensure_loaded_with_cancel(&self, cancel: Option<&Arc<AtomicBool>>) -> bool {
-        {
-            let mut state = self.state.lock().expect("subtitle state poisoned");
+        let (state_lock, state_changed) = &*self.state;
+        let mut state = state_lock.lock().expect("subtitle state poisoned");
+        loop {
             match &*state {
                 SubtitleTrackState::Loaded(_) => return true,
-                SubtitleTrackState::Failed | SubtitleTrackState::Loading => return false,
+                SubtitleTrackState::Failed => return false,
                 SubtitleTrackState::NotLoaded => {
                     *state = SubtitleTrackState::Loading;
+                    break;
+                }
+                SubtitleTrackState::Loading => {
+                    if is_cancelled(cancel) {
+                        return false;
+                    }
+                    let (next_state, _) = state_changed
+                        .wait_timeout(state, Duration::from_millis(20))
+                        .expect("subtitle state poisoned");
+                    state = next_state;
                 }
             }
         }
+        drop(state);
+
         if is_cancelled(cancel) {
             self.reset_not_loaded();
             return false;
@@ -85,41 +100,49 @@ impl SubtitleTrack {
                 .join()
             {
                 Ok(result) => result,
-                Err(panic) => std::panic::resume_unwind(panic),
+                Err(panic) => {
+                    self.finish_load(SubtitleTrackState::Failed);
+                    std::panic::resume_unwind(panic)
+                }
             }
         });
         if is_cancelled(cancel) {
             self.reset_not_loaded();
             return false;
         }
-        let mut state = self.state.lock().expect("subtitle state poisoned");
         match result {
             Ok(cues) => {
-                *state = SubtitleTrackState::Loaded(cues);
+                self.finish_load(SubtitleTrackState::Loaded(cues));
                 true
             }
             Err(error) => {
                 tracing::warn!(%error, language = %self.language, "WebVTT 字幕を読み込めません");
-                *state = SubtitleTrackState::Failed;
+                self.finish_load(SubtitleTrackState::Failed);
                 false
             }
         }
     }
 
+    fn finish_load(&self, next_state: SubtitleTrackState) {
+        let (state_lock, state_changed) = &*self.state;
+        *state_lock.lock().expect("subtitle state poisoned") = next_state;
+        state_changed.notify_all();
+    }
+
     fn reset_not_loaded(&self) {
-        *self.state.lock().expect("subtitle state poisoned") = SubtitleTrackState::NotLoaded;
+        self.finish_load(SubtitleTrackState::NotLoaded);
     }
 
     pub fn is_failed(&self) -> bool {
         matches!(
-            &*self.state.lock().expect("subtitle state poisoned"),
+            &*self.state.0.lock().expect("subtitle state poisoned"),
             SubtitleTrackState::Failed
         )
     }
 
     /// 明示的な再選択に備えて失敗状態だけを未取得へ戻す。
     pub fn reset_failed(&self) {
-        let mut state = self.state.lock().expect("subtitle state poisoned");
+        let mut state = self.state.0.lock().expect("subtitle state poisoned");
         if matches!(*state, SubtitleTrackState::Failed) {
             *state = SubtitleTrackState::NotLoaded;
         }
@@ -127,7 +150,7 @@ impl SubtitleTrack {
 
     /// 指定時刻に有効な全キューの表示行を返す。未取得または失敗時は空列を返す。
     pub fn lines_at(&self, seconds: f64) -> Vec<String> {
-        let state = self.state.lock().expect("subtitle state poisoned");
+        let state = self.state.0.lock().expect("subtitle state poisoned");
         let SubtitleTrackState::Loaded(cues) = &*state else {
             return Vec::new();
         };
@@ -178,19 +201,71 @@ fn is_webvtt_stream(stream: &SubtitleStream) -> bool {
             .ends_with(".vtt")
 }
 
-fn subtitle_client() -> Result<&'static reqwest::blocking::Client, YtbError> {
-    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
-        .map_err(|error| {
-            YtbError::StreamResolution(format!("字幕 HTTP client を作れません: {error}"))
-        })
+struct AvDictionaryGuard {
+    ptr: *mut ffmpeg::sys::AVDictionary,
+}
+
+impl AvDictionaryGuard {
+    fn new() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<(), YtbError> {
+        let key = CString::new(key).map_err(|error| {
+            YtbError::StreamResolution(format!("字幕 HTTP オプション名が不正です: {error}"))
+        })?;
+        let value = CString::new(value).map_err(|error| {
+            YtbError::StreamResolution(format!("字幕 HTTP オプション値が不正です: {error}"))
+        })?;
+        let result =
+            unsafe { ffmpeg::sys::av_dict_set(&mut self.ptr, key.as_ptr(), value.as_ptr(), 0) };
+        if result < 0 {
+            return Err(avio_error("字幕 HTTP オプションを設定できません", result));
+        }
+        Ok(())
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut *mut ffmpeg::sys::AVDictionary {
+        &mut self.ptr
+    }
+}
+
+impl Drop for AvDictionaryGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ffmpeg::sys::av_dict_free(&mut self.ptr);
+        }
+    }
+}
+
+struct AvioContextGuard {
+    ptr: *mut ffmpeg::sys::AVIOContext,
+}
+
+impl AvioContextGuard {
+    fn new(ptr: *mut ffmpeg::sys::AVIOContext) -> Self {
+        Self { ptr }
+    }
+}
+
+impl Drop for AvioContextGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                ffmpeg::sys::avio_closep(&mut self.ptr);
+            }
+        }
+    }
+}
+
+fn avio_error(message: &str, code: i32) -> YtbError {
+    YtbError::StreamResolution(format!("{message}: {}", ffmpeg::Error::from(code)))
+}
+
+fn cancelled_error() -> YtbError {
+    YtbError::StreamResolution("WebVTT 字幕の読み込みがキャンセルされました".to_string())
 }
 
 fn fetch_subtitle_text(
@@ -202,54 +277,91 @@ fn fetch_subtitle_text(
             "字幕 URL は http/https だけを受理します".to_string(),
         ));
     }
-    let mut request = subtitle_client()?.get(&stream.url);
     for (name, value) in &stream.headers {
-        if is_valid_header(name, value) {
-            request = request.header(name, value);
+        if !is_valid_header(name, value) {
+            return Err(YtbError::StreamResolution(format!(
+                "字幕 HTTP ヘッダ {name} が不正です"
+            )));
         }
     }
-    let mut response = request
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|error| {
-            YtbError::StreamResolution(format!("WebVTT 字幕を取得できません: {error}"))
-        })?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_SUBTITLE_BYTES)
-    {
-        return Err(YtbError::StreamResolution(
-            "WebVTT 字幕がサイズ上限を超えています".to_string(),
-        ));
-    }
-    read_utf8_limited(&mut response, MAX_SUBTITLE_BYTES, cancel)
-}
 
-fn read_utf8_limited(
-    mut reader: impl Read,
-    max_bytes: u64,
-    cancel: Option<&Arc<AtomicBool>>,
-) -> Result<String, YtbError> {
+    ffmpeg::init()?;
+    let url = CString::new(stream.url.as_str()).map_err(|error| {
+        YtbError::StreamResolution(format!("字幕 URL に NUL 文字が含まれています: {error}"))
+    })?;
+    let mut options = AvDictionaryGuard::new();
+    options.set("rw_timeout", "10000000")?;
+    let headers = stream
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect::<String>();
+    if !headers.is_empty() {
+        options.set("headers", &headers)?;
+    }
+
+    let interrupt = cancel.map(|cancel| {
+        let cancel = Arc::clone(cancel);
+        ffmpeg::util::interrupt::new(Box::new(move || cancel.load(Ordering::Acquire)))
+    });
+    let interrupt_ptr = interrupt.as_ref().map_or(ptr::null(), |interrupt| {
+        &interrupt.interrupt as *const ffmpeg::sys::AVIOInterruptCB
+    });
+    let mut avio_ptr = ptr::null_mut();
+    let open_result = unsafe {
+        ffmpeg::sys::avio_open2(
+            &mut avio_ptr,
+            url.as_ptr(),
+            ffmpeg::sys::AVIO_FLAG_READ,
+            interrupt_ptr,
+            options.as_mut_ptr(),
+        )
+    };
+    if open_result < 0 {
+        if is_cancelled(cancel) {
+            return Err(cancelled_error());
+        }
+        return Err(avio_error("WebVTT 字幕を取得できません", open_result));
+    }
+    let avio = AvioContextGuard::new(avio_ptr);
+
+    let http_code_key = CString::new("http_code").expect("static key must not contain NUL");
+    let mut http_code = 0_i64;
+    let http_code_result = unsafe {
+        ffmpeg::sys::av_opt_get_int(avio.ptr.cast(), http_code_key.as_ptr(), 0, &mut http_code)
+    };
+    if http_code_result >= 0 && http_code >= 400 {
+        return Err(YtbError::StreamResolution(format!(
+            "WebVTT 字幕の HTTP ステータスがエラーです: {http_code}"
+        )));
+    }
+
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
         if is_cancelled(cancel) {
-            return Err(YtbError::StreamResolution(
-                "WebVTT 字幕の読み込みがキャンセルされました".to_string(),
-            ));
+            return Err(cancelled_error());
         }
-        let read = reader.read(&mut chunk).map_err(|error| {
-            YtbError::StreamResolution(format!("WebVTT 字幕を読めません: {error}"))
-        })?;
-        if read == 0 {
+        let read =
+            unsafe { ffmpeg::sys::avio_read(avio.ptr, chunk.as_mut_ptr(), chunk.len() as i32) };
+        if read == 0 || read == ffmpeg::sys::AVERROR_EOF {
             break;
         }
-        bytes.extend_from_slice(&chunk[..read]);
-        if bytes.len() as u64 > max_bytes {
+        if read < 0 {
+            if is_cancelled(cancel) {
+                return Err(cancelled_error());
+            }
+            return Err(avio_error("WebVTT 字幕を読めません", read));
+        }
+        if bytes.len() as u64 + read as u64 > MAX_SUBTITLE_BYTES {
             return Err(YtbError::StreamResolution(
                 "WebVTT 字幕がサイズ上限を超えています".to_string(),
             ));
         }
+        bytes.extend_from_slice(&chunk[..read as usize]);
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled_error());
     }
     String::from_utf8(bytes).map_err(|error| {
         YtbError::StreamResolution(format!("WebVTT 字幕が UTF-8 ではありません: {error}"))
@@ -261,8 +373,7 @@ fn is_valid_header(name: &str, value: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-        && !value.contains('\r')
-        && !value.contains('\n')
+        && !value.chars().any(char::is_control)
 }
 
 /// WebVTT 本文をキュー列へ変換する。cue settings と inline tag は表示へ使わない。
@@ -436,18 +547,14 @@ fn decode_entity(entity: &str) -> Option<String> {
 /// システムフォントを使う簡易字幕レンダラー。
 /// 動画下部へ白文字・黒縁で中央揃え合成する。
 pub struct SubtitleRenderer {
-    font: Font,
+    font: Arc<Font>,
 }
 
 impl SubtitleRenderer {
     pub fn system_default() -> Result<Self, YtbError> {
-        let path = default_font_path().ok_or_else(|| {
-            YtbError::Render("字幕描画に使えるシステムフォントが見つかりません".to_string())
-        })?;
-        let bytes = std::fs::read(path)?;
-        let font = Font::from_bytes(bytes, FontSettings::default())
-            .map_err(|error| YtbError::Render(format!("字幕フォントを読めません: {error}")))?;
-        Ok(Self { font })
+        Ok(Self {
+            font: system_font()?,
+        })
     }
 
     pub fn render(&self, frame: &mut RgbaFrame, lines: &[String]) -> Result<(), YtbError> {
@@ -485,6 +592,23 @@ impl SubtitleRenderer {
         }
         Ok(())
     }
+}
+
+fn system_font() -> Result<Arc<Font>, YtbError> {
+    static FONT: OnceLock<Result<Arc<Font>, String>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let Some(path) = default_font_path() else {
+            return Err("字幕描画に使えるシステムフォントが見つかりません".to_string());
+        };
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("字幕フォント {} を読めません: {error}", path.display()))?;
+        Font::from_bytes(bytes, FontSettings::default())
+            .map(Arc::new)
+            .map_err(|error| format!("字幕フォントを解析できません: {error}"))
+    })
+    .as_ref()
+    .map(Arc::clone)
+    .map_err(|error| YtbError::Render(error.clone()))
 }
 
 fn default_font_path() -> Option<PathBuf> {
@@ -613,6 +737,86 @@ fn text_width(font: &Font, text: &str, font_size: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    const TEST_VTT: &[u8] = b"WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n";
+
+    fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
+        stream
+            .set_nonblocking(false)
+            .expect("accepted test stream must be blocking");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("test stream read timeout must be configurable");
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("test HTTP request read failed: {error}"),
+            }
+        }
+        request
+    }
+
+    fn write_http_response(stream: &mut TcpStream, status: u16, reason: &str, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/vtt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        if stream.write_all(body).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    }
+
+    fn start_test_server(handler: impl Fn(&[u8], &mut TcpStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let request = read_http_request(&mut stream);
+                handler(&request, &mut stream);
+            }
+        });
+        format!("http://{address}/sub.vtt")
+    }
+
+    fn subtitle_stream(url: String, headers: BTreeMap<String, String>) -> SubtitleStream {
+        SubtitleStream {
+            url,
+            language: "en".to_string(),
+            extension: "vtt".to_string(),
+            automatic: false,
+            headers,
+        }
+    }
 
     #[test]
     fn p5_vtt_001_webvtt_cues_parse_timestamps_text_and_entities() {
@@ -664,22 +868,175 @@ mod tests {
                 automatic: false,
                 headers: Default::default(),
             },
-            state: Arc::new(Mutex::new(SubtitleTrackState::Loaded(cues))),
+            state: Arc::new((Mutex::new(SubtitleTrackState::Loaded(cues)), Condvar::new())),
         };
         assert_eq!(track.lines_at(1.5), vec!["first", "second"]);
     }
 
     #[test]
-    fn p5_vtt_004_utf8_reader_enforces_size_limit() {
-        assert_eq!(read_utf8_limited("abc".as_bytes(), 3, None).unwrap(), "abc");
-        assert!(read_utf8_limited("abcd".as_bytes(), 3, None).is_err());
+    fn p9a_avio_001_fetches_webvtt_and_sends_custom_header() {
+        let (request_sender, request_receiver) = mpsc::channel();
+        let url = start_test_server(move |request, stream| {
+            request_sender
+                .send(String::from_utf8_lossy(request).into_owned())
+                .unwrap();
+            write_http_response(stream, 200, "OK", TEST_VTT);
+        });
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Test-Header".to_string(), "yes".to_string());
+        let track = SubtitleTrack::new(1, subtitle_stream(url, headers));
+
+        assert!(track.ensure_loaded());
+        assert_eq!(track.lines_at(0.5), vec!["hello"]);
+        let request = request_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(request.contains("X-Test-Header: yes"), "{request}");
     }
 
     #[test]
-    fn p5_vtt_005_cancelled_utf8_reader_stops_loading() {
-        let cancel = Arc::new(AtomicBool::new(true));
-        let error = read_utf8_limited("abc".as_bytes(), 3, Some(&cancel)).unwrap_err();
-        assert!(error.to_string().contains("キャンセル"));
+    fn p9a_avio_002_http_404_and_500_are_failures() {
+        for (status, reason) in [(404, "Not Found"), (500, "Internal Server Error")] {
+            let url = start_test_server(move |_, stream| {
+                write_http_response(stream, status, reason, TEST_VTT);
+            });
+            let source = subtitle_stream(url, BTreeMap::new());
+            let error = fetch_subtitle_text(&source, None).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(&status.to_string())
+                    || message.contains(&format!("{}XX", status / 100)),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn p9a_avio_003_response_over_size_limit_is_rejected() {
+        let mut body = TEST_VTT.to_vec();
+        body.resize(MAX_SUBTITLE_BYTES as usize + 1, b'a');
+        let url = start_test_server(move |_, stream| {
+            write_http_response(stream, 200, "OK", &body);
+        });
+        let source = subtitle_stream(url, BTreeMap::new());
+        let error = fetch_subtitle_text(&source, None).unwrap_err();
+        assert!(error.to_string().contains("サイズ上限"), "{error}");
+    }
+
+    #[test]
+    fn p9a_avio_004_cancel_interrupts_delayed_response() {
+        let (seen_sender, seen_receiver) = mpsc::channel();
+        let url = start_test_server(move |_, stream| {
+            seen_sender.send(()).unwrap();
+            thread::sleep(Duration::from_secs(5));
+            write_http_response(stream, 200, "OK", TEST_VTT);
+        });
+        let source = subtitle_stream(url, BTreeMap::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        let started = Instant::now();
+        let handle = thread::spawn(move || fetch_subtitle_text(&source, Some(&thread_cancel)));
+
+        seen_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("test server did not receive the subtitle request");
+        cancel.store(true, Ordering::Release);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(error.to_string().contains("キャンセル"), "{error}");
+    }
+
+    #[test]
+    fn p9a_avio_005_parallel_ensure_waits_for_loading_track() {
+        let (seen_sender, seen_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let server_request_count = Arc::clone(&request_count);
+        let url = start_test_server(move |_, stream| {
+            server_request_count.fetch_add(1, Ordering::AcqRel);
+            seen_sender.send(()).unwrap();
+            release_receiver.recv().unwrap();
+            write_http_response(stream, 200, "OK", TEST_VTT);
+        });
+        let track = SubtitleTrack::new(1, subtitle_stream(url, BTreeMap::new()));
+
+        let first_track = track.clone();
+        let first = thread::spawn(move || first_track.ensure_loaded_with_cancel(None));
+        seen_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first subtitle load did not reach the test server");
+
+        let second_track = track.clone();
+        let (second_done_sender, second_done_receiver) = mpsc::channel();
+        let second = thread::spawn(move || {
+            let loaded = second_track.ensure_loaded_with_cancel(None);
+            second_done_sender.send(()).unwrap();
+            loaded
+        });
+        assert!(matches!(
+            second_done_receiver.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        release_sender.send(()).unwrap();
+
+        assert!(first.join().unwrap());
+        assert!(second.join().unwrap());
+        assert!(track.ensure_loaded());
+        assert_eq!(request_count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn p9a_avio_006_waiting_cancel_leaves_loading_track_intact() {
+        let (seen_sender, seen_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let url = start_test_server(move |_, stream| {
+            seen_sender.send(()).unwrap();
+            release_receiver.recv().unwrap();
+            write_http_response(stream, 200, "OK", TEST_VTT);
+        });
+        let track = SubtitleTrack::new(1, subtitle_stream(url, BTreeMap::new()));
+
+        let loader_track = track.clone();
+        let loader = thread::spawn(move || loader_track.ensure_loaded_with_cancel(None));
+        seen_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first subtitle load did not reach the test server");
+
+        let waiter_track = track.clone();
+        let waiter_cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&waiter_cancel);
+        let (waiter_done_sender, waiter_done_receiver) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let loaded = waiter_track.ensure_loaded_with_cancel(Some(&thread_cancel));
+            waiter_done_sender.send(()).unwrap();
+            loaded
+        });
+        assert!(matches!(
+            waiter_done_receiver.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        waiter_cancel.store(true, Ordering::Release);
+        assert!(!waiter.join().unwrap());
+
+        release_sender.send(()).unwrap();
+        assert!(loader.join().unwrap());
+        assert!(track.ensure_loaded());
+    }
+
+    #[test]
+    fn p9a_avio_007_control_header_is_rejected() {
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Test".to_string(), "bad\nvalue".to_string());
+        let source = subtitle_stream("http://127.0.0.1/sub.vtt".to_string(), headers);
+        let error = fetch_subtitle_text(&source, None).unwrap_err();
+        assert!(error.to_string().contains("ヘッダ"), "{error}");
+    }
+
+    #[test]
+    fn p9a_font_001_system_default_reuses_parsed_font() {
+        let first = SubtitleRenderer::system_default().unwrap();
+        let second = SubtitleRenderer::system_default().unwrap();
+        assert!(Arc::ptr_eq(&first.font, &second.font));
     }
 
     #[test]
