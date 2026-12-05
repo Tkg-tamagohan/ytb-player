@@ -48,9 +48,9 @@ pub fn decode_first_yuv420_frame(path: &Path) -> Result<Yuv420Frame, YtbError> {
         .best(Type::Video)
         .ok_or(ffmpeg::Error::StreamNotFound)?;
     let video_stream_index = input.index();
-    let stream_sar = stream_sample_aspect_ratio(&input);
     let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
     let mut decoder = context_decoder.decoder().video()?;
+    let stream_sar = probed_sample_aspect_ratio(&input, &decoder);
 
     for (stream, packet) in ictx.packets() {
         if stream.index() != video_stream_index {
@@ -108,6 +108,28 @@ fn codec_parameters_sample_aspect_ratio(parameters: &ffmpeg::codec::Parameters) 
     normalized_sample_aspect_ratio(numerator, denominator)
 }
 
+fn probed_sample_aspect_ratio(
+    stream: &ffmpeg::format::stream::Stream<'_>,
+    decoder: &ffmpeg::decoder::Video,
+) -> (u32, u32) {
+    match stream_sample_aspect_ratio(stream) {
+        (1, 1) => match codec_parameters_sample_aspect_ratio(&stream.parameters()) {
+            (1, 1) => sample_aspect_ratio(decoder.aspect_ratio()),
+            sar => sar,
+        },
+        sar => sar,
+    }
+}
+
+fn effective_frame_sample_aspect_ratio(frame: &Video, fallback_sar: (u32, u32)) -> (u32, u32) {
+    let frame_sar = sample_aspect_ratio(frame.aspect_ratio());
+    if fallback_sar == (1, 1) {
+        frame_sar
+    } else {
+        fallback_sar
+    }
+}
+
 fn copy_yuv420_frame(
     frame: &Video,
     bit_depth: u8,
@@ -115,10 +137,7 @@ fn copy_yuv420_frame(
 ) -> Result<Yuv420Frame, YtbError> {
     let width = frame.width();
     let height = frame.height();
-    let (sar_num, sar_den) = match sample_aspect_ratio(frame.aspect_ratio()) {
-        (1, 1) => fallback_sar,
-        sar => sar,
-    };
+    let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(frame, fallback_sar);
     let result = Yuv420Frame {
         width,
         height,
@@ -215,13 +234,7 @@ pub fn probe_video_input_with_cancel(
     } else {
         0.0
     };
-    let (sar_num, sar_den) = match stream_sample_aspect_ratio(&input) {
-        (1, 1) => match codec_parameters_sample_aspect_ratio(&input.parameters()) {
-            (1, 1) => sample_aspect_ratio(decoder.aspect_ratio()),
-            sar => sar,
-        },
-        sar => sar,
-    };
+    let (sar_num, sar_den) = probed_sample_aspect_ratio(&input, &decoder);
     Ok(VideoStreamProbe {
         params: VideoParams {
             width: decoder.width(),
@@ -1400,9 +1413,10 @@ fn convert_frame_to_yuv420(
     let (_, _, _, scaler) = scaler_state
         .as_mut()
         .expect("scaler は直前に初期化されていること");
+    let effective_sar = effective_frame_sample_aspect_ratio(frame, fallback_sar);
     let mut converted = Video::empty();
     scaler.run(frame, &mut converted)?;
-    copy_yuv420_frame(&converted, bit_depth, fallback_sar)
+    copy_yuv420_frame(&converted, bit_depth, effective_sar)
 }
 
 fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {

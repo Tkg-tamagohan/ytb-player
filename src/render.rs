@@ -1084,12 +1084,13 @@ pub fn aspect_viewport(
     } else {
         (surface_width_f, surface_width_f / display_aspect_ratio)
     };
-    Some((
-        ((surface_width_f - width) / 2.0) as f32,
-        ((surface_height_f - height) / 2.0) as f32,
-        width.max(1.0) as f32,
-        height.max(1.0) as f32,
-    ))
+    let width = width.clamp(1.0, surface_width_f);
+    let height = height.clamp(1.0, surface_height_f);
+    let x = ((surface_width_f - width) / 2.0).max(0.0) as f32;
+    let y = ((surface_height_f - height) / 2.0).max(0.0) as f32;
+    let width = (width as f32).min(surface_width as f32 - x);
+    let height = (height as f32).min(surface_height as f32 - y);
+    Some((x, y, width, height))
 }
 
 fn encode_draw(
@@ -1383,6 +1384,21 @@ mod tests {
         assert!(wide_letter.1 > 0.0, "{wide_letter:?}");
         assert_eq!(wide_letter.2, 1600.0);
         assert!(wide_letter.3 < 900.0, "{wide_letter:?}");
+    }
+
+    #[test]
+    fn p9c_viewport_003_tiny_surface_viewport_stays_within_bounds() {
+        for dar in [16.0 / 9.0, 9.0 / 16.0] {
+            let (x, y, width, height) = aspect_viewport(1, 1, dar).unwrap();
+            assert!(x >= 0.0 && y >= 0.0);
+            assert!(width >= 1.0 && height >= 1.0);
+            assert!(x + width <= 1.0, "x={x}, width={width}");
+            assert!(y + height <= 1.0, "y={y}, height={height}");
+        }
+        let (x, y, width, height) = aspect_viewport(640, 1, 16.0 / 9.0).unwrap();
+        assert!(x >= 0.0 && y >= 0.0);
+        assert!(x + width <= 640.0, "x={x}, width={width}");
+        assert!(y + height <= 1.0, "y={y}, height={height}");
     }
 
     #[test]

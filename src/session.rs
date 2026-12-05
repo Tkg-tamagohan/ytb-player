@@ -300,18 +300,20 @@ impl PlayerSession {
         if self.input_worker_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (notify_tx, notify_rx) = std::sync::mpsc::channel::<()>();
+        let (notify_tx, notify_rx) = std::sync::mpsc::sync_channel::<()>(1);
         self.window_link.set_input_notify(Some(Arc::new(move || {
-            let _ = notify_tx.send(());
+            let _ = notify_tx.try_send(());
         })));
-        let session = Arc::clone(self);
+        let session = Arc::downgrade(self);
         let shutdown = self.shutdown_receiver();
         std::thread::spawn(move || {
             while !*shutdown.borrow() {
-                if notify_rx.recv_timeout(Duration::from_millis(100)).is_err() && *shutdown.borrow()
-                {
+                if notify_rx.recv().is_err() || *shutdown.borrow() {
                     break;
                 }
+                let Some(session) = session.upgrade() else {
+                    break;
+                };
                 session.process_window_input_events();
             }
         });

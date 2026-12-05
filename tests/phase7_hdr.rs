@@ -169,12 +169,20 @@ fn p7_hdr_003_tone_mapped_pngs_are_reproducible_and_distinct() {
         pngs.push(first_png);
         pixels.push(first.pixels);
     }
-    assert_ne!(pngs[0], pngs[1], "clip と hable の PNG は異なること");
-    assert_ne!(pngs[0], pngs[2], "clip と bt.2390 の PNG は異なること");
-    assert_ne!(pngs[1], pngs[2], "hable と bt.2390 の PNG は異なること");
-    assert_ne!(pixels[0], pixels[1]);
-    assert_ne!(pixels[0], pixels[2]);
-    assert_ne!(pixels[1], pixels[2]);
+    for left in 0..tone_mappings.len() {
+        for right in left + 1..tone_mappings.len() {
+            assert_ne!(
+                pngs[left], pngs[right],
+                "{:?} と {:?} の PNG は異なること",
+                tone_mappings[left], tone_mappings[right]
+            );
+            assert_ne!(
+                pixels[left], pixels[right],
+                "{:?} と {:?} の画素は異なること",
+                tone_mappings[left], tone_mappings[right]
+            );
+        }
+    }
 }
 
 fn surface_capabilities(
@@ -351,6 +359,37 @@ fn p9c_sar_002_decoder_probe_and_frame_propagate_sample_aspect_ratio() {
     let probe = probe_video_file(&input).unwrap();
     assert_eq!((probe.params.sar_num, probe.params.sar_den), (2, 1));
     assert!((probe.params.display_aspect_ratio() - (8.0 / 3.0)).abs() < 0.0001);
+    let frame = decode_first_yuv420_frame(&input).unwrap();
+    assert_eq!((frame.sar_num, frame.sar_den), (2, 1));
+    assert!((frame.display_aspect_ratio() - (8.0 / 3.0)).abs() < 0.0001);
+}
+
+#[test]
+fn p9c_sar_003_swscale_converted_frame_preserves_sample_aspect_ratio() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("sar422.mkv");
+    let output = Command::new(ffmpeg_executable())
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=10:duration=0.2",
+            "-vf",
+            "setsar=2/1,format=yuv422p",
+            "-c:v",
+            "ffv1",
+        ])
+        .arg(&input)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let probe = probe_video_file(&input).unwrap();
+    assert_eq!((probe.params.sar_num, probe.params.sar_den), (2, 1));
     let frame = decode_first_yuv420_frame(&input).unwrap();
     assert_eq!((frame.sar_num, frame.sar_den), (2, 1));
     assert!((frame.display_aspect_ratio() - (8.0 / 3.0)).abs() < 0.0001);

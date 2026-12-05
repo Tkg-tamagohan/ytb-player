@@ -146,6 +146,8 @@ pub enum WindowInputEvent {
 
 type WindowInputNotify = Arc<dyn Fn() + Send + Sync>;
 
+const WINDOW_INPUT_QUEUE_CAPACITY: usize = 64;
+
 /// イベントループ側で検出した窓プロパティ変更。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowPropertyValue {
@@ -210,10 +212,29 @@ impl WindowPlaybackLink {
     }
 
     pub(crate) fn push_input_event(&self, event: WindowInputEvent) {
-        self.input_events
-            .lock()
-            .expect("window input events poisoned")
-            .push_back(event);
+        {
+            let mut events = self
+                .input_events
+                .lock()
+                .expect("window input events poisoned");
+            let mut coalesced = false;
+            if let WindowInputEvent::AdjustVolumeTicks(ticks) = event {
+                if let Some(WindowInputEvent::AdjustVolumeTicks(pending)) = events
+                    .iter_mut()
+                    .rev()
+                    .find(|queued| matches!(queued, WindowInputEvent::AdjustVolumeTicks(_)))
+                {
+                    *pending += ticks;
+                    coalesced = true;
+                }
+            }
+            if !coalesced {
+                if events.len() >= WINDOW_INPUT_QUEUE_CAPACITY {
+                    events.pop_front();
+                }
+                events.push_back(event);
+            }
+        }
         let callback = self
             .input_notify
             .lock()
@@ -469,6 +490,10 @@ impl WindowPlaybackLink {
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.input_notify
+            .lock()
+            .expect("window input notify poisoned")
+            .take();
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -1164,6 +1189,23 @@ mod tests {
         assert!(resumed >= paused, "paused={paused}, resumed={resumed}");
         assert!(resumed < paused + 0.2, "paused={paused}, resumed={resumed}");
     }
+    #[test]
+    fn p9c_input_003_volume_events_coalesce_and_input_queue_is_bounded() {
+        let link = WindowPlaybackLink::new();
+        link.push_input_event(WindowInputEvent::AdjustVolumeTicks(0.5));
+        link.push_input_event(WindowInputEvent::SilentFrameStep);
+        link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.5));
+        let events = link.drain_input_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], WindowInputEvent::AdjustVolumeTicks(2.0));
+        assert_eq!(events[1], WindowInputEvent::SilentFrameStep);
+
+        for _ in 0..(WINDOW_INPUT_QUEUE_CAPACITY + 20) {
+            link.push_input_event(WindowInputEvent::SilentFrameBackStep);
+        }
+        assert_eq!(link.drain_input_events().len(), WINDOW_INPUT_QUEUE_CAPACITY);
+    }
+
     #[test]
     fn p9c_input_000_mouse_wheel_and_unmodified_keys_map_to_window_events() {
         assert_eq!(
