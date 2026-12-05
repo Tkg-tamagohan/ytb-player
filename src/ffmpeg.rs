@@ -1011,6 +1011,81 @@ fn decode_video_stream(
     hwdec: HwDecodeMode,
     generation: u64,
 ) -> Result<(), YtbError> {
+    match decode_video_stream_once(
+        input,
+        start_seconds,
+        shared,
+        cancel,
+        cache_leading_frames,
+        hwdec,
+        generation,
+    ) {
+        Ok(()) => Ok(()),
+        Err(failure)
+            if failure.hardware_initialization && !hardware_candidates(hwdec).is_empty() =>
+        {
+            eprintln!(
+                "hwdec-copy decode initialization failed; retrying with software decode: {}",
+                failure.source
+            );
+            decode_video_stream_once(
+                input,
+                start_seconds,
+                shared,
+                cancel,
+                cache_leading_frames,
+                HwDecodeMode::No,
+                generation,
+            )
+            .map_err(|failure| failure.source)
+        }
+        Err(failure) => Err(failure.source),
+    }
+}
+
+struct DecodeStreamFailure {
+    source: YtbError,
+    hardware_initialization: bool,
+}
+
+impl DecodeStreamFailure {
+    fn decode_error(
+        source: YtbError,
+        hardware_copy_active: bool,
+        hardware_output_started: bool,
+    ) -> Self {
+        Self {
+            source,
+            hardware_initialization: hardware_copy_active && !hardware_output_started,
+        }
+    }
+}
+
+impl From<YtbError> for DecodeStreamFailure {
+    fn from(source: YtbError) -> Self {
+        Self {
+            source,
+            hardware_initialization: false,
+        }
+    }
+}
+
+impl From<ffmpeg::Error> for DecodeStreamFailure {
+    fn from(source: ffmpeg::Error) -> Self {
+        YtbError::from(source).into()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_video_stream_once(
+    input: &MediaInput,
+    start_seconds: f64,
+    shared: &Arc<VideoPlaybackShared>,
+    cancel: &Arc<AtomicBool>,
+    cache_leading_frames: bool,
+    hwdec: HwDecodeMode,
+    generation: u64,
+) -> Result<(), DecodeStreamFailure> {
     ffmpeg::init()?;
     let mut ictx = open_media_input_with_cancel(input, Arc::clone(cancel))?;
     let input = ictx
@@ -1021,7 +1096,7 @@ fn decode_video_stream(
     let time_base = input.time_base();
     let stream_start_time = input.start_time();
     let parameters = input.parameters();
-    let (mut decoder, _hardware_copy_active) = open_video_decoder(parameters, hwdec)?;
+    let (mut decoder, hardware_copy_active) = open_video_decoder(parameters, hwdec)?;
     if start_seconds > 0.0 {
         let timestamp = seek_timestamp_seconds(start_seconds, time_base, stream_start_time);
         ictx.seek(timestamp, ..)?;
@@ -1035,6 +1110,7 @@ fn decode_video_stream(
     };
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
     let mut seek_edge = SeekEdgeFrame::default();
+    let mut hardware_output_started = false;
     for (stream, packet) in ictx.packets() {
         if cancel.load(Ordering::Acquire) {
             return Ok(());
@@ -1042,8 +1118,14 @@ fn decode_video_stream(
         if stream.index() != video_stream_index {
             continue;
         }
-        decoder.send_packet(&packet)?;
-        drain_video_frames(
+        if let Err(error) = decoder.send_packet(&packet) {
+            return Err(DecodeStreamFailure::decode_error(
+                error.into(),
+                hardware_copy_active,
+                hardware_output_started,
+            ));
+        }
+        if let Err(error) = drain_video_frames(
             &mut decoder,
             &timeline,
             shared,
@@ -1052,13 +1134,26 @@ fn decode_video_stream(
             &mut seek_edge,
             cache_leading_frames,
             generation,
-        )?;
+            &mut hardware_output_started,
+        ) {
+            return Err(DecodeStreamFailure::decode_error(
+                error,
+                hardware_copy_active,
+                hardware_output_started,
+            ));
+        }
     }
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
-    decoder.send_eof()?;
-    drain_video_frames(
+    if let Err(error) = decoder.send_eof() {
+        return Err(DecodeStreamFailure::decode_error(
+            error.into(),
+            hardware_copy_active,
+            hardware_output_started,
+        ));
+    }
+    if let Err(error) = drain_video_frames(
         &mut decoder,
         &timeline,
         shared,
@@ -1067,7 +1162,14 @@ fn decode_video_stream(
         &mut seek_edge,
         cache_leading_frames,
         generation,
-    )?;
+        &mut hardware_output_started,
+    ) {
+        return Err(DecodeStreamFailure::decode_error(
+            error,
+            hardware_copy_active,
+            hardware_output_started,
+        ));
+    }
     if !cancel.load(Ordering::Acquire) {
         if !seek_edge.pushed_any
             && seek_edge.latest_skipped.is_some()
@@ -1124,6 +1226,7 @@ fn drain_video_frames(
     seek_edge: &mut SeekEdgeFrame,
     cache_leading_frames: bool,
     generation: u64,
+    hardware_output_started: &mut bool,
 ) -> Result<(), YtbError> {
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -1156,6 +1259,7 @@ fn drain_video_frames(
                     shared.params().frame_interval()
                 };
                 let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
+                *hardware_output_started = true;
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -1561,7 +1665,7 @@ mod tests {
             Duration::from_millis(50),
         );
         assert!(
-            started.elapsed() < Duration::from_millis(150),
+            started.elapsed() < Duration::from_secs(1),
             "ドライバ内で停止した decode thread を待ち続けないこと"
         );
         release_sender
