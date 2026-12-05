@@ -131,11 +131,11 @@ impl VideoColorMetadata {
     }
 }
 
-/// 8bit 輝度符号を正規化符号へ戻す。HDR10 系の既定は limited range。
-pub fn normalized_luma(y: u8, range: VideoColorRange) -> f64 {
+/// 正規化輝度符号（0.0〜1.0）を映像 range に従って展開する。
+pub fn normalized_luma(y: f64, range: VideoColorRange) -> f64 {
     match range {
-        VideoColorRange::Full => f64::from(y) / 255.0,
-        VideoColorRange::Limited => ((f64::from(y) - 16.0) / 219.0).clamp(0.0, 1.0),
+        VideoColorRange::Full => y,
+        VideoColorRange::Limited => ((y * 255.0 - 16.0) / 219.0).clamp(0.0, 1.0),
     }
 }
 
@@ -171,8 +171,8 @@ pub fn measure_peak_nits(frame: &Yuv420Frame, metadata: &VideoColorMetadata) -> 
     if !metadata.is_hdr() {
         return None;
     }
-    let max_y = frame.y.iter().copied().max()?;
-    let encoded = normalized_luma(max_y, metadata.range);
+    let normalized_max = frame.max_normalized_sample(&frame.y)?;
+    let encoded = normalized_luma(normalized_max, metadata.range);
     match metadata.transfer {
         HdrTransfer::Sdr => None,
         HdrTransfer::Pq => Some(pq_eotf_nits(encoded)),
@@ -258,6 +258,7 @@ mod tests {
         let frame = Yuv420Frame {
             width: 2,
             height: 2,
+            bit_depth: 8,
             y: vec![235, 128, 128, 128],
             u: vec![128],
             v: vec![128],
@@ -276,6 +277,7 @@ mod tests {
         let frame = Yuv420Frame {
             width: 2,
             height: 2,
+            bit_depth: 8,
             y: vec![235, 128, 128, 128],
             u: vec![128],
             v: vec![128],

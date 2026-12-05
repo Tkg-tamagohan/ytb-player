@@ -204,3 +204,12 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P7-HDR-007`: Extended sRGB Linear 出力は source peak 正規化を介さず絶対輝度から scRGB 線形値へ変換し、暗部を白飛びさせず高輝度を乗算後にクランプする。
 - `P7-HDR-008`: `hdr-compute-peak=no` では静的輝度メタデータまたは 1000nit 既定を使い、実測ピークを使わない。
 - `P7-HDR-009`: 実測ピーク輝度は表示フレームごとに保持され、先読みフレームやシーク前フレームの値で現在フレームをトーンマッピングしない。
+
+## Phase 8 の検証 ID
+
+- `P8-HW-001`: `*-copy` 相当の CPU 読み戻し経路では 10bit YUV420 入力を 8bit へ丸めず、16bit 左詰め平面として decode・cache・HDR 測定・GPU upload へ引き渡す。
+- `P8-HW-002`: `--hwdec=auto-copy` または個別 `*-copy` 指定で HW device / hwaccel 初期化に失敗したときは、起動失敗とせずソフトウェア decode で再生を継続する。
+- `P8-HW-003`: decode thread がドライバ内停止を疑う応答不能に陥っても、停止処理は bounded wait の後に worker thread だけを detach し、seek / 終了処理を indefinite join で塞がない。
+- `P8-HW-004`: D3D11VA、NVDEC、Vulkan の実 GPU での初期化成功、ハードウェアフレーム生成、および `av_hwframe_transfer_data` の実転送は、GPU の無い CI / Devin VM では未検証とする。
+- `P8-HW-005`: D3D11VA、NVDEC、Vulkan のゼロコピー相互運用は Phase 8 の保証対象外の別実験とし、ゼロコピー系指定は現時点ではソフトウェア decode へ退避する。
+

@@ -375,6 +375,7 @@ impl GpuYuvRenderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("ytb-player-video-device"),
+                required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
                 ..Default::default()
             })
             .await
@@ -686,16 +687,33 @@ impl GpuYuvRenderer {
     ) -> Result<([wgpu::Texture; 3], wgpu::Buffer, wgpu::BindGroup), YtbError> {
         let chroma_width = frame.chroma_width();
         let chroma_height = frame.chroma_height();
-        let y_texture = create_plane_texture(&self.device, "y", frame.width, frame.height);
-        let u_texture = create_plane_texture(&self.device, "u", chroma_width, chroma_height);
-        let v_texture = create_plane_texture(&self.device, "v", chroma_width, chroma_height);
-        write_plane(&self.queue, &y_texture, &frame.y, frame.width, frame.height);
+        let plane_format = if frame.bit_depth > 8 {
+            wgpu::TextureFormat::R16Unorm
+        } else {
+            wgpu::TextureFormat::R8Unorm
+        };
+        let bytes_per_sample = u32::from(frame.bytes_per_sample());
+        let y_texture =
+            create_plane_texture(&self.device, "y", frame.width, frame.height, plane_format);
+        let u_texture =
+            create_plane_texture(&self.device, "u", chroma_width, chroma_height, plane_format);
+        let v_texture =
+            create_plane_texture(&self.device, "v", chroma_width, chroma_height, plane_format);
+        write_plane(
+            &self.queue,
+            &y_texture,
+            &frame.y,
+            frame.width,
+            frame.height,
+            bytes_per_sample,
+        );
         write_plane(
             &self.queue,
             &u_texture,
             &frame.u,
             chroma_width,
             chroma_height,
+            bytes_per_sample,
         );
         write_plane(
             &self.queue,
@@ -703,6 +721,7 @@ impl GpuYuvRenderer {
             &frame.v,
             chroma_width,
             chroma_height,
+            bytes_per_sample,
         );
         let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("color-conversion-uniform"),
@@ -851,6 +870,7 @@ fn create_plane_texture(
     label: &str,
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -862,13 +882,20 @@ fn create_plane_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
 
-fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], width: u32, height: u32) {
+fn write_plane(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_sample: u32,
+) {
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -879,7 +906,7 @@ fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], width:
         data,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width),
+            bytes_per_row: Some(width * bytes_per_sample),
             rows_per_image: Some(height),
         },
         wgpu::Extent3d {
@@ -944,12 +971,16 @@ pub fn write_png(frame: &RgbaFrame, path: &std::path::Path) -> Result<(), YtbErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn rejects_zero_dimension_frame_before_creating_texture() {
         let frame = Yuv420Frame {
             width: 0,
             height: 0,
+            bit_depth: 8,
             y: vec![],
             u: vec![],
             v: vec![],
@@ -959,12 +990,14 @@ mod tests {
 
     #[test]
     fn renders_primary_red_offscreen() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
         let width = 4;
         let height = 4;
         // BT.601 limited range の純赤に近い YUV 値。
         let frame = Yuv420Frame {
             width,
             height,
+            bit_depth: 8,
             y: vec![81; (width * height) as usize],
             u: vec![90; ((width / 2) * (height / 2)) as usize],
             v: vec![240; ((width / 2) * (height / 2)) as usize],
@@ -998,6 +1031,7 @@ mod tests {
         Yuv420Frame {
             width: 2,
             height: 2,
+            bit_depth: 8,
             y: vec![y_value; 4],
             u: vec![128],
             v: vec![128],
@@ -1020,6 +1054,7 @@ mod tests {
 
     #[test]
     fn p7_hdr_007_extended_srgb_linear_uses_absolute_luminance() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
         let renderer = GpuYuvRenderer::new_headless().unwrap();
         let dark_frame = neutral_hdr_frame(49);
         let (_, _, dark) = renderer

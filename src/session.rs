@@ -13,7 +13,7 @@ use crate::demux::probe_stream_types;
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::{probe_video_file, VideoPlaybackHandle};
 use crate::hdr::{HdrTransfer, ToneMapping, YuvColorSpace};
-use crate::model::{AudioTrack, PlaybackControl, StreamManifest};
+use crate::model::{AudioTrack, HwDecodeMode, PlaybackControl, StreamManifest};
 use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
@@ -46,6 +46,7 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "border",
     "tone-mapping",
     "hdr-compute-peak",
+    "hwdec",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +109,7 @@ struct SessionCore {
     sid: SidSelection,
     tone_mapping: ToneMapping,
     hdr_compute_peak: bool,
+    hwdec: HwDecodeMode,
 }
 
 fn color_matrix_name(color_space: YuvColorSpace) -> &'static str {
@@ -203,6 +205,7 @@ impl PlayerSession {
                 sid: SidSelection::Auto,
                 tone_mapping: ToneMapping::Clip,
                 hdr_compute_peak: false,
+                hwdec: HwDecodeMode::No,
             }),
             event_tx,
             shutdown_tx,
@@ -232,6 +235,11 @@ impl PlayerSession {
         }
         self.window_link
             .set_hdr_options(tone_mapping, hdr_compute_peak);
+    }
+
+    /// 起動引数で与えられた hwdec 方針を保持する。
+    pub fn configure_hwdec(&self, hwdec: HwDecodeMode) {
+        self.core.lock().expect("session core poisoned").hwdec = hwdec;
     }
 
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
@@ -462,6 +470,7 @@ impl PlayerSession {
         let session = Arc::clone(self);
         let spec = self.sink.spec();
         let (ytdl_options, format_expression) = self.current_ytdl_options();
+        let hwdec = self.core.lock().expect("session core poisoned").hwdec;
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut core = self.core.lock().expect("session core poisoned");
@@ -478,6 +487,7 @@ impl PlayerSession {
                 &ytdl_options,
                 &format_expression,
                 Some(cancel),
+                hwdec,
             );
             match result {
                 Ok(media) => session.finish_media_load(generation, media, start, resume_paused),
@@ -1035,6 +1045,7 @@ impl PlayerSession {
             "border" => Some(Value::Bool(self.window_link.window_control_state().border)),
             "tone-mapping" => Some(Value::String(core.tone_mapping.as_mpv_name().to_string())),
             "hdr-compute-peak" => Some(Value::Bool(core.hdr_compute_peak)),
+            "hwdec" => Some(Value::String(core.hwdec.as_mpv_name().to_string())),
             "video-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 let metadata = video.shared().color_metadata();
@@ -1277,6 +1288,9 @@ impl PlayerSession {
                 };
                 self.window_link
                     .set_hdr_options(tone_mapping, hdr_compute_peak);
+            }),
+            "hwdec" => value.as_str().and_then(HwDecodeMode::parse).map(|hwdec| {
+                self.core.lock().expect("session core poisoned").hwdec = hwdec;
             }),
             _ => None,
         };
@@ -1831,6 +1845,7 @@ fn load_media_file(
     path: &Path,
     output_spec: crate::model::AudioSpec,
     start: f64,
+    hwdec: HwDecodeMode,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let (has_audio, has_video) = probe_stream_types(path)?;
     if !has_audio && !has_video {
@@ -1850,7 +1865,11 @@ fn load_media_file(
         None
     };
     let video = if has_video {
-        Some(Arc::new(VideoPlaybackHandle::start(path, start)?))
+        Some(Arc::new(VideoPlaybackHandle::start_input(
+            crate::model::MediaInput::local(path),
+            start,
+            hwdec,
+        )?))
     } else {
         None
     };
@@ -1889,9 +1908,10 @@ fn load_media_target(
     ytdl_options: &YtdlOptions,
     format_expression: &str,
     cancel: Option<Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !should_resolve_with_ytdl(url, ytdl_options.enabled) {
-        return load_media_file(Path::new(url), output_spec, start);
+        return load_media_file(Path::new(url), output_spec, start, hwdec);
     }
     let resolver = match cancel.clone() {
         Some(cancel) => YtdlResolver::with_cancel(ytdl_options.clone(), cancel),
@@ -1905,9 +1925,11 @@ fn load_media_target(
         format_expression,
         &resolver,
         cancel.as_ref(),
+        hwdec,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_media_target_with_resolver(
     url: &str,
     output_spec: crate::model::AudioSpec,
@@ -1916,6 +1938,7 @@ fn load_media_target_with_resolver(
     format_expression: &str,
     resolver: &dyn StreamResolver,
     cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
@@ -1925,6 +1948,7 @@ fn load_media_target_with_resolver(
         format_expression,
         resolver,
         cancel,
+        hwdec,
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -1937,12 +1961,14 @@ fn load_media_target_with_resolver(
                 format_expression,
                 resolver,
                 cancel,
+                hwdec,
             )
         }
         result => result,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_resolved_media_once(
     url: &str,
     output_spec: crate::model::AudioSpec,
@@ -1951,6 +1977,7 @@ fn load_resolved_media_once(
     format_expression: &str,
     resolver: &dyn StreamResolver,
     cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -1958,7 +1985,7 @@ fn load_resolved_media_once(
             "loadfile がキャンセルされました".to_string(),
         ));
     }
-    load_stream_manifest(&manifest, output_spec, start, ytdl_options, cancel)
+    load_stream_manifest(&manifest, output_spec, start, ytdl_options, cancel, hwdec)
 }
 
 fn should_resolve_with_ytdl(url: &str, enabled: bool) -> bool {
@@ -2009,6 +2036,7 @@ fn load_stream_manifest(
     start: f64,
     ytdl_options: &YtdlOptions,
     cancel: Option<&Arc<AtomicBool>>,
+    hwdec: HwDecodeMode,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !manifest.has_media() {
         return Err(crate::error::YtbError::InvalidInput(
@@ -2023,6 +2051,7 @@ fn load_stream_manifest(
                 source.to_media_input(&ytdl_options.lavf_options),
                 start,
                 cancel.cloned(),
+                hwdec,
             )
             .map(Arc::new)
         })
@@ -2615,6 +2644,7 @@ mod tests {
             "bestaudio",
             &resolver,
             None,
+            HwDecodeMode::No,
         )
         .unwrap();
         assert_eq!(resolver.calls.load(Ordering::Acquire), 2);
@@ -2641,6 +2671,7 @@ mod tests {
             "bestaudio",
             &resolver,
             None,
+            HwDecodeMode::No,
         )
         .is_err());
         assert_eq!(resolver.calls.load(Ordering::Acquire), 1);

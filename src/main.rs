@@ -64,6 +64,8 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
             options.ytdl_options.clone(),
         );
         session.configure_hdr_options(options.tone_mapping, options.hdr_compute_peak);
+        session.configure_hwdec(options.hwdec);
+        session.configure_hwdec(options.hwdec);
         session
             .window_link()
             .configure_window_control(ytb_player::window::WindowControlState {

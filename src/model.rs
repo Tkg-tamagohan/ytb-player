@@ -116,6 +116,47 @@ impl StreamManifest {
     }
 }
 
+/// mpv `--hwdec` から解釈したハードウェア decode 方針。
+/// Phase 8 で保証するのは `*-copy` の CPU 読み戻しだけで、
+/// ゼロコピー指定は別実験としてソフトウェア decode へ退避する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwDecodeMode {
+    No,
+    Auto,
+    AutoCopy,
+    D3d11vaCopy,
+    NvdecCopy,
+    VulkanCopy,
+    ZeroCopyExperimental,
+}
+
+impl HwDecodeMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "no" => Some(Self::No),
+            "auto" => Some(Self::Auto),
+            "auto-copy" | "auto-copy-safe" => Some(Self::AutoCopy),
+            "d3d11va-copy" | "dxva2-copy" => Some(Self::D3d11vaCopy),
+            "nvdec-copy" | "cuda-copy" => Some(Self::NvdecCopy),
+            "vulkan-copy" => Some(Self::VulkanCopy),
+            "d3d11va" | "dxva2" | "nvdec" | "cuda" | "vulkan" => Some(Self::ZeroCopyExperimental),
+            _ => None,
+        }
+    }
+
+    pub fn as_mpv_name(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Auto => "auto",
+            Self::AutoCopy => "auto-copy",
+            Self::D3d11vaCopy => "d3d11va-copy",
+            Self::NvdecCopy => "nvdec-copy",
+            Self::VulkanCopy => "vulkan-copy",
+            Self::ZeroCopyExperimental => "zero-copy-experimental",
+        }
+    }
+}
+
 /// PCM キューへの追加がキャンセルまたは形式不正で中断されたことを示す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamingPcmPushError;
@@ -299,12 +340,14 @@ impl StreamingPcmBuffer {
     }
 }
 
-/// 8bit YUV420P の映像フレーム。
-/// 各平面は行詰めされていない連続バイト列とする。
+/// YUV420P の映像フレーム。
+/// 8bit では 1 画素 1 バイト、9bit 超では little-endian の 1 画素 2 バイトで保持する。
+/// 9bit 超の値は 16bit 正規化へ左詰めし、下位 bit を丸めず decode 時の色深度を保つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Yuv420Frame {
     pub width: u32,
     pub height: u32,
+    pub bit_depth: u8,
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
@@ -331,9 +374,19 @@ impl Yuv420Frame {
         let height = usize::try_from(self.height).map_err(|_| {
             crate::error::YtbError::InvalidInput("高さが usize に収まりません".into())
         })?;
-        let y_len = width.checked_mul(height).ok_or_else(|| {
-            crate::error::YtbError::InvalidInput("YUV420 フレーム寸法が大きすぎます".into())
-        })?;
+        if !(8..=16).contains(&self.bit_depth) {
+            return Err(crate::error::YtbError::InvalidInput(format!(
+                "YUV420 bit depth が不正です: {}",
+                self.bit_depth
+            )));
+        }
+        let bytes_per_sample = usize::from(self.bytes_per_sample());
+        let y_len = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(bytes_per_sample))
+            .ok_or_else(|| {
+                crate::error::YtbError::InvalidInput("YUV420 フレーム寸法が大きすぎます".into())
+            })?;
         let c_len = usize::try_from(self.chroma_width())
             .ok()
             .and_then(|cw| {
@@ -341,6 +394,7 @@ impl Yuv420Frame {
                     .ok()
                     .and_then(|ch| cw.checked_mul(ch))
             })
+            .and_then(|pixels| pixels.checked_mul(bytes_per_sample))
             .ok_or_else(|| {
                 crate::error::YtbError::InvalidInput("YUV420  chroma 寸法が大きすぎます".into())
             })?;
@@ -353,6 +407,29 @@ impl Yuv420Frame {
             )));
         }
         Ok(())
+    }
+
+    pub fn bytes_per_sample(&self) -> u8 {
+        if self.bit_depth > 8 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// 最大符号を 0.0〜1.0 の正規化値で返す。
+    /// 9bit 超は little-endian 16bit 左詰め表現を読む。
+    pub fn max_normalized_sample(&self, plane: &[u8]) -> Option<f64> {
+        if self.bit_depth <= 8 {
+            return plane.iter().copied().max().map(|v| f64::from(v) / 255.0);
+        }
+        plane
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .max()
+            .map(|v| f64::from(v) / 65535.0)
     }
 }
 
@@ -600,6 +677,7 @@ mod frame_cache_tests {
             frame: Yuv420Frame {
                 width,
                 height,
+                bit_depth: 8,
                 y: vec![0; y_size],
                 u: vec![0; chroma],
                 v: vec![0; chroma],
@@ -683,6 +761,7 @@ mod frame_cache_tests {
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
+                bit_depth: 8,
                 y: vec![0; 4],
                 u: vec![0; 1],
                 v: vec![0; 1],
@@ -704,6 +783,7 @@ mod tests {
             let frame = Yuv420Frame {
                 width,
                 height,
+                bit_depth: 8,
                 y: vec![],
                 u: vec![],
                 v: vec![],
@@ -717,6 +797,7 @@ mod tests {
         let frame = Yuv420Frame {
             width: u32::MAX,
             height: 2,
+            bit_depth: 8,
             y: vec![],
             u: vec![],
             v: vec![],
