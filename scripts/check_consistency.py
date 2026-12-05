@@ -16,6 +16,8 @@ SHARED = {"model", "protocol", "ringbuf", "error"}
 
 CFG_ATTR_START = re.compile(r"#\s*\[\s*cfg\s*\(")
 MODULE_REF = re.compile(r"\b(?:crate|ytb_player|super)::([A-Za-z_][A-Za-z0-9_]*)")
+MODULE_GROUP_START = re.compile(r"\b(?:crate|ytb_player|super)::\s*\{")
+IDENT_CHAR = re.compile(r"[A-Za-z0-9_]")
 
 
 def module_name_of(path: Path) -> str:
@@ -111,7 +113,7 @@ def mask_rust_noncode(text: str) -> str:
             first = quote_index + 1
             end: int | None = None
             if first < len(text) and text[first] == "\\":
-                cursor = first + 1
+                cursor = first + 2
                 limit = min(len(text), first + 13)
                 while cursor < limit:
                     if text[cursor] == "'":
@@ -184,10 +186,13 @@ def cfg_mentions_test(expr: str) -> bool:
         return True
     if unwrap_cfg_call(expr, "not") is not None:
         return False
-    for name in ("all", "any"):
-        inner = unwrap_cfg_call(expr, name)
-        if inner is not None:
-            return any(cfg_mentions_test(part) for part in split_cfg_parts(inner))
+    inner = unwrap_cfg_call(expr, "all")
+    if inner is not None:
+        return any(cfg_mentions_test(part) for part in split_cfg_parts(inner))
+    inner = unwrap_cfg_call(expr, "any")
+    if inner is not None:
+        parts = split_cfg_parts(inner)
+        return bool(parts) and all(cfg_mentions_test(part) for part in parts)
     return False
 
 
@@ -211,6 +216,27 @@ def skip_attribute(masked: str, start: int) -> int:
     return len(masked)
 
 
+def balanced_brace_end(masked: str, open_index: int) -> int:
+    depth = 0
+    cursor = open_index
+    while cursor < len(masked):
+        if masked[cursor] == "{":
+            depth += 1
+        elif masked[cursor] == "}":
+            depth -= 1
+            if depth == 0:
+                return cursor + 1
+        cursor += 1
+    return len(masked)
+
+
+def is_semicolon_terminated_item(prefix: str) -> bool:
+    tokens = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", prefix)
+    if any(token in {"fn", "mod", "impl", "trait", "enum", "struct", "union"} for token in tokens):
+        return False
+    return any(token in {"use", "const", "static", "type", "extern"} for token in tokens)
+
+
 def find_item_end(masked: str, start: int) -> int:
     cursor = start
     while cursor < len(masked):
@@ -224,22 +250,29 @@ def find_item_end(masked: str, start: int) -> int:
         break
 
     item_start = cursor
+    paren_depth = 0
+    bracket_depth = 0
     while cursor < len(masked):
         char = masked[cursor]
-        if char == ";":
-            return cursor + 1
-        if char == "{":
-            depth = 1
-            cursor += 1
-            while cursor < len(masked) and depth:
-                if masked[cursor] == "{":
-                    depth += 1
-                elif masked[cursor] == "}":
-                    depth -= 1
-                cursor += 1
-            return cursor
+        if char == "(":
+            paren_depth += 1
+        elif char == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif char == "[":
+            bracket_depth += 1
+        elif char == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif paren_depth == 0 and bracket_depth == 0:
+            if char == ";":
+                return cursor + 1
+            if char == "{":
+                end = balanced_brace_end(masked, cursor)
+                if is_semicolon_terminated_item(masked[item_start:cursor]):
+                    cursor = end
+                    continue
+                return end
         cursor += 1
-    return len(masked) if item_start < len(masked) else len(masked)
+    return len(masked)
 
 
 def strip_cfg_test(text: str) -> str:
@@ -263,13 +296,50 @@ def strip_cfg_test(text: str) -> str:
     return "".join(output)
 
 
+def grouped_module_refs(masked: str, known_mods: set[str], src_mod: str) -> set[str]:
+    refs: set[str] = set()
+    for match in MODULE_GROUP_START.finditer(masked):
+        open_index = match.end() - 1
+        depth = 1
+        cursor = open_index + 1
+        expect_module = True
+        while cursor < len(masked) and depth:
+            char = masked[cursor]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+            elif depth == 1:
+                if expect_module:
+                    if char.isspace():
+                        pass
+                    elif char.isalpha() or char == "_":
+                        end = cursor + 1
+                        while end < len(masked) and IDENT_CHAR.fullmatch(masked[end]):
+                            end += 1
+                        module = masked[cursor:end]
+                        if module in known_mods and module != src_mod:
+                            refs.add(module)
+                        expect_module = False
+                        cursor = end
+                        continue
+                    else:
+                        expect_module = False
+                elif char == ",":
+                    expect_module = True
+            cursor += 1
+    return refs
+
+
 def dependency_refs(text: str, known_mods: set[str], src_mod: str) -> set[str]:
     masked = mask_rust_noncode(text)
-    return {
+    refs = {
         match.group(1)
         for match in MODULE_REF.finditer(masked)
         if match.group(1) in known_mods and match.group(1) != src_mod
     }
+    refs.update(grouped_module_refs(masked, known_mods, src_mod))
+    return refs
 
 
 def check_layers_and_cycles() -> list[str]:

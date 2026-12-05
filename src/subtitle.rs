@@ -740,6 +740,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
@@ -949,7 +950,10 @@ mod tests {
     fn p9a_avio_005_parallel_ensure_waits_for_loading_track() {
         let (seen_sender, seen_receiver) = mpsc::channel();
         let (release_sender, release_receiver) = mpsc::channel();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let server_request_count = Arc::clone(&request_count);
         let url = start_test_server(move |_, stream| {
+            server_request_count.fetch_add(1, Ordering::AcqRel);
             seen_sender.send(()).unwrap();
             release_receiver.recv().unwrap();
             write_http_response(stream, 200, "OK", TEST_VTT);
@@ -963,19 +967,22 @@ mod tests {
             .expect("first subtitle load did not reach the test server");
 
         let second_track = track.clone();
-        let (second_started_sender, second_started_receiver) = mpsc::channel();
+        let (second_done_sender, second_done_receiver) = mpsc::channel();
         let second = thread::spawn(move || {
-            second_started_sender.send(()).unwrap();
-            second_track.ensure_loaded_with_cancel(None)
+            let loaded = second_track.ensure_loaded_with_cancel(None);
+            second_done_sender.send(()).unwrap();
+            loaded
         });
-        second_started_receiver
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
+        assert!(matches!(
+            second_done_receiver.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         release_sender.send(()).unwrap();
 
         assert!(first.join().unwrap());
         assert!(second.join().unwrap());
         assert!(track.ensure_loaded());
+        assert_eq!(request_count.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -998,14 +1005,16 @@ mod tests {
         let waiter_track = track.clone();
         let waiter_cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&waiter_cancel);
-        let (waiter_started_sender, waiter_started_receiver) = mpsc::channel();
+        let (waiter_done_sender, waiter_done_receiver) = mpsc::channel();
         let waiter = thread::spawn(move || {
-            waiter_started_sender.send(()).unwrap();
-            waiter_track.ensure_loaded_with_cancel(Some(&thread_cancel))
+            let loaded = waiter_track.ensure_loaded_with_cancel(Some(&thread_cancel));
+            waiter_done_sender.send(()).unwrap();
+            loaded
         });
-        waiter_started_receiver
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
+        assert!(matches!(
+            waiter_done_receiver.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         waiter_cancel.store(true, Ordering::Release);
         assert!(!waiter.join().unwrap());
 

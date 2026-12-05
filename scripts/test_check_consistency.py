@@ -71,6 +71,33 @@ fn production() {}
         self.assertIn("fn f", masked)
         self.assertIn("str", masked)
 
+    def test_escaped_quote_and_array_signature_cfg_item_is_removed(self) -> None:
+        source = r"""#[cfg(test)]
+fn test_helper(buf: [u8; 4]) -> [u8; 4] {
+    let quote = '\'';
+    if matches!(quote, '\'' | '}') {}
+    crate::session::test_only();
+    buf
+}
+fn production() {}
+"""
+        stripped = check_consistency.strip_cfg_test(source)
+        self.assertNotIn("test_helper", stripped)
+        self.assertNotIn("test_only", stripped)
+        self.assertIn("fn production()", stripped)
+
+    def test_cfg_test_use_and_const_items_are_removed_to_semicolon(self) -> None:
+        source = """#[cfg(test)]
+use crate::session::{TestOnly, helper as renamed};
+#[cfg(test)]
+const TEST_CONFIG: Config = Config { enabled: true };
+fn production() {}
+"""
+        stripped = check_consistency.strip_cfg_test(source)
+        self.assertNotIn("TestOnly", stripped)
+        self.assertNotIn("TEST_CONFIG", stripped)
+        self.assertIn("fn production()", stripped)
+
 
 class DependencyCheckTests(unittest.TestCase):
     def run_check(
@@ -161,6 +188,44 @@ class DependencyCheckTests(unittest.TestCase):
             set(),
         )
         self.assertFalse(any("must not depend" in error for error in errors), errors)
+
+    def test_cfg_any_windows_test_contents_create_dependency_edges(self) -> None:
+        errors = self.run_check(
+            {
+                "upper.rs": "pub fn upper() {}\n",
+                "domain.rs": "#[cfg(any(windows, test))]\nfn platform_helper() {\nuse crate::upper::upper;\n}\n",
+            },
+            {"upper"},
+            {"domain"},
+            set(),
+        )
+        self.assertTrue(any("domain module 'domain' must not depend on upper 'upper'" in error for error in errors), errors)
+
+    def test_braced_crate_use_refs_are_extracted(self) -> None:
+        errors = self.run_check(
+            {
+                "upper.rs": "pub fn upper() {}\n",
+                "domain.rs": "use crate::{model::Model, upper::upper};\n",
+                "model.rs": "pub struct Model;\n",
+            },
+            {"upper"},
+            {"domain"},
+            {"model"},
+        )
+        self.assertTrue(any("domain module 'domain' must not depend on upper 'upper'" in error for error in errors), errors)
+
+    def test_nested_braced_super_use_refs_are_extracted(self) -> None:
+        errors = self.run_check(
+            {
+                "upper.rs": "pub fn upper() {}\n",
+                "domain.rs": "use super::{model::{Model, Other}, upper::upper};\n",
+                "model.rs": "pub struct Model;\n",
+            },
+            {"upper"},
+            {"domain"},
+            {"model"},
+        )
+        self.assertTrue(any("domain module 'domain' must not depend on upper 'upper'" in error for error in errors), errors)
 
 
 if __name__ == "__main__":
