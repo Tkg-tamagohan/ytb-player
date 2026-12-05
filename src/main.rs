@@ -1,5 +1,10 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use tracing_subscriber::fmt::MakeWriter;
 use ytb_player::cli::{parse_args, CliMode, PlayerOptions};
 
 fn main() {
@@ -32,16 +37,14 @@ fn main() {
             print!("{}", ytb_player::audio::audio_device_help());
         }
         CliMode::Player(options) => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-                )
-                .init();
+            if let Err(error) = initialize_logging(&options) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
             let exit_code = if options.force_window {
-                run_windowed_player(options)
+                run_windowed_player(*options)
             } else {
-                run_ipc_only_player(options)
+                run_ipc_only_player(*options)
             };
             std::process::exit(exit_code);
         }
@@ -49,7 +52,7 @@ fn main() {
 }
 
 fn run_ipc_only_player(options: PlayerOptions) -> i32 {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime を構築できること");
@@ -65,6 +68,11 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
         );
         session.configure_hdr_options(options.tone_mapping, options.hdr_compute_peak);
         session.configure_hwdec(options.hwdec);
+        session.configure_cache_options(
+            options.demuxer_max_bytes,
+            options.demuxer_max_back_bytes,
+            options.wheel_volume_delta,
+        );
         session
             .window_link()
             .configure_window_control(ytb_player::window::WindowControlState {
@@ -97,6 +105,11 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
     );
     session.configure_hdr_options(options.tone_mapping, options.hdr_compute_peak);
     session.configure_hwdec(options.hwdec);
+    session.configure_cache_options(
+        options.demuxer_max_bytes,
+        options.demuxer_max_back_bytes,
+        options.wheel_volume_delta,
+    );
     session
         .window_link()
         .configure_window_control(ytb_player::window::WindowControlState {
@@ -110,7 +123,7 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
     let endpoint = options.ipc_server.clone();
     let server_session = std::sync::Arc::clone(&session);
     let server_thread = thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio runtime を構築できること");
@@ -134,4 +147,79 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
         return 1;
     }
     server_exit
+}
+
+fn initialize_logging(options: &PlayerOptions) -> io::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    if let Some(path) = &options.log_file {
+        let file = open_log_file(path)?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(SharedLogWriter::new(file))
+            .with_ansi(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+    Ok(())
+}
+
+fn open_log_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+struct SharedLogWriter {
+    file: Arc<Mutex<File>>,
+}
+
+impl SharedLogWriter {
+    fn new(file: File) -> Self {
+        Self {
+            file: Arc::new(Mutex::new(file)),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for SharedLogWriter {
+    type Writer = SharedLogWriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedLogWriterGuard {
+            file: Arc::clone(&self.file),
+        }
+    }
+}
+
+struct SharedLogWriterGuard {
+    file: Arc<Mutex<File>>,
+}
+
+impl Write for SharedLogWriterGuard {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file
+            .lock()
+            .map_err(|_| io::Error::other("log file lock poisoned"))?
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file
+            .lock()
+            .map_err(|_| io::Error::other("log file lock poisoned"))?
+            .flush()
+    }
 }

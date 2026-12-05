@@ -12,7 +12,7 @@ pub enum CliMode {
     Version,
     RenderFrame { input: PathBuf, output: PathBuf },
     AudioDeviceHelp,
-    Player(PlayerOptions),
+    Player(Box<PlayerOptions>),
 }
 
 /// プレイヤー起動オプション。
@@ -32,13 +32,25 @@ pub struct PlayerOptions {
     pub tone_mapping: ToneMapping,
     pub hdr_compute_peak: bool,
     pub hwdec: HwDecodeMode,
+    pub demuxer_max_bytes: Option<u64>,
+    pub demuxer_max_back_bytes: Option<u64>,
+    pub wheel_volume_delta: f64,
+    pub log_file: Option<PathBuf>,
     pub ytdl_options: YtdlOptions,
 }
+
+/// mpv 互換プレイヤー起動オプションの別名。
+pub type CliOptions = PlayerOptions;
 
 /// mpv 互換起動引数のうち現行実装が使う範囲を解釈する。
 /// 未知引数は警告して無視する。
 pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
-    if args.len() == 1 {
+    if args.len() == 1
+        || args
+            .iter()
+            .skip(1)
+            .any(|arg| matches!(arg.as_str(), "--version" | "-V" | "-v"))
+    {
         return Ok(CliMode::Version);
     }
     if args.len() == 4 && args[1] == "--render-frame" {
@@ -65,6 +77,10 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut tone_mapping = ToneMapping::Clip;
     let mut hdr_compute_peak = false;
     let mut hwdec = HwDecodeMode::No;
+    let mut demuxer_max_bytes = None;
+    let mut demuxer_max_back_bytes = None;
+    let mut wheel_volume_delta = 5.0;
+    let mut log_file = None;
     let mut ytdl_enabled = false;
     let mut ytdl_format = String::new();
     let mut ytdl_path = "yt-dlp".to_string();
@@ -106,8 +122,23 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
                     if !path.is_empty() {
                         ytdl_path = path.to_string();
                     }
+                } else if let Some(delta) = entry.strip_prefix("wheel-volume_delta=") {
+                    if let Ok(delta) = delta.parse::<f64>() {
+                        if delta.is_finite() {
+                            wheel_volume_delta = delta.clamp(1.0, 20.0);
+                        }
+                    }
                 }
             }
+        } else if let Some(value) = arg.strip_prefix("--demuxer-max-bytes=") {
+            demuxer_max_bytes = Some(parse_size_bytes(value, "--demuxer-max-bytes")?);
+        } else if let Some(value) = arg.strip_prefix("--demuxer-max-back-bytes=") {
+            demuxer_max_back_bytes = Some(parse_size_bytes(value, "--demuxer-max-back-bytes")?);
+        } else if let Some(value) = arg.strip_prefix("--log-file=") {
+            if value.is_empty() {
+                return Err("--log-file must not be empty".to_string());
+            }
+            log_file = Some(PathBuf::from(value));
         } else if let Some(value) = arg.strip_prefix("--ytdl-raw-options=") {
             ytdl_raw_options.push(value.to_string());
         } else if let Some(value) = arg.strip_prefix("--tone-mapping=") {
@@ -133,13 +164,16 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         } else if is_known_compat_argument(arg) {
             // 個別に解釈しない既知の互換引数は警告せず無視する。
         } else {
-            eprintln!("warning: unknown mpv-compatible argument ignored: {arg}");
+            eprintln!(
+                "warning: unknown mpv-compatible argument ignored: {}",
+                redact_cli_argument_value(arg)
+            );
         }
     }
     let Some(ipc_server) = ipc_server else {
         return Err("missing --input-ipc-server=<path>".to_string());
     };
-    Ok(CliMode::Player(PlayerOptions {
+    Ok(CliMode::Player(Box::new(PlayerOptions {
         ipc_server,
         keep_open,
         volume,
@@ -154,6 +188,10 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         tone_mapping,
         hdr_compute_peak,
         hwdec,
+        demuxer_max_bytes,
+        demuxer_max_back_bytes,
+        wheel_volume_delta,
+        log_file,
         ytdl_options: YtdlOptions {
             enabled: ytdl_enabled,
             executable: ytdl_path,
@@ -161,7 +199,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
             raw_options: ytdl_raw_options,
             lavf_options,
         },
-    }))
+    })))
 }
 
 fn split_mpv_csv(value: &str) -> Vec<String> {
@@ -183,6 +221,32 @@ fn split_mpv_csv(value: &str) -> Vec<String> {
     }
     output.push(current);
     output
+}
+
+fn parse_size_bytes(value: &str, name: &str) -> Result<u64, String> {
+    let invalid = || format!("{name} must be a byte size: {value}");
+    let split_at = value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len());
+    if split_at == 0 {
+        return Err(invalid());
+    }
+    let number = value[..split_at].parse::<u64>().map_err(|_| invalid())?;
+    let multiplier = match &value[split_at..] {
+        "" | "B" => 1_u64,
+        "K" | "KiB" => 1024,
+        "M" | "MiB" => 1024_u64.pow(2),
+        "G" | "GiB" => 1024_u64.pow(3),
+        _ => return Err(invalid()),
+    };
+    number.checked_mul(multiplier).ok_or_else(invalid)
+}
+
+fn redact_cli_argument_value(arg: &str) -> String {
+    match arg.split_once('=') {
+        Some((key, _)) => format!("{key}=<redacted>"),
+        None => arg.to_string(),
+    }
 }
 
 fn parse_finite(value: &str, name: &str) -> Result<f64, String> {
@@ -212,6 +276,10 @@ fn is_known_compat_argument(arg: &str) -> bool {
         || arg.starts_with("--title=")
         || arg.starts_with("--stream-lavf-o-append=")
         || arg.starts_with("--log-file=")
+        || arg.starts_with("--demuxer-max-bytes=")
+        || arg.starts_with("--demuxer-max-back-bytes=")
+        || arg == "--load-stats-overlay"
+        || arg.starts_with("--load-stats-overlay=")
         || arg.starts_with("--script-opts=")
         || arg.starts_with("--ytdl-raw-options=")
         || arg.starts_with("--script=")
@@ -321,5 +389,69 @@ mod tests {
             options.ytdl_options.lavf_options.get("timeout"),
             Some(&"5000000".to_string())
         );
+    }
+
+    #[test]
+    fn p9_cli_001_version_flag_wins_at_any_position() {
+        for flag in ["--version", "-V", "-v"] {
+            let mode = parse_args(&[
+                "ytb-player".to_string(),
+                "--input-ipc-server=x".to_string(),
+                flag.to_string(),
+                "--hwdec=invalid".to_string(),
+            ])
+            .unwrap();
+            assert!(matches!(mode, CliMode::Version));
+        }
+    }
+
+    #[test]
+    fn p9_cli_002_yt_browser_startup_options_are_parsed() {
+        let mode = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--hwdec=auto-safe".to_string(),
+            "--demuxer-max-bytes=48MiB".to_string(),
+            "--demuxer-max-back-bytes=16MiB".to_string(),
+            "--load-stats-overlay=no".to_string(),
+            "--script-opts=ytdl_hook-ytdl_path=yt-dlp,wheel-volume_delta=25".to_string(),
+            "--log-file=C:\\logs\\ytb-player.log".to_string(),
+        ])
+        .unwrap();
+        let CliMode::Player(options) = mode else {
+            panic!("player mode になること");
+        };
+        assert_eq!(options.hwdec, HwDecodeMode::AutoSafe);
+        assert_eq!(options.demuxer_max_bytes, Some(48 * 1024 * 1024));
+        assert_eq!(options.demuxer_max_back_bytes, Some(16 * 1024 * 1024));
+        assert_eq!(options.wheel_volume_delta, 20.0);
+        assert_eq!(
+            options.log_file,
+            Some(PathBuf::from("C:\\logs\\ytb-player.log"))
+        );
+    }
+
+    #[test]
+    fn p9_cli_003_size_suffixes_and_invalid_values() {
+        assert_eq!(parse_size_bytes("123", "x"), Ok(123));
+        assert_eq!(parse_size_bytes("2B", "x"), Ok(2));
+        assert_eq!(parse_size_bytes("2K", "x"), Ok(2048));
+        assert_eq!(parse_size_bytes("2KiB", "x"), Ok(2048));
+        assert_eq!(parse_size_bytes("3M", "x"), Ok(3 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("3MiB", "x"), Ok(3 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("2G", "x"), Ok(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("2GiB", "x"), Ok(2 * 1024 * 1024 * 1024));
+        assert!(parse_size_bytes("1KB", "x").is_err());
+        assert!(parse_size_bytes("abc", "x").is_err());
+    }
+
+    #[test]
+    fn p9_sec_cli_001_unknown_argument_value_is_redacted() {
+        assert_eq!(
+            redact_cli_argument_value("--proxy-auth=user:password"),
+            "--proxy-auth=<redacted>"
+        );
+        assert_eq!(redact_cli_argument_value("--idle=yes"), "--idle=<redacted>");
+        assert_eq!(redact_cli_argument_value("--idle"), "--idle");
     }
 }

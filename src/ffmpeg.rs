@@ -328,7 +328,7 @@ impl HardwareCopyBackend {
 
 fn hardware_candidates(mode: HwDecodeMode) -> Vec<HardwareCopyBackend> {
     match mode {
-        HwDecodeMode::Auto | HwDecodeMode::AutoCopy => vec![
+        HwDecodeMode::Auto | HwDecodeMode::AutoCopy | HwDecodeMode::AutoSafe => vec![
             HardwareCopyBackend::D3d11va,
             HardwareCopyBackend::Nvdec,
             HardwareCopyBackend::Vulkan,

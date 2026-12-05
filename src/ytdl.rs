@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -38,15 +38,27 @@ impl Default for YtdlOptions {
     }
 }
 
+/// yt-dlp stderr から抽出した診断ログ行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtdlDiagnostic {
+    pub level: String,
+    pub text: String,
+}
+
 /// yt-dlp 解決器の境界。テストではプロセスを使わない偽解決器を注入する。
 pub trait StreamResolver: Send + Sync {
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError>;
+
+    fn take_diagnostics(&self) -> Vec<YtdlDiagnostic> {
+        Vec::new()
+    }
 }
 
 /// 実際の yt-dlp プロセスを呼ぶ解決器。
 pub struct YtdlResolver {
     options: YtdlOptions,
     cancel: Option<Arc<AtomicBool>>,
+    diagnostics: Mutex<Vec<YtdlDiagnostic>>,
 }
 
 impl YtdlResolver {
@@ -54,6 +66,7 @@ impl YtdlResolver {
         Self {
             options,
             cancel: None,
+            diagnostics: Mutex::new(Vec::new()),
         }
     }
 
@@ -61,6 +74,7 @@ impl YtdlResolver {
         Self {
             options,
             cancel: Some(cancel),
+            diagnostics: Mutex::new(Vec::new()),
         }
     }
 
@@ -84,6 +98,15 @@ impl YtdlResolver {
 }
 
 impl StreamResolver for YtdlResolver {
+    fn take_diagnostics(&self) -> Vec<YtdlDiagnostic> {
+        std::mem::take(
+            &mut self
+                .diagnostics
+                .lock()
+                .expect("yt-dlp diagnostics poisoned"),
+        )
+    }
+
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError> {
         let args = self.resolution_args(url, format_expression);
         let mut command = Command::new(&self.options.executable);
@@ -154,6 +177,10 @@ impl StreamResolver for YtdlResolver {
             stdout,
             stderr,
         };
+        *self
+            .diagnostics
+            .lock()
+            .expect("yt-dlp diagnostics poisoned") = extract_ytdl_diagnostics(&output.stderr);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail =
@@ -171,6 +198,241 @@ impl StreamResolver for YtdlResolver {
         validate_resolved_manifest_urls(&manifest)?;
         Ok(manifest)
     }
+}
+
+fn extract_ytdl_diagnostics(stderr: &[u8]) -> Vec<YtdlDiagnostic> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter_map(|line| {
+            let level = if line.contains("ERROR:") {
+                "error"
+            } else if line.contains("WARNING:") {
+                "warn"
+            } else {
+                return None;
+            };
+            let mut text = redact_ytdl_sensitive_text(line);
+            text.push('\n');
+            Some(YtdlDiagnostic {
+                level: level.to_string(),
+                text,
+            })
+        })
+        .collect()
+}
+
+fn redact_ytdl_sensitive_text(text: &str) -> String {
+    redact_key_values(&redact_bearer_tokens(&redact_url_userinfo(text)))
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(relative_scheme_end) = text[cursor..].find("://") else {
+            output.push_str(&text[cursor..]);
+            break;
+        };
+        let scheme_end = cursor + relative_scheme_end;
+        let authority_start = scheme_end + 3;
+        output.push_str(&text[cursor..authority_start]);
+        let authority_end = text[authority_start..]
+            .find(|character: char| {
+                character == '/'
+                    || character.is_whitespace()
+                    || matches!(character, '\'' | '"' | ')' | ']' | '}')
+            })
+            .map_or(text.len(), |offset| authority_start + offset);
+        let authority = &text[authority_start..authority_end];
+        if let Some(at_offset) = authority.find('@') {
+            if let Some(colon_offset) = authority[..at_offset].find(':') {
+                output.push_str(&authority[..=colon_offset]);
+                output.push_str("<redacted>");
+                output.push_str(&authority[at_offset..]);
+            } else {
+                output.push_str(authority);
+            }
+        } else {
+            output.push_str(authority);
+        }
+        cursor = authority_end;
+    }
+    output
+}
+
+fn redact_bearer_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let is_start = index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric()
+                || bytes[index - 1] == b'_'
+                || bytes[index - 1] == b'-');
+        if is_start
+            && text[index..]
+                .get(..6)
+                .is_some_and(|word| word.eq_ignore_ascii_case("bearer"))
+            && bytes
+                .get(index + 6)
+                .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            output.push_str(&text[index..index + 7]);
+            index += 7;
+            while index < text.len() && matches!(bytes[index], b' ' | b'\t') {
+                output.push(' ');
+                index += 1;
+            }
+            while index < text.len()
+                && !matches!(
+                    bytes[index],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'\'' | b'"' | b'}' | b']'
+                )
+            {
+                index += 1;
+            }
+            output.push_str("<redacted>");
+            continue;
+        }
+        let character = text[index..].chars().next().expect("index は文字境界");
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+fn redact_key_values(text: &str) -> String {
+    const SENSITIVE_EQUALS_PARTS: &[&str] = &[
+        "token",
+        "cookie",
+        "authorization",
+        "auth",
+        "secret",
+        "password",
+        "signature",
+        "session",
+    ];
+    const SENSITIVE_EQUALS_KEYS: &[&str] = &[
+        "auth",
+        "sid",
+        "hsid",
+        "ssid",
+        "apisid",
+        "sapisid",
+        "login_info",
+        "__secure-1psid",
+        "__secure-3psid",
+    ];
+    const SENSITIVE_HEADER_KEYS: &[&str] = &[
+        "cookie",
+        "set-cookie",
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+    ];
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let key_start = index;
+        let quoted_key = matches!(bytes[index], b'\'' | b'"');
+        if quoted_key {
+            index += 1;
+        }
+        let word_start = index;
+        while index < text.len()
+            && (bytes[index].is_ascii_alphanumeric()
+                || bytes[index] == b'_'
+                || bytes[index] == b'-')
+        {
+            index += 1;
+        }
+        let word_end = index;
+        if quoted_key && index < text.len() && bytes[index] == bytes[key_start] {
+            index += 1;
+        }
+        let mut separator_end = index;
+        while separator_end < text.len() && matches!(bytes[separator_end], b' ' | b'\t') {
+            separator_end += 1;
+        }
+        let bounded_before = key_start == 0
+            || !(bytes[key_start - 1].is_ascii_alphanumeric()
+                || bytes[key_start - 1] == b'_'
+                || bytes[key_start - 1] == b'-');
+        if word_start < word_end
+            && bounded_before
+            && separator_end < text.len()
+            && matches!(bytes[separator_end], b'=' | b':')
+        {
+            let key = text[word_start..word_end].to_ascii_lowercase();
+            let separator = bytes[separator_end];
+            let sensitive = if separator == b'=' {
+                SENSITIVE_EQUALS_KEYS.contains(&key.as_str())
+                    || SENSITIVE_EQUALS_PARTS.iter().any(|part| key.contains(part))
+            } else {
+                SENSITIVE_HEADER_KEYS.contains(&key.as_str())
+            };
+            if sensitive {
+                output.push_str(&text[key_start..=separator_end]);
+                index = separator_end + 1;
+                while index < text.len() && matches!(bytes[index], b' ' | b'\t') {
+                    output.push(' ');
+                    index += 1;
+                }
+                if index < text.len() && matches!(bytes[index], b'\'' | b'"') {
+                    let quote = bytes[index];
+                    output.push(quote as char);
+                    index += 1;
+                    while index < text.len() {
+                        if bytes[index] == b'\\' && index + 1 < text.len() {
+                            index += 2;
+                            continue;
+                        }
+                        if bytes[index] == quote {
+                            break;
+                        }
+                        index += 1;
+                    }
+                    output.push_str("<redacted>");
+                    if index < text.len() && bytes[index] == quote {
+                        output.push(quote as char);
+                        index += 1;
+                    }
+                } else {
+                    while index < text.len()
+                        && if separator == b':' {
+                            !matches!(bytes[index], b'\r' | b'\n')
+                        } else {
+                            !matches!(
+                                bytes[index],
+                                b' ' | b'\t'
+                                    | b'\r'
+                                    | b'\n'
+                                    | b'&'
+                                    | b','
+                                    | b';'
+                                    | b'\''
+                                    | b'"'
+                                    | b'}'
+                                    | b']'
+                                    | b')'
+                            )
+                        }
+                    {
+                        index += 1;
+                    }
+                    output.push_str("<redacted>");
+                }
+                continue;
+            }
+        }
+        index = key_start;
+        let character = text[index..].chars().next().expect("index は文字境界");
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
 }
 
 /// mpv の `--ytdl-raw-options=key=value,...` を yt-dlp 引数へ展開する。
@@ -555,5 +817,66 @@ mod tests {
         )
         .unwrap();
         assert!(validate_resolved_manifest_urls(&manifest).is_err());
+    }
+
+    #[test]
+    fn p9_ytdl_001_error_and_warning_lines_become_diagnostics() {
+        let diagnostics = extract_ytdl_diagnostics(
+            b"WARNING: unable to download\nERROR: [youtube] abc: Private video\nINFO: ignored\n",
+        );
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].level, "warn");
+        assert_eq!(diagnostics[0].text, "WARNING: unable to download\n");
+        assert_eq!(diagnostics[1].level, "error");
+        assert_eq!(diagnostics[1].text, "ERROR: [youtube] abc: Private video\n");
+    }
+
+    #[test]
+    fn p9_sec_ytdl_001_sensitive_query_and_header_values_are_redacted() {
+        let redacted = redact_ytdl_sensitive_text(
+            "ERROR: https://x.test/v?po_token=SECRET_TOKEN&id=1 Cookie: SESSION=SECRET authorization: Bearer SECRET",
+        );
+        assert!(!redacted.contains("SECRET_TOKEN"));
+        assert!(!redacted.contains("SESSION=SECRET"));
+        assert!(!redacted.contains("Bearer SECRET"));
+        assert!(redacted.contains("po_token=<redacted>"));
+    }
+
+    #[test]
+    fn p9_sec_ytdl_002_quoted_dictionary_bearer_and_userinfo_values_are_redacted() {
+        let quoted = redact_ytdl_sensitive_text("ERROR: po_token=\"SECRET\" id=1");
+        assert_eq!(quoted, "ERROR: po_token=\"<redacted>\" id=1");
+
+        let dictionary =
+            redact_ytdl_sensitive_text("WARNING: {'Cookie': 'SID=SECRET; __Secure-1PSID=SECRET'}");
+        assert_eq!(dictionary, "WARNING: {'Cookie': '<redacted>'}");
+
+        let authorization =
+            redact_ytdl_sensitive_text("ERROR: {\"Authorization\": \"Bearer ya29.SECRET\"}");
+        assert_eq!(authorization, "ERROR: {\"Authorization\": \"<redacted>\"}");
+
+        let userinfo =
+            redact_ytdl_sensitive_text("ERROR: https://user:SECRET@proxy.example.com:8080/path");
+        assert_eq!(
+            userinfo,
+            "ERROR: https://user:<redacted>@proxy.example.com:8080/path"
+        );
+    }
+
+    #[test]
+    fn p9_sec_ytdl_003_diagnostic_reason_text_is_not_over_redacted() {
+        let unauthorized = redact_ytdl_sensitive_text(
+            "ERROR: [youtube] abc123: HTTP Error 401: Unauthorized: Private video",
+        );
+        assert_eq!(
+            unauthorized,
+            "ERROR: [youtube] abc123: HTTP Error 401: Unauthorized: Private video"
+        );
+        let po_token_notice =
+            redact_ytdl_sensitive_text("WARNING: [youtube] abc123: GVS PO Token: fallback");
+        assert_eq!(
+            po_token_notice,
+            "WARNING: [youtube] abc123: GVS PO Token: fallback"
+        );
     }
 }
