@@ -15,7 +15,7 @@ pub enum CliMode {
     Player(PlayerOptions),
 }
 
-/// Phase 1 のプレイヤー起動オプション。
+/// プレイヤー起動オプション。
 #[derive(Debug)]
 pub struct PlayerOptions {
     pub ipc_server: PathBuf,
@@ -35,8 +35,8 @@ pub struct PlayerOptions {
     pub ytdl_options: YtdlOptions,
 }
 
-/// mpv 互換起動引数のうち Phase 1 が使う範囲を解釈する。
-/// 未知引数は計画書の承認済み判断どおり警告して無視する。
+/// mpv 互換起動引数のうち現行実装が使う範囲を解釈する。
+/// 未知引数は警告して無視する。
 pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     if args.len() == 1 {
         return Ok(CliMode::Version);
@@ -130,8 +130,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
                     }
                 }
             }
-        } else if is_known_phase0_argument(arg) {
-            // Phase 0 で受理済みの引数はこの Phase では状態だけ保持し、動作への反映は後続 Phase に委ねる。
+        } else if is_known_compat_argument(arg) {
+            // 個別に解釈しない既知の互換引数は警告せず無視する。
         } else {
             eprintln!("warning: unknown mpv-compatible argument ignored: {arg}");
         }
@@ -200,7 +200,7 @@ fn parse_yes(value: &str) -> bool {
     matches!(value, "yes" | "true" | "1")
 }
 
-fn is_known_phase0_argument(arg: &str) -> bool {
+fn is_known_compat_argument(arg: &str) -> bool {
     arg == "--idle=yes"
         || arg == "--ytdl=yes"
         || arg.starts_with("--ytdl-format=")

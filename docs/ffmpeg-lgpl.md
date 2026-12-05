@@ -1,7 +1,7 @@
 # FFmpeg LGPL shared 構成
 
 ytb-player は FFmpeg を static link せず、LGPL shared build を動的に利用する方針で検証する。
-Phase 0 では FFmpeg 9.1 系の公開ビルドを固定 URL と SHA-256 で取得する。
+FFmpeg 9.1 系の公開ビルドを固定 URL と SHA-256 で取得する。
 
 ## 固定成果物
 
@@ -25,4 +25,3 @@ Phase 0 では FFmpeg 9.1 系の公開ビルドを固定 URL と SHA-256 で取�
 ## 配布時に必要な物
 
 配布版では FFmpeg の LGPL 条文、ytb-player のライセンス、主要 crate のライセンス、FFmpeg ソースコード入手先を同梱または提示する。
-Phase 0 は取得と構成検査までを対象とし、配布物の同梱実装は後続 Phase とする。

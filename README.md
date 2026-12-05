@@ -14,8 +14,8 @@
 
 ## 開発状況
 
-Phase 0 では mpv 互換マトリクス初版、FFmpeg 9.1 系 `lgpl-shared` の固定取得、LGPL 構成検査、wgpu オフスクリーン描画、Ubuntu と Windows の CI を整えました。
-Phase 1 では単一ファイルの音声 demux/decode、cpal 出力、NullAudioSink、AudioClock、最小 JSON IPC を実装しています。
+現行コードは、単一ファイルまたは yt-dlp が解決した HTTP ストリームの音声と映像の decode、再生位置、速度、ループ、コマ送り、字幕選択、字幕合成スクリーンショット、窓状態と音声出力の切り替え、HDR 色変換、`*-copy` 相当の HW decode 実験とソフトウェア decode への退避を実装しています。
+保証範囲は `tests/` の自動テストと CI で検証できる範囲に限定され、実 GPU による HW decode と実音声出力端末の確認は残っています。
 
 ## ローカル検証
 
