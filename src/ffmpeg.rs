@@ -12,6 +12,9 @@ use ffmpeg_next as ffmpeg;
 
 use crate::demux::{open_media_input, open_media_input_with_cancel};
 use crate::error::YtbError;
+use crate::hdr::{
+    measure_peak_nits, HdrTransfer, VideoColorMetadata, VideoColorRange, YuvColorSpace,
+};
 use crate::model::{
     select_due_frame, FrameCache, MediaInput, TimedYuv420Frame, VideoParams, Yuv420Frame,
 };
@@ -77,13 +80,8 @@ fn receive_first_frame(decoder: &mut ffmpeg::decoder::Video) -> Result<Option<Vi
 }
 
 fn frame_from_video(frame: &Video) -> Result<Yuv420Frame, YtbError> {
-    if frame.format() != Pixel::YUV420P {
-        return Err(YtbError::UnsupportedPixelFormat(format!(
-            "{:?}（Phase 0 は YUV420P のみ対象）",
-            frame.format()
-        )));
-    }
-    copy_yuv420_frame(frame)
+    let mut scaler_state = None;
+    convert_frame_to_yuv420(frame, &mut scaler_state)
 }
 
 fn copy_yuv420_frame(frame: &Video) -> Result<Yuv420Frame, YtbError> {
@@ -117,6 +115,7 @@ fn copy_plane(frame: &Video, plane: usize, width: u32, height: u32) -> Vec<u8> {
 pub struct VideoStreamProbe {
     pub params: VideoParams,
     pub duration_seconds: f64,
+    pub color_metadata: VideoColorMetadata,
 }
 
 /// ローカル映像ファイルの寸法、fps、長さを調べる。
@@ -164,7 +163,108 @@ pub fn probe_video_input_with_cancel(
             fps: fps.unwrap_or(30.0),
         },
         duration_seconds: duration,
+        color_metadata: color_metadata_from_decoder(&decoder),
     })
+}
+
+fn color_metadata_from_decoder(decoder: &ffmpeg::decoder::Video) -> VideoColorMetadata {
+    color_metadata_from_parts(
+        decoder.color_space(),
+        decoder.color_range(),
+        decoder.color_primaries(),
+        decoder.color_transfer_characteristic(),
+    )
+}
+
+fn color_metadata_from_frame(frame: &Video, base: VideoColorMetadata) -> VideoColorMetadata {
+    use ffmpeg::util::color::{Primaries, Range, Space, TransferCharacteristic};
+    let mut metadata = base;
+    match frame.color_space() {
+        Space::Unspecified => {}
+        Space::BT709 => metadata.color_space = YuvColorSpace::Bt709,
+        Space::BT2020NCL | Space::BT2020CL => metadata.color_space = YuvColorSpace::Bt2020,
+        _ => metadata.color_space = YuvColorSpace::Bt601,
+    }
+    match frame.color_range() {
+        Range::Unspecified => {}
+        Range::JPEG => metadata.range = VideoColorRange::Full,
+        _ => metadata.range = VideoColorRange::Limited,
+    }
+    match frame.color_primaries() {
+        Primaries::Unspecified => {}
+        Primaries::BT2020 => metadata.bt2020_primaries = true,
+        _ => metadata.bt2020_primaries = false,
+    }
+    match frame.color_transfer_characteristic() {
+        TransferCharacteristic::Unspecified => {}
+        TransferCharacteristic::SMPTE2084 => metadata.transfer = HdrTransfer::Pq,
+        TransferCharacteristic::ARIB_STD_B67 => metadata.transfer = HdrTransfer::Hlg,
+        _ => metadata.transfer = HdrTransfer::Sdr,
+    }
+    metadata
+}
+
+fn color_metadata_from_parts(
+    color_space: ffmpeg::util::color::Space,
+    color_range: ffmpeg::util::color::Range,
+    primaries: ffmpeg::util::color::Primaries,
+    transfer: ffmpeg::util::color::TransferCharacteristic,
+) -> VideoColorMetadata {
+    use ffmpeg::util::color::{Primaries, Range, Space, TransferCharacteristic};
+    VideoColorMetadata {
+        color_space: match color_space {
+            Space::BT709 => YuvColorSpace::Bt709,
+            Space::BT2020NCL | Space::BT2020CL => YuvColorSpace::Bt2020,
+            _ => YuvColorSpace::Bt601,
+        },
+        range: match color_range {
+            Range::JPEG => VideoColorRange::Full,
+            _ => VideoColorRange::Limited,
+        },
+        transfer: match transfer {
+            TransferCharacteristic::SMPTE2084 => HdrTransfer::Pq,
+            TransferCharacteristic::ARIB_STD_B67 => HdrTransfer::Hlg,
+            _ => HdrTransfer::Sdr,
+        },
+        bt2020_primaries: primaries == Primaries::BT2020,
+        mastering_max_luminance: None,
+        max_cll: None,
+        max_fall: None,
+    }
+}
+
+fn read_ne_i32(data: &[u8], offset: usize) -> Option<i32> {
+    data.get(offset..offset + 4)
+        .map(|bytes| i32::from_ne_bytes(bytes.try_into().expect("4 bytes")))
+}
+
+fn read_ne_u32(data: &[u8], offset: usize) -> Option<u32> {
+    data.get(offset..offset + 4)
+        .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("4 bytes")))
+}
+
+fn read_rational_f64(data: &[u8], offset: usize) -> Option<f64> {
+    let numerator = read_ne_i32(data, offset)?;
+    let denominator = read_ne_i32(data, offset + 4)?;
+    (denominator != 0).then_some(f64::from(numerator) / f64::from(denominator))
+}
+
+fn frame_hdr_side_data(frame: &Video) -> (Option<f64>, Option<u32>, Option<u32>) {
+    use ffmpeg::util::frame::side_data::Type;
+    let mastering = frame
+        .side_data(Type::MasteringDisplayMetadata)
+        .and_then(|side_data| {
+            let data = side_data.data();
+            let has_luminance = read_ne_i32(data, 84)? != 0;
+            has_luminance.then(|| read_rational_f64(data, 72)).flatten()
+        });
+    let mut max_cll = None;
+    let mut max_fall = None;
+    if let Some(side_data) = frame.side_data(Type::ContentLightLevel) {
+        max_cll = read_ne_u32(side_data.data(), 0);
+        max_fall = read_ne_u32(side_data.data(), 4);
+    }
+    (mastering, max_cll, max_fall)
 }
 
 fn rational_seconds_per_frame(rate: ffmpeg::Rational) -> Option<f64> {
@@ -185,14 +285,20 @@ pub struct VideoPlaybackShared {
     frame_cache: Mutex<FrameCache>,
     step_frame: Mutex<Option<TimedYuv420Frame>>,
     last_presented: Mutex<Option<TimedYuv420Frame>>,
+    color_metadata: Mutex<VideoColorMetadata>,
+    measured_peak_bits: AtomicU64,
 }
 
 impl VideoPlaybackShared {
-    fn new(params: VideoParams) -> Self {
-        Self::with_cache_capacity(params, FRAME_CACHE_CAPACITY_BYTES)
+    fn new(params: VideoParams, color_metadata: VideoColorMetadata) -> Self {
+        Self::with_cache_capacity(params, color_metadata, FRAME_CACHE_CAPACITY_BYTES)
     }
 
-    fn with_cache_capacity(params: VideoParams, cache_capacity_bytes: usize) -> Self {
+    fn with_cache_capacity(
+        params: VideoParams,
+        color_metadata: VideoColorMetadata,
+        cache_capacity_bytes: usize,
+    ) -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
             params,
@@ -202,6 +308,34 @@ impl VideoPlaybackShared {
             frame_cache: Mutex::new(FrameCache::new(cache_capacity_bytes)),
             step_frame: Mutex::new(None),
             last_presented: Mutex::new(None),
+            color_metadata: Mutex::new(color_metadata),
+            measured_peak_bits: AtomicU64::new(0),
+        }
+    }
+
+    pub fn color_metadata(&self) -> VideoColorMetadata {
+        *self
+            .color_metadata
+            .lock()
+            .expect("video color metadata poisoned")
+    }
+
+    pub fn measured_peak_nits(&self) -> Option<f64> {
+        let bits = self.measured_peak_bits.load(Ordering::Acquire);
+        (bits != 0).then_some(f64::from_bits(bits))
+    }
+
+    fn update_color_metadata(&self, metadata: VideoColorMetadata) {
+        *self
+            .color_metadata
+            .lock()
+            .expect("video color metadata poisoned") = metadata;
+    }
+
+    fn update_measured_peak(&self, peak_nits: f64) {
+        if peak_nits.is_finite() && peak_nits > 0.0 {
+            self.measured_peak_bits
+                .store(peak_nits.to_bits(), Ordering::Release);
         }
     }
 
@@ -437,7 +571,7 @@ impl VideoPlaybackHandle {
         let probe = probe_video_input_with_cancel(&input, cancel)?;
         let handle = Self {
             input,
-            shared: Arc::new(VideoPlaybackShared::new(probe.params)),
+            shared: Arc::new(VideoPlaybackShared::new(probe.params, probe.color_metadata)),
             task: Mutex::new(None),
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
@@ -647,12 +781,22 @@ fn drain_video_frames(
                 let Some(pts_seconds) = pts_seconds else {
                     continue;
                 };
+                let prior_metadata = shared.color_metadata();
+                let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
+                let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
+                frame_metadata.merge_side_data(mastering, max_cll, max_fall);
+                if frame_metadata != prior_metadata {
+                    shared.update_color_metadata(frame_metadata);
+                }
                 let frame_duration = if decoded.duration() > 0 {
                     decoded.duration() as f64 * f64::from(timeline.time_base)
                 } else {
                     shared.params().frame_interval()
                 };
                 let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
+                if let Some(peak_nits) = measure_peak_nits(&yuv, &frame_metadata) {
+                    shared.update_measured_peak(peak_nits);
+                }
                 if pts_seconds + frame_duration < timeline.start_seconds {
                     // コマ送りの再整列では、シーク目標より前の GOP 先行フレームを
                     // 逆コマ送り用にキャッシュへ積む。ただし容量で保持できる枚数分の
@@ -828,6 +972,7 @@ mod tests {
                 height: 2,
                 fps: 10.0,
             },
+            VideoColorMetadata::default(),
             30,
         );
         let first = make(0.0);
@@ -857,7 +1002,7 @@ mod tests {
             height: 2,
             fps: 10.0,
         };
-        let eof_video = VideoPlaybackShared::new(params);
+        let eof_video = VideoPlaybackShared::new(params, VideoColorMetadata::default());
         eof_video.push_frame(make(1.1));
         eof_video.set_eof();
         assert_eq!(
@@ -865,7 +1010,7 @@ mod tests {
             1.1
         );
 
-        let long_frame_video = VideoPlaybackShared::new(params);
+        let long_frame_video = VideoPlaybackShared::new(params, VideoColorMetadata::default());
         long_frame_video.push_frame(make(10.0));
         long_frame_video.push_frame(make(12.0));
         assert_eq!(

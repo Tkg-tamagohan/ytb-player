@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use std::sync::Mutex;
 
 use crate::error::YtbError;
+use crate::hdr::{HdrSurfaceOutput, ToneMapping, VideoColorMetadata};
 use crate::model::{RgbaFrame, Yuv420Frame};
 
 const SHADER: &str = r#"
@@ -12,10 +13,22 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
 };
 
+struct ColorParams {
+    matrix_kind: u32,
+    transfer_kind: u32,
+    tone_mapping: u32,
+    output_kind: u32,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+    range_full: u32,
+    compute_peak: u32,
+};
+
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var u_tex: texture_2d<f32>;
 @group(0) @binding(2) var v_tex: texture_2d<f32>;
 @group(0) @binding(3) var plane_sampler: sampler;
+@group(0) @binding(4) var<uniform> color_params: ColorParams;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
@@ -31,22 +44,265 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     return out;
 }
 
+fn pq_eotf_channel(encoded: f32) -> f32 {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let powered = pow(clamp(encoded, 0.0, 1.0), 1.0 / m2);
+    return pow(max(powered - c1, 0.0) / max(c2 - c3 * powered, 0.0000001), 1.0 / m1);
+}
+
+fn pq_encode_channel(linear: f32) -> f32 {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let powered = pow(clamp(linear, 0.0, 1.0), m1);
+    return pow((c1 + c2 * powered) / (1.0 + c3 * powered), m2);
+}
+
+fn hlg_inverse_channel(encoded: f32) -> f32 {
+    let a = 0.17883277;
+    let b = 0.28466892;
+    let c = 0.55991073;
+    if encoded <= 0.5 {
+        return encoded * encoded / 3.0;
+    }
+    return (exp((encoded - c) / a) + b) / 12.0;
+}
+
+fn hlg_oetf_channel(linear: f32) -> f32 {
+    let a = 0.17883277;
+    let b = 0.28466892;
+    let c = 0.55991073;
+    if linear <= 1.0 / 12.0 {
+        return sqrt(max(3.0 * linear, 0.0));
+    }
+    return a * log(max(12.0 * linear - b, 0.0000001)) + c;
+}
+
+fn bt2020_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.660491 * rgb.x - 0.587641 * rgb.y - 0.072850 * rgb.z,
+        -0.124551 * rgb.x + 1.132900 * rgb.y - 0.008349 * rgb.z,
+        -0.018151 * rgb.x - 0.100579 * rgb.y + 1.118730 * rgb.z,
+    );
+}
+
+fn srgb_encode_channel(linear: f32) -> f32 {
+    if linear <= 0.0031308 {
+        return 12.92 * linear;
+    }
+    return 1.055 * pow(max(linear, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+fn hable_curve(x: f32) -> f32 {
+    return ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
+fn bt2390_tone_channel(sig: f32, sig_peak: f32, dst_peak: f32) -> f32 {
+    // BT.2390 の EETF。PQ 符号へ写してから、mpv と同じ区分的 Hermite spline を適用する。
+    let encoded_sig = pq_encode_channel(sig * 203.0 / 10000.0);
+    let encoded_peak = max(pq_encode_channel(sig_peak * 203.0 / 10000.0), 0.0000001);
+    let scale = 1.0 / encoded_peak;
+    let normalized_sig = encoded_sig * scale;
+    let max_lum = pq_encode_channel(dst_peak * 203.0 / 10000.0) * scale;
+    let ks = 1.5 * max_lum - 0.5;
+    var mapped = normalized_sig;
+    if normalized_sig >= ks {
+        let tb = clamp((normalized_sig - ks) / max(1.0 - ks, 0.0000001), 0.0, 1.0);
+        let tb2 = tb * tb;
+        let tb3 = tb2 * tb;
+        mapped = (2.0 * tb3 - 3.0 * tb2 + 1.0) * ks
+            + (tb3 - 2.0 * tb2 + tb) * (1.0 - ks)
+            + (-2.0 * tb3 + 3.0 * tb2) * max_lum;
+    }
+    let encoded_out = mapped * encoded_peak;
+    let linear_ref = pq_eotf_channel(encoded_out) * (10000.0 / 203.0);
+    return clamp(linear_ref / max(dst_peak, 0.0000001), 0.0, 1.0);
+}
+
+fn decode_yuv(y: f32, u: f32, v: f32) -> vec3<f32> {
+    var yy = y;
+    var uu = u - 0.5;
+    var vv = v - 0.5;
+    if color_params.range_full == 0u {
+        yy = 1.164383 * (y - 0.0625);
+        uu = 1.138393 * (u - 128.0 / 255.0);
+        vv = 1.138393 * (v - 128.0 / 255.0);
+    }
+    if color_params.matrix_kind == 2u {
+        return vec3<f32>(
+            yy + 1.474600 * vv,
+            yy - 0.164553 * uu - 0.571353 * vv,
+            yy + 1.881400 * uu,
+        );
+    }
+    if color_params.matrix_kind == 1u {
+        return vec3<f32>(
+            yy + 1.574800 * vv,
+            yy - 0.187324 * uu - 0.468124 * vv,
+            yy + 1.855600 * uu,
+        );
+    }
+    // 従来の SDR 既定は BT.601 limited range。範囲の係数を二重適用しないため元の式へ戻す。
+    if color_params.range_full == 0u {
+        yy = 1.164383 * (y - 0.0625);
+        uu = u - 0.5;
+        vv = v - 0.5;
+    }
+    return vec3<f32>(
+        yy + 1.596027 * vv,
+        yy - 0.391762 * uu - 0.812968 * vv,
+        yy + 2.017232 * uu,
+    );
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let y = textureSample(y_tex, plane_sampler, input.uv).r;
     let u = textureSample(u_tex, plane_sampler, input.uv).r;
     let v = textureSample(v_tex, plane_sampler, input.uv).r;
+    let encoded_rgb = decode_yuv(y, u, v);
 
-    // BT.601 limited range。Phase 0 の生成映像は FFmpeg 既定変換を使う。
-    let yy = 1.164383 * (y - 0.0625);
-    let uu = u - 0.5;
-    let vv = v - 0.5;
-    let r = yy + 1.596027 * vv;
-    let g = yy - 0.391762 * uu - 0.812968 * vv;
-    let b = yy + 2.017232 * uu;
-    return vec4<f32>(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0), 1.0);
+    if color_params.transfer_kind == 0u {
+        return vec4<f32>(clamp(encoded_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
+    var linear_bt2020 = encoded_rgb;
+    if color_params.transfer_kind == 1u {
+        linear_bt2020 = vec3<f32>(
+            pq_eotf_channel(encoded_rgb.x),
+            pq_eotf_channel(encoded_rgb.y),
+            pq_eotf_channel(encoded_rgb.z),
+        );
+    } else {
+        linear_bt2020 = vec3<f32>(
+            hlg_inverse_channel(encoded_rgb.x),
+            hlg_inverse_channel(encoded_rgb.y),
+            hlg_inverse_channel(encoded_rgb.z),
+        );
+    }
+
+    let source_peak = max(color_params.source_peak_nits, 1.0);
+    var reference_peak = 10000.0;
+    if color_params.transfer_kind == 2u {
+        reference_peak = 1000.0;
+    }
+    let normalized = linear_bt2020 * (reference_peak / source_peak);
+
+    if color_params.output_kind == 2u {
+        let hdr_linear = clamp(normalized * (source_peak / reference_peak), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(
+            pq_encode_channel(hdr_linear.x),
+            pq_encode_channel(hdr_linear.y),
+            pq_encode_channel(hdr_linear.z),
+            1.0,
+        );
+    }
+    if color_params.output_kind == 3u {
+        let hdr_linear = clamp(normalized * (source_peak / reference_peak), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(
+            hlg_oetf_channel(hdr_linear.x),
+            hlg_oetf_channel(hdr_linear.y),
+            hlg_oetf_channel(hdr_linear.z),
+            1.0,
+        );
+    }
+    if color_params.output_kind == 4u {
+        let linear_bt709 = clamp(bt2020_to_bt709(normalized), vec3<f32>(0.0), vec3<f32>(64.0));
+        return vec4<f32>(linear_bt709 * max(source_peak / 100.0, 1.0), 1.0);
+    }
+
+    let ref_units = linear_bt2020 * (reference_peak / 203.0);
+    let sig_peak = max(source_peak / 203.0, 0.0000001);
+    let dst_peak = max(color_params.target_peak_nits / 203.0, 0.0000001);
+    var tone_mapped = vec3<f32>(0.0);
+    if color_params.tone_mapping == 0u {
+        tone_mapped = clamp(ref_units / dst_peak, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if color_params.tone_mapping == 1u {
+        let exposure = max(sig_peak / dst_peak, 1.0);
+        tone_mapped = vec3<f32>(
+            hable_curve(ref_units.x / dst_peak) / hable_curve(exposure),
+            hable_curve(ref_units.y / dst_peak) / hable_curve(exposure),
+            hable_curve(ref_units.z / dst_peak) / hable_curve(exposure),
+        );
+    } else {
+        tone_mapped = vec3<f32>(
+            bt2390_tone_channel(ref_units.x, sig_peak, dst_peak),
+            bt2390_tone_channel(ref_units.y, sig_peak, dst_peak),
+            bt2390_tone_channel(ref_units.z, sig_peak, dst_peak),
+        );
+    }
+    let linear_bt709 = clamp(bt2020_to_bt709(tone_mapped), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(
+        clamp(srgb_encode_channel(linear_bt709.x), 0.0, 1.0),
+        clamp(srgb_encode_channel(linear_bt709.y), 0.0, 1.0),
+        clamp(srgb_encode_channel(linear_bt709.z), 0.0, 1.0),
+        1.0,
+    );
 }
 "#;
+
+/// 1 フレームの色変換設定。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderColorOptions {
+    pub metadata: VideoColorMetadata,
+    pub tone_mapping: ToneMapping,
+    pub hdr_compute_peak: bool,
+    pub measured_peak_nits: Option<f64>,
+    pub surface_output: Option<HdrSurfaceOutput>,
+}
+
+impl Default for RenderColorOptions {
+    fn default() -> Self {
+        Self {
+            metadata: VideoColorMetadata::default(),
+            tone_mapping: ToneMapping::Clip,
+            hdr_compute_peak: false,
+            measured_peak_nits: None,
+            surface_output: None,
+        }
+    }
+}
+
+impl RenderColorOptions {
+    fn source_peak_nits(&self) -> f64 {
+        let measured = self
+            .measured_peak_nits
+            .filter(|value| self.hdr_compute_peak && value.is_finite() && *value > 0.0);
+        measured
+            .or_else(|| self.metadata.metadata_peak_nits())
+            .or(self.measured_peak_nits)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1000.0)
+    }
+
+    fn uniform_bytes(&self) -> [u8; 32] {
+        let mut out = [0_u8; 32];
+        for (offset, value) in [
+            self.metadata.matrix_kind(),
+            self.metadata.transfer_kind(),
+            self.tone_mapping.shader_kind(),
+            self.surface_output.map_or(0, HdrSurfaceOutput::shader_kind),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out[offset * 4..offset * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        out[16..20].copy_from_slice(&(self.source_peak_nits() as f32).to_ne_bytes());
+        out[20..24].copy_from_slice(&100.0_f32.to_ne_bytes());
+        out[24..28].copy_from_slice(
+            &(u32::from(self.metadata.range == crate::hdr::VideoColorRange::Full)).to_ne_bytes(),
+        );
+        out[28..32].copy_from_slice(&(u32::from(self.hdr_compute_peak)).to_ne_bytes());
+        out
+    }
+}
 
 /// wgpu device/queue を再利用する YUV420P 描画器。
 /// surface の有無に依存せず、オフスクリーン描画と surface 描画の双方へ使う。
@@ -135,6 +391,7 @@ impl GpuYuvRenderer {
                 plane_layout_entry(1),
                 plane_layout_entry(2),
                 sampler_layout_entry(3),
+                uniform_layout_entry(4),
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -167,6 +424,15 @@ impl GpuYuvRenderer {
 
     /// オフスクリーン RGBA8 テクスチャへ描画し、CPU readback する。
     pub fn render_offscreen(&self, frame: &Yuv420Frame) -> Result<RgbaFrame, YtbError> {
+        self.render_offscreen_with_options(frame, &RenderColorOptions::default())
+    }
+
+    /// 色メタデータとトーンマッピング設定を使ってオフスクリーン描画する。
+    pub fn render_offscreen_with_options(
+        &self,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+    ) -> Result<RgbaFrame, YtbError> {
         frame.validate()?;
         let width = frame.width;
         let height = frame.height;
@@ -186,7 +452,7 @@ impl GpuYuvRenderer {
             view_formats: &[],
         });
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let (planes, bind_group) = self.frame_resources(frame)?;
+        let (planes, _uniform_buffer, bind_group) = self.frame_resources(frame, options)?;
         let pipeline = self.pipeline_for_format(wgpu::TextureFormat::Rgba8Unorm)?;
         let mut encoder = self
             .device
@@ -285,6 +551,17 @@ impl GpuYuvRenderer {
         surface: &wgpu::Surface<'_>,
         config: &wgpu::SurfaceConfiguration,
     ) -> SurfaceDrawResult {
+        self.render_to_surface_with_options(frame, surface, config, &RenderColorOptions::default())
+    }
+
+    /// 色メタデータとトーンマッピング設定を使って surface へ描画する。
+    pub fn render_to_surface_with_options(
+        &self,
+        frame: &Yuv420Frame,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        options: &RenderColorOptions,
+    ) -> SurfaceDrawResult {
         if let Err(error) = frame.validate() {
             return SurfaceDrawResult::Failed(error.to_string());
         }
@@ -305,9 +582,8 @@ impl GpuYuvRenderer {
         let view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let result = self
-            .frame_resources(frame)
-            .and_then(|(planes, bind_group)| {
+        let result = self.frame_resources(frame, options).and_then(
+            |(planes, uniform_buffer, bind_group)| {
                 let pipeline = self.pipeline_for_format(config.format)?;
                 let mut encoder =
                     self.device
@@ -323,9 +599,11 @@ impl GpuYuvRenderer {
                 );
                 self.queue.submit([encoder.finish()]);
                 drop(bind_group);
+                drop(uniform_buffer);
                 drop(planes);
                 Ok(())
-            });
+            },
+        );
         match result {
             Ok(()) => {
                 self.queue.present(surface_texture);
@@ -385,7 +663,8 @@ impl GpuYuvRenderer {
     fn frame_resources(
         &self,
         frame: &Yuv420Frame,
-    ) -> Result<([wgpu::Texture; 3], wgpu::BindGroup), YtbError> {
+        options: &RenderColorOptions,
+    ) -> Result<([wgpu::Texture; 3], wgpu::Buffer, wgpu::BindGroup), YtbError> {
         let chroma_width = frame.chroma_width();
         let chroma_height = frame.chroma_height();
         let y_texture = create_plane_texture(&self.device, "y", frame.width, frame.height);
@@ -406,6 +685,14 @@ impl GpuYuvRenderer {
             chroma_width,
             chroma_height,
         );
+        let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("color-conversion-uniform"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&uniform_buffer, 0, &options.uniform_bytes());
         let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let v_view = v_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -429,9 +716,17 @@ impl GpuYuvRenderer {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
             ],
         });
-        Ok(([y_texture, u_texture, v_texture], bind_group))
+        Ok((
+            [y_texture, u_texture, v_texture],
+            uniform_buffer,
+            bind_group,
+        ))
     }
 
     fn pipeline_for_format(
@@ -594,6 +889,19 @@ fn sampler_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None::<NonZeroU32>,
+    }
+}
+
+fn uniform_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
         count: None::<NonZeroU32>,
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::hdr::ToneMapping;
 use crate::window::parse_geometry;
 use crate::ytdl::YtdlOptions;
 
@@ -27,6 +28,8 @@ pub struct PlayerOptions {
     pub ontop: bool,
     pub border: bool,
     pub geometry: Option<String>,
+    pub tone_mapping: ToneMapping,
+    pub hdr_compute_peak: bool,
     pub ytdl_options: YtdlOptions,
 }
 
@@ -57,6 +60,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut ontop = false;
     let mut border = true;
     let mut geometry = None;
+    let mut tone_mapping = ToneMapping::Clip;
+    let mut hdr_compute_peak = false;
     let mut ytdl_enabled = false;
     let mut ytdl_format = String::new();
     let mut ytdl_path = "yt-dlp".to_string();
@@ -102,6 +107,13 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
             }
         } else if let Some(value) = arg.strip_prefix("--ytdl-raw-options=") {
             ytdl_raw_options.push(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("--tone-mapping=") {
+            let Some(parsed) = ToneMapping::parse(value) else {
+                return Err(format!("invalid --tone-mapping value: {value}"));
+            };
+            tone_mapping = parsed;
+        } else if let Some(value) = arg.strip_prefix("--hdr-compute-peak=") {
+            hdr_compute_peak = parse_yes(value);
         } else if let Some(value) = arg.strip_prefix("--stream-lavf-o-append=") {
             for entry in split_mpv_csv(value) {
                 if let Some((name, option_value)) = entry.split_once('=') {
@@ -131,6 +143,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         ontop,
         border,
         geometry,
+        tone_mapping,
+        hdr_compute_peak,
         ytdl_options: YtdlOptions {
             enabled: ytdl_enabled,
             executable: ytdl_path,
@@ -219,6 +233,22 @@ mod tests {
     fn player_requires_ipc_server() {
         let err = parse_args(&["ytb-player".to_string(), "--idle=yes".to_string()]).unwrap_err();
         assert!(err.contains("--input-ipc-server"));
+    }
+
+    #[test]
+    fn p7_hdr_001_startup_hdr_args_are_parsed() {
+        let mode = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--tone-mapping=hable".to_string(),
+            "--hdr-compute-peak=yes".to_string(),
+        ])
+        .unwrap();
+        let CliMode::Player(options) = mode else {
+            panic!("player mode になること");
+        };
+        assert_eq!(options.tone_mapping, ToneMapping::Hable);
+        assert!(options.hdr_compute_peak);
     }
 
     #[test]
