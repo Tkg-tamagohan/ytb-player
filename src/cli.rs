@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::hdr::ToneMapping;
+use crate::model::HwDecodeMode;
 use crate::window::parse_geometry;
 use crate::ytdl::YtdlOptions;
 
@@ -30,6 +31,7 @@ pub struct PlayerOptions {
     pub geometry: Option<String>,
     pub tone_mapping: ToneMapping,
     pub hdr_compute_peak: bool,
+    pub hwdec: HwDecodeMode,
     pub ytdl_options: YtdlOptions,
 }
 
@@ -62,6 +64,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut geometry = None;
     let mut tone_mapping = ToneMapping::Clip;
     let mut hdr_compute_peak = false;
+    let mut hwdec = HwDecodeMode::No;
     let mut ytdl_enabled = false;
     let mut ytdl_format = String::new();
     let mut ytdl_path = "yt-dlp".to_string();
@@ -114,6 +117,11 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
             tone_mapping = parsed;
         } else if let Some(value) = arg.strip_prefix("--hdr-compute-peak=") {
             hdr_compute_peak = parse_yes(value);
+        } else if let Some(value) = arg.strip_prefix("--hwdec=") {
+            let Some(parsed) = HwDecodeMode::parse(value) else {
+                return Err(format!("invalid --hwdec value: {value}"));
+            };
+            hwdec = parsed;
         } else if let Some(value) = arg.strip_prefix("--stream-lavf-o-append=") {
             for entry in split_mpv_csv(value) {
                 if let Some((name, option_value)) = entry.split_once('=') {
@@ -145,6 +153,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         geometry,
         tone_mapping,
         hdr_compute_peak,
+        hwdec,
         ytdl_options: YtdlOptions {
             enabled: ytdl_enabled,
             executable: ytdl_path,
@@ -231,6 +240,20 @@ mod tests {
     fn player_requires_ipc_server() {
         let err = parse_args(&["ytb-player".to_string(), "--idle=yes".to_string()]).unwrap_err();
         assert!(err.contains("--input-ipc-server"));
+    }
+
+    #[test]
+    fn p8_hw_000_startup_hwdec_arg_is_parsed() {
+        let mode = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=pipe".to_string(),
+            "--hwdec=auto-copy".to_string(),
+        ])
+        .unwrap();
+        let CliMode::Player(options) = mode else {
+            panic!("player mode");
+        };
+        assert_eq!(options.hwdec, crate::model::HwDecodeMode::AutoCopy);
     }
 
     #[test]

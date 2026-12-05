@@ -21,7 +21,7 @@ struct ColorParams {
     source_peak_nits: f32,
     target_peak_nits: f32,
     range_full: u32,
-    compute_peak: u32,
+    bit_depth: u32,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -130,9 +130,15 @@ fn decode_yuv(y: f32, u: f32, v: f32) -> vec3<f32> {
     var uu = u - 0.5;
     var vv = v - 0.5;
     if color_params.range_full == 0u {
-        yy = 1.164383 * (y - 0.0625);
-        uu = 1.138393 * (u - 128.0 / 255.0);
-        vv = 1.138393 * (v - 128.0 / 255.0);
+        let quantum = exp2(f32(color_params.bit_depth - 8u));
+        let max_code = exp2(f32(color_params.bit_depth)) - 1.0;
+        let black = 16.0 * quantum / max_code;
+        let center = 128.0 * quantum / max_code;
+        let y_scale = max_code / (219.0 * quantum);
+        let uv_scale = max_code / (224.0 * quantum);
+        yy = y_scale * (y - black);
+        uu = uv_scale * (u - center);
+        vv = uv_scale * (v - center);
     }
     if color_params.matrix_kind == 2u {
         return vec3<f32>(
@@ -150,7 +156,11 @@ fn decode_yuv(y: f32, u: f32, v: f32) -> vec3<f32> {
     }
     // 従来の SDR 既定は BT.601 limited range。範囲の係数を二重適用しないため元の式へ戻す。
     if color_params.range_full == 0u {
-        yy = 1.164383 * (y - 0.0625);
+        let quantum = exp2(f32(color_params.bit_depth - 8u));
+        let max_code = exp2(f32(color_params.bit_depth)) - 1.0;
+        let black = 16.0 * quantum / max_code;
+        let y_scale = max_code / (219.0 * quantum);
+        yy = y_scale * (y - black);
         uu = u - 0.5;
         vv = v - 0.5;
     }
@@ -280,7 +290,7 @@ impl RenderColorOptions {
             .unwrap_or(1000.0)
     }
 
-    fn uniform_bytes(&self) -> [u8; 32] {
+    fn uniform_bytes(&self, bit_depth: u8) -> [u8; 32] {
         let mut out = [0_u8; 32];
         for (offset, value) in [
             self.metadata.matrix_kind(),
@@ -298,7 +308,7 @@ impl RenderColorOptions {
         out[24..28].copy_from_slice(
             &(u32::from(self.metadata.range == crate::hdr::VideoColorRange::Full)).to_ne_bytes(),
         );
-        out[28..32].copy_from_slice(&(u32::from(self.hdr_compute_peak)).to_ne_bytes());
+        out[28..32].copy_from_slice(&(u32::from(bit_depth)).to_ne_bytes());
         out
     }
 }
@@ -375,6 +385,7 @@ impl GpuYuvRenderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("ytb-player-video-device"),
+                required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
                 ..Default::default()
             })
             .await
@@ -686,32 +697,73 @@ impl GpuYuvRenderer {
     ) -> Result<([wgpu::Texture; 3], wgpu::Buffer, wgpu::BindGroup), YtbError> {
         let chroma_width = frame.chroma_width();
         let chroma_height = frame.chroma_height();
-        let y_texture = create_plane_texture(&self.device, "y", frame.width, frame.height);
-        let u_texture = create_plane_texture(&self.device, "u", chroma_width, chroma_height);
-        let v_texture = create_plane_texture(&self.device, "v", chroma_width, chroma_height);
-        write_plane(&self.queue, &y_texture, &frame.y, frame.width, frame.height);
+        let supports_16bit = self
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let use_16bit = frame.bit_depth > 8 && supports_16bit;
+        let downgraded_planes = if frame.bit_depth > 8 && !supports_16bit {
+            Some((
+                high_bit_plane_to8(&frame.y),
+                high_bit_plane_to8(&frame.u),
+                high_bit_plane_to8(&frame.v),
+            ))
+        } else {
+            None
+        };
+        let (y_plane, u_plane, v_plane) = if let Some((y, u, v)) = downgraded_planes.as_ref() {
+            (y.as_slice(), u.as_slice(), v.as_slice())
+        } else {
+            (frame.y.as_slice(), frame.u.as_slice(), frame.v.as_slice())
+        };
+        let plane_format = if use_16bit {
+            wgpu::TextureFormat::R16Unorm
+        } else {
+            wgpu::TextureFormat::R8Unorm
+        };
+        let bytes_per_sample = if use_16bit { 2 } else { 1 };
+        let y_texture =
+            create_plane_texture(&self.device, "y", frame.width, frame.height, plane_format);
+        let u_texture =
+            create_plane_texture(&self.device, "u", chroma_width, chroma_height, plane_format);
+        let v_texture =
+            create_plane_texture(&self.device, "v", chroma_width, chroma_height, plane_format);
+        write_plane(
+            &self.queue,
+            &y_texture,
+            y_plane,
+            frame.width,
+            frame.height,
+            bytes_per_sample,
+        );
         write_plane(
             &self.queue,
             &u_texture,
-            &frame.u,
+            u_plane,
             chroma_width,
             chroma_height,
+            bytes_per_sample,
         );
         write_plane(
             &self.queue,
             &v_texture,
-            &frame.v,
+            v_plane,
             chroma_width,
             chroma_height,
+            bytes_per_sample,
         );
+        let effective_bit_depth = if use_16bit { frame.bit_depth } else { 8 };
         let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("color-conversion-uniform"),
             size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue
-            .write_buffer(&uniform_buffer, 0, &options.uniform_bytes());
+        self.queue.write_buffer(
+            &uniform_buffer,
+            0,
+            &options.uniform_bytes(effective_bit_depth),
+        );
         let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let v_view = v_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -846,11 +898,22 @@ fn encode_draw(
     pass.draw(0..3, 0..1);
 }
 
+fn high_bit_plane_to8(plane: &[u8]) -> Vec<u8> {
+    // 16bit 左詰め平面の上位バイトが 8bit 表示用の先頭 8bit に相当する。
+    plane
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| bytes[1])
+        .collect()
+}
+
 fn create_plane_texture(
     device: &wgpu::Device,
     label: &str,
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -862,13 +925,20 @@ fn create_plane_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
 
-fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], width: u32, height: u32) {
+fn write_plane(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_sample: u32,
+) {
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -879,7 +949,7 @@ fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], width:
         data,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width),
+            bytes_per_row: Some(width * bytes_per_sample),
             rows_per_image: Some(height),
         },
         wgpu::Extent3d {
@@ -944,12 +1014,16 @@ pub fn write_png(frame: &RgbaFrame, path: &std::path::Path) -> Result<(), YtbErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn rejects_zero_dimension_frame_before_creating_texture() {
         let frame = Yuv420Frame {
             width: 0,
             height: 0,
+            bit_depth: 8,
             y: vec![],
             u: vec![],
             v: vec![],
@@ -958,13 +1032,28 @@ mod tests {
     }
 
     #[test]
+    fn p8_hw_010_gpu_uniform_carries_effective_bit_depth() {
+        let options = RenderColorOptions::default();
+        assert_eq!(options.uniform_bytes(10)[28..32], 10_u32.to_ne_bytes());
+        assert_eq!(options.uniform_bytes(8)[28..32], 8_u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn p8_hw_008_high_bit_plane_fallback_uses_upper_byte() {
+        let input = [0x00, 0x40, 0xc0, 0xff, 0x40, 0x30];
+        assert_eq!(high_bit_plane_to8(&input), vec![0x40, 0xff, 0x30]);
+    }
+
+    #[test]
     fn renders_primary_red_offscreen() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
         let width = 4;
         let height = 4;
         // BT.601 limited range の純赤に近い YUV 値。
         let frame = Yuv420Frame {
             width,
             height,
+            bit_depth: 8,
             y: vec![81; (width * height) as usize],
             u: vec![90; ((width / 2) * (height / 2)) as usize],
             v: vec![240; ((width / 2) * (height / 2)) as usize],
@@ -998,6 +1087,7 @@ mod tests {
         Yuv420Frame {
             width: 2,
             height: 2,
+            bit_depth: 8,
             y: vec![y_value; 4],
             u: vec![128],
             v: vec![128],
@@ -1020,6 +1110,7 @@ mod tests {
 
     #[test]
     fn p7_hdr_007_extended_srgb_linear_uses_absolute_luminance() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
         let renderer = GpuYuvRenderer::new_headless().unwrap();
         let dark_frame = neutral_hdr_frame(49);
         let (_, _, dark) = renderer

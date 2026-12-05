@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,8 @@ use crate::hdr::{
     measure_peak_nits, HdrTransfer, VideoColorMetadata, VideoColorRange, YuvColorSpace,
 };
 use crate::model::{
-    select_due_frame, FrameCache, MediaInput, TimedYuv420Frame, VideoParams, Yuv420Frame,
+    select_due_frame, FrameCache, HwDecodeMode, MediaInput, TimedYuv420Frame, VideoParams,
+    Yuv420Frame,
 };
 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
@@ -84,30 +85,55 @@ fn frame_from_video(frame: &Video) -> Result<Yuv420Frame, YtbError> {
     convert_frame_to_yuv420(frame, &mut scaler_state)
 }
 
-fn copy_yuv420_frame(frame: &Video) -> Result<Yuv420Frame, YtbError> {
+fn copy_yuv420_frame(frame: &Video, bit_depth: u8) -> Result<Yuv420Frame, YtbError> {
     let width = frame.width();
     let height = frame.height();
     let result = Yuv420Frame {
         width,
         height,
-        y: copy_plane(frame, 0, width, height),
-        u: copy_plane(frame, 1, width.div_ceil(2), height.div_ceil(2)),
-        v: copy_plane(frame, 2, width.div_ceil(2), height.div_ceil(2)),
+        bit_depth,
+        y: copy_plane(frame, 0, width, height, bit_depth),
+        u: copy_plane(frame, 1, width.div_ceil(2), height.div_ceil(2), bit_depth),
+        v: copy_plane(frame, 2, width.div_ceil(2), height.div_ceil(2), bit_depth),
     };
     result.validate()?;
     Ok(result)
 }
 
-fn copy_plane(frame: &Video, plane: usize, width: u32, height: u32) -> Vec<u8> {
+fn copy_plane(frame: &Video, plane: usize, width: u32, height: u32, bit_depth: u8) -> Vec<u8> {
     let stride = frame.stride(plane);
-    let row_len = width as usize;
+    let row_len = width as usize * if bit_depth > 8 { 2 } else { 1 };
     let mut output = Vec::with_capacity(row_len * height as usize);
     let data = frame.data(plane);
     for row in 0..height as usize {
         let start = row * stride;
         output.extend_from_slice(&data[start..start + row_len]);
     }
+    if bit_depth > 8 && bit_depth < 16 {
+        left_align_plane(&mut output, bit_depth);
+    }
     output
+}
+
+fn left_align_plane(plane: &mut [u8], bit_depth: u8) {
+    let shift = 16 - bit_depth;
+    for bytes in plane.as_chunks_mut::<2>().0 {
+        let value = u16::from_le_bytes([bytes[0], bytes[1]]);
+        bytes.copy_from_slice(&(value << shift).to_le_bytes());
+    }
+}
+
+fn yuv420_output_format(source: Pixel) -> (Pixel, u8) {
+    match source {
+        Pixel::YUV420P9LE | Pixel::YUV420P9BE => (Pixel::YUV420P9LE, 9),
+        Pixel::YUV420P10LE | Pixel::YUV420P10BE | Pixel::P010LE | Pixel::P010BE => {
+            (Pixel::YUV420P10LE, 10)
+        }
+        Pixel::YUV420P12LE | Pixel::YUV420P12BE => (Pixel::YUV420P12LE, 12),
+        Pixel::YUV420P14LE | Pixel::YUV420P14BE => (Pixel::YUV420P14LE, 14),
+        Pixel::YUV420P16LE | Pixel::YUV420P16BE => (Pixel::YUV420P16LE, 16),
+        _ => (Pixel::YUV420P, 8),
+    }
 }
 
 /// 映像ストリームの基本情報。
@@ -275,6 +301,185 @@ fn rational_seconds_per_frame(rate: ffmpeg::Rational) -> Option<f64> {
     (fps.is_finite() && fps > 0.0).then_some(fps)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareCopyBackend {
+    D3d11va,
+    Nvdec,
+    Vulkan,
+}
+
+impl HardwareCopyBackend {
+    fn device_type(self) -> ffmpeg::ffi::AVHWDeviceType {
+        match self {
+            Self::D3d11va => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            Self::Nvdec => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+            Self::Vulkan => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::D3d11va => "d3d11va-copy",
+            Self::Nvdec => "nvdec-copy",
+            Self::Vulkan => "vulkan-copy",
+        }
+    }
+}
+
+fn hardware_candidates(mode: HwDecodeMode) -> Vec<HardwareCopyBackend> {
+    match mode {
+        HwDecodeMode::Auto | HwDecodeMode::AutoCopy => vec![
+            HardwareCopyBackend::D3d11va,
+            HardwareCopyBackend::Nvdec,
+            HardwareCopyBackend::Vulkan,
+        ],
+        HwDecodeMode::D3d11vaCopy => vec![HardwareCopyBackend::D3d11va],
+        HwDecodeMode::NvdecCopy => vec![HardwareCopyBackend::Nvdec],
+        HwDecodeMode::VulkanCopy => vec![HardwareCopyBackend::Vulkan],
+        HwDecodeMode::No | HwDecodeMode::ZeroCopyExperimental => vec![],
+    }
+}
+
+unsafe extern "C" fn hardware_get_format(
+    context: *mut ffmpeg::ffi::AVCodecContext,
+    formats: *const ffmpeg::ffi::AVPixelFormat,
+) -> ffmpeg::ffi::AVPixelFormat {
+    unsafe {
+        if context.is_null() || formats.is_null() {
+            return ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+        }
+        let opaque = (*context).opaque;
+        if opaque.is_null() {
+            return ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+        }
+        // opaque には実ポインタではなく pixel format 値 + 1 を格納する。
+        // FFmpeg は opaque を透過的にコールバックへ返すだけで dereference しない。
+        let desired_value = opaque as usize - 1;
+        let mut current = formats;
+        while *current != ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+            if *current as i32 as usize == desired_value {
+                return *current;
+            }
+            current = current.add(1);
+        }
+        // hwaccel 側がプロファイルや解像度を拒否した再交渉では、desired が
+        // 候補から外れる。NONE を返すと decode 全体が失敗するため、FFmpeg の
+        // 既定選択へ委ねて同じ decoder context のソフトウェア経路へ退避する。
+        ffmpeg::ffi::avcodec_default_get_format(context, formats)
+    }
+}
+
+fn hardware_pixel_format(
+    codec: ffmpeg::Codec,
+    device_type: ffmpeg::ffi::AVHWDeviceType,
+) -> Option<ffmpeg::ffi::AVPixelFormat> {
+    unsafe {
+        let mut index = 0;
+        loop {
+            let config = ffmpeg::ffi::avcodec_get_hw_config(codec.as_ptr(), index);
+            if config.is_null() {
+                return None;
+            }
+            let config = &*config;
+            if config.device_type == device_type
+                && config.methods & ffmpeg::ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
+            {
+                return Some(config.pix_fmt);
+            }
+            index += 1;
+        }
+    }
+}
+
+fn find_hardware_decoder(
+    codec_id: ffmpeg::codec::Id,
+    device_type: ffmpeg::ffi::AVHWDeviceType,
+) -> Option<(ffmpeg::Codec, ffmpeg::ffi::AVPixelFormat)> {
+    unsafe {
+        let wanted_id: ffmpeg::ffi::AVCodecID = codec_id.into();
+        let mut opaque = std::ptr::null_mut();
+        loop {
+            let codec_ptr = ffmpeg::ffi::av_codec_iterate(&mut opaque);
+            if codec_ptr.is_null() {
+                return None;
+            }
+            if ffmpeg::ffi::av_codec_is_decoder(codec_ptr) == 0 || (*codec_ptr).id != wanted_id {
+                continue;
+            }
+            let codec = ffmpeg::Codec::wrap(codec_ptr);
+            if let Some(pixel_format) = hardware_pixel_format(codec, device_type) {
+                return Some((codec, pixel_format));
+            }
+        }
+    }
+}
+
+fn open_hardware_decoder(
+    parameters: ffmpeg::codec::Parameters,
+    backend: HardwareCopyBackend,
+) -> Result<ffmpeg::decoder::Video, YtbError> {
+    let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
+    let Some((codec, pixel_format)) = find_hardware_decoder(context.id(), backend.device_type())
+    else {
+        return Err(YtbError::Ffmpeg(format!(
+            "{} に対応する decoder hwaccel が見つかりません",
+            backend.name()
+        )));
+    };
+    unsafe {
+        let context_ptr = context.as_mut_ptr();
+        let mut device_context = std::ptr::null_mut();
+        let result = ffmpeg::ffi::av_hwdevice_ctx_create(
+            &mut device_context,
+            backend.device_type(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        );
+        if result < 0 || device_context.is_null() {
+            return Err(ffmpeg::Error::from(result).into());
+        }
+        (*context_ptr).hw_device_ctx = device_context;
+        // codec open 後も FFmpeg 側が参照するコールバック状態。FFmpeg は opaque を
+        // dereference せず get_format へ返すだけなので、小さな列挙値を +1 した整数として
+        // 格納し、decoder 再オープンごとのヒープリークを避ける。
+        (*context_ptr).opaque = (pixel_format as i32 as usize + 1) as *mut std::ffi::c_void;
+        (*context_ptr).get_format = Some(hardware_get_format);
+    }
+    context
+        .decoder()
+        .open_as(codec)?
+        .video()
+        .map_err(Into::into)
+}
+
+fn open_video_decoder(
+    parameters: ffmpeg::codec::Parameters,
+    mode: HwDecodeMode,
+) -> Result<(ffmpeg::decoder::Video, bool), YtbError> {
+    for backend in hardware_candidates(mode) {
+        match open_hardware_decoder(parameters.clone(), backend) {
+            Ok(decoder) => {
+                eprintln!("hwdec-copy backend enabled: {}", backend.name());
+                return Ok((decoder, true));
+            }
+            Err(error) => {
+                eprintln!(
+                    "hwdec-copy backend disabled after initialization failure: {}: {}",
+                    backend.name(),
+                    error
+                );
+            }
+        }
+    }
+    if mode == HwDecodeMode::ZeroCopyExperimental {
+        eprintln!("zero-copy hwdec is a separate experiment; using software decode");
+    }
+    let context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
+    let decoder = context.decoder().video()?;
+    Ok((decoder, false))
+}
+
 /// decode 済み映像フレームの有界キューと EOF 状態。
 pub struct VideoPlaybackShared {
     queue: Mutex<VecDeque<TimedYuv420Frame>>,
@@ -286,6 +491,7 @@ pub struct VideoPlaybackShared {
     step_frame: Mutex<Option<TimedYuv420Frame>>,
     last_presented: Mutex<Option<TimedYuv420Frame>>,
     color_metadata: Mutex<VideoColorMetadata>,
+    decode_write: Mutex<u64>,
 }
 
 impl VideoPlaybackShared {
@@ -308,6 +514,7 @@ impl VideoPlaybackShared {
             step_frame: Mutex::new(None),
             last_presented: Mutex::new(None),
             color_metadata: Mutex::new(color_metadata),
+            decode_write: Mutex::new(0),
         }
     }
 
@@ -343,6 +550,63 @@ impl VideoPlaybackShared {
             .color_metadata
             .lock()
             .expect("video color metadata poisoned") = metadata;
+    }
+
+    fn decode_generation(&self) -> u64 {
+        *self
+            .decode_write
+            .lock()
+            .expect("decode write generation poisoned")
+    }
+
+    fn invalidate_decode_generation(&self) {
+        *self
+            .decode_write
+            .lock()
+            .expect("decode write generation poisoned") += 1;
+    }
+
+    fn decode_write_guard(&self, generation: u64) -> Option<std::sync::MutexGuard<'_, u64>> {
+        let guard = self
+            .decode_write
+            .lock()
+            .expect("decode write generation poisoned");
+        (*guard == generation).then_some(guard)
+    }
+
+    fn update_color_metadata_for_generation(&self, metadata: VideoColorMetadata, generation: u64) {
+        let Some(_guard) = self.decode_write_guard(generation) else {
+            return;
+        };
+        self.update_color_metadata(metadata);
+    }
+
+    fn cache_only_frame_for_generation(&self, frame: TimedYuv420Frame, generation: u64) {
+        let Some(_guard) = self.decode_write_guard(generation) else {
+            return;
+        };
+        self.cache_only_frame(frame);
+    }
+
+    fn push_frame_for_generation(&self, frame: TimedYuv420Frame, generation: u64) {
+        let Some(_guard) = self.decode_write_guard(generation) else {
+            return;
+        };
+        self.push_frame(frame);
+    }
+
+    fn set_eof_for_generation(&self, generation: u64) {
+        let Some(_guard) = self.decode_write_guard(generation) else {
+            return;
+        };
+        self.set_eof();
+    }
+
+    fn set_error_for_generation(&self, error: String, generation: u64) {
+        let Some(_guard) = self.decode_write_guard(generation) else {
+            return;
+        };
+        self.set_error(error);
     }
 
     /// 逆コマ送り用キャッシュから目標時刻以前で最も近いフレームを返す。
@@ -548,6 +812,16 @@ impl VideoPlaybackShared {
 struct DecodeTask {
     cancel: Arc<AtomicBool>,
     join: JoinHandle<()>,
+    finished: mpsc::Receiver<()>,
+    hardware_copy: bool,
+}
+
+struct FinishNotifier(mpsc::SyncSender<()>);
+
+impl Drop for FinishNotifier {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 /// シークに対応する映像 decode スレッドのハンドル。
@@ -558,21 +832,27 @@ pub struct VideoPlaybackHandle {
     task: Mutex<Option<DecodeTask>>,
     operation: Mutex<()>,
     stopped: AtomicBool,
+    hwdec: HwDecodeMode,
 }
 
 impl VideoPlaybackHandle {
     pub fn start(path: &Path, start_seconds: f64) -> Result<Self, YtbError> {
-        Self::start_input(MediaInput::local(path), start_seconds)
+        Self::start_input(MediaInput::local(path), start_seconds, HwDecodeMode::No)
     }
 
-    pub fn start_input(input: MediaInput, start_seconds: f64) -> Result<Self, YtbError> {
-        Self::start_input_with_cancel(input, start_seconds, None)
+    pub fn start_input(
+        input: MediaInput,
+        start_seconds: f64,
+        hwdec: HwDecodeMode,
+    ) -> Result<Self, YtbError> {
+        Self::start_input_with_cancel(input, start_seconds, None, hwdec)
     }
 
     pub fn start_input_with_cancel(
         input: MediaInput,
         start_seconds: f64,
         cancel: Option<Arc<AtomicBool>>,
+        hwdec: HwDecodeMode,
     ) -> Result<Self, YtbError> {
         let probe = probe_video_input_with_cancel(&input, cancel)?;
         let handle = Self {
@@ -581,6 +861,7 @@ impl VideoPlaybackHandle {
             task: Mutex::new(None),
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
+            hwdec,
         };
         handle.spawn_decoder(start_seconds);
         Ok(handle)
@@ -633,20 +914,40 @@ impl VideoPlaybackHandle {
     /// GOP 先行フレームはキャッシュへ積まない。
     fn spawn_decoder_with_cache_mode(&self, start_seconds: f64, cache_leading_frames: bool) {
         let cancel = Arc::new(AtomicBool::new(false));
+        let generation = self.shared.decode_generation();
+        let (finish_sender, finished) = mpsc::sync_channel(1);
         let join = thread::spawn({
             let input = self.input.clone();
             let shared = Arc::clone(&self.shared);
             let cancel = Arc::clone(&cancel);
-            move || run_video_decoder(input, start_seconds, shared, cancel, cache_leading_frames)
+            let hwdec = self.hwdec;
+            move || {
+                let _finish_notifier = FinishNotifier(finish_sender);
+                run_video_decoder(
+                    input,
+                    start_seconds,
+                    shared,
+                    cancel,
+                    cache_leading_frames,
+                    hwdec,
+                    generation,
+                )
+            }
         });
-        *self.task.lock().expect("video task poisoned") = Some(DecodeTask { cancel, join });
+        *self.task.lock().expect("video task poisoned") = Some(DecodeTask {
+            cancel,
+            join,
+            finished,
+            hardware_copy: !hardware_candidates(self.hwdec).is_empty(),
+        });
     }
 
     fn stop_task(&self) {
         let task = self.task.lock().expect("video task poisoned").take();
         if let Some(task) = task {
+            self.shared.invalidate_decode_generation();
             task.cancel.store(true, Ordering::Release);
-            let _ = task.join.join();
+            join_decode_task(task);
         }
     }
 }
@@ -657,12 +958,34 @@ impl Drop for VideoPlaybackHandle {
     }
 }
 
+fn join_decode_task(task: DecodeTask) {
+    let timeout = if task.hardware_copy {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(5)
+    };
+    join_decode_task_with_timeout(task, timeout);
+}
+
+fn join_decode_task_with_timeout(task: DecodeTask, timeout: Duration) {
+    if task.finished.recv_timeout(timeout).is_ok() {
+        let _ = task.join.join();
+    } else {
+        eprintln!(
+            "video decoder thread did not stop within {:?}; detaching worker thread",
+            timeout
+        );
+    }
+}
+
 fn run_video_decoder(
     input: MediaInput,
     start_seconds: f64,
     shared: Arc<VideoPlaybackShared>,
     cancel: Arc<AtomicBool>,
     cache_leading_frames: bool,
+    hwdec: HwDecodeMode,
+    generation: u64,
 ) {
     if let Err(error) = decode_video_stream(
         &input,
@@ -670,9 +993,11 @@ fn run_video_decoder(
         &shared,
         &cancel,
         cache_leading_frames,
+        hwdec,
+        generation,
     ) {
         if !cancel.load(Ordering::Acquire) {
-            shared.set_error(error.to_string());
+            shared.set_error_for_generation(error.to_string(), generation);
         }
     }
 }
@@ -683,7 +1008,84 @@ fn decode_video_stream(
     shared: &Arc<VideoPlaybackShared>,
     cancel: &Arc<AtomicBool>,
     cache_leading_frames: bool,
+    hwdec: HwDecodeMode,
+    generation: u64,
 ) -> Result<(), YtbError> {
+    match decode_video_stream_once(
+        input,
+        start_seconds,
+        shared,
+        cancel,
+        cache_leading_frames,
+        hwdec,
+        generation,
+    ) {
+        Ok(()) => Ok(()),
+        Err(failure)
+            if failure.hardware_initialization && !hardware_candidates(hwdec).is_empty() =>
+        {
+            eprintln!(
+                "hwdec-copy decode initialization failed; retrying with software decode: {}",
+                failure.source
+            );
+            decode_video_stream_once(
+                input,
+                start_seconds,
+                shared,
+                cancel,
+                cache_leading_frames,
+                HwDecodeMode::No,
+                generation,
+            )
+            .map_err(|failure| failure.source)
+        }
+        Err(failure) => Err(failure.source),
+    }
+}
+
+struct DecodeStreamFailure {
+    source: YtbError,
+    hardware_initialization: bool,
+}
+
+impl DecodeStreamFailure {
+    fn decode_error(
+        source: YtbError,
+        hardware_copy_active: bool,
+        hardware_output_started: bool,
+    ) -> Self {
+        Self {
+            source,
+            hardware_initialization: hardware_copy_active && !hardware_output_started,
+        }
+    }
+}
+
+impl From<YtbError> for DecodeStreamFailure {
+    fn from(source: YtbError) -> Self {
+        Self {
+            source,
+            hardware_initialization: false,
+        }
+    }
+}
+
+impl From<ffmpeg::Error> for DecodeStreamFailure {
+    fn from(source: ffmpeg::Error) -> Self {
+        YtbError::from(source).into()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_video_stream_once(
+    input: &MediaInput,
+    start_seconds: f64,
+    shared: &Arc<VideoPlaybackShared>,
+    cancel: &Arc<AtomicBool>,
+    cache_leading_frames: bool,
+    hwdec: HwDecodeMode,
+    generation: u64,
+) -> Result<(), DecodeStreamFailure> {
     ffmpeg::init()?;
     let mut ictx = open_media_input_with_cancel(input, Arc::clone(cancel))?;
     let input = ictx
@@ -693,8 +1095,8 @@ fn decode_video_stream(
     let video_stream_index = input.index();
     let time_base = input.time_base();
     let stream_start_time = input.start_time();
-    let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
-    let mut decoder = context_decoder.decoder().video()?;
+    let parameters = input.parameters();
+    let (mut decoder, hardware_copy_active) = open_video_decoder(parameters, hwdec)?;
     if start_seconds > 0.0 {
         let timestamp = seek_timestamp_seconds(start_seconds, time_base, stream_start_time);
         ictx.seek(timestamp, ..)?;
@@ -708,6 +1110,7 @@ fn decode_video_stream(
     };
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
     let mut seek_edge = SeekEdgeFrame::default();
+    let mut hardware_output_started = false;
     for (stream, packet) in ictx.packets() {
         if cancel.load(Ordering::Acquire) {
             return Ok(());
@@ -715,8 +1118,14 @@ fn decode_video_stream(
         if stream.index() != video_stream_index {
             continue;
         }
-        decoder.send_packet(&packet)?;
-        drain_video_frames(
+        if let Err(error) = decoder.send_packet(&packet) {
+            return Err(DecodeStreamFailure::decode_error(
+                error.into(),
+                hardware_copy_active,
+                hardware_output_started,
+            ));
+        }
+        if let Err(error) = drain_video_frames(
             &mut decoder,
             &timeline,
             shared,
@@ -724,13 +1133,27 @@ fn decode_video_stream(
             &mut scaler_state,
             &mut seek_edge,
             cache_leading_frames,
-        )?;
+            generation,
+            &mut hardware_output_started,
+        ) {
+            return Err(DecodeStreamFailure::decode_error(
+                error,
+                hardware_copy_active,
+                hardware_output_started,
+            ));
+        }
     }
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
-    decoder.send_eof()?;
-    drain_video_frames(
+    if let Err(error) = decoder.send_eof() {
+        return Err(DecodeStreamFailure::decode_error(
+            error.into(),
+            hardware_copy_active,
+            hardware_output_started,
+        ));
+    }
+    if let Err(error) = drain_video_frames(
         &mut decoder,
         &timeline,
         shared,
@@ -738,17 +1161,25 @@ fn decode_video_stream(
         &mut scaler_state,
         &mut seek_edge,
         cache_leading_frames,
-    )?;
+        generation,
+        &mut hardware_output_started,
+    ) {
+        return Err(DecodeStreamFailure::decode_error(
+            error,
+            hardware_copy_active,
+            hardware_output_started,
+        ));
+    }
     if !cancel.load(Ordering::Acquire) {
         if !seek_edge.pushed_any
             && seek_edge.latest_skipped.is_some()
             && wait_for_queue_space(shared, cancel)
         {
             if let Some(frame) = seek_edge.latest_skipped.take() {
-                shared.push_frame(frame);
+                shared.push_frame_for_generation(frame, generation);
             }
         }
-        shared.set_eof();
+        shared.set_eof_for_generation(generation);
     }
     Ok(())
 }
@@ -765,6 +1196,27 @@ struct VideoDecodeTimeline {
     start_seconds: f64,
 }
 
+fn is_hardware_frame_format(format: Pixel) -> bool {
+    matches!(
+        format,
+        Pixel::D3D11 | Pixel::CUDA | Pixel::VULKAN | Pixel::D3D11VA_VLD
+    )
+}
+
+fn transfer_hardware_frame(frame: &Video) -> Result<Video, YtbError> {
+    let mut software = Video::empty();
+    unsafe {
+        let result =
+            ffmpeg::ffi::av_hwframe_transfer_data(software.as_mut_ptr(), frame.as_ptr(), 0);
+        if result < 0 {
+            return Err(ffmpeg::Error::from(result).into());
+        }
+        ffmpeg::ffi::av_frame_copy_props(software.as_mut_ptr(), frame.as_ptr());
+    }
+    Ok(software)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn drain_video_frames(
     decoder: &mut ffmpeg::decoder::Video,
     timeline: &VideoDecodeTimeline,
@@ -773,6 +1225,8 @@ fn drain_video_frames(
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
     seek_edge: &mut SeekEdgeFrame,
     cache_leading_frames: bool,
+    generation: u64,
+    hardware_output_started: &mut bool,
 ) -> Result<(), YtbError> {
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -781,6 +1235,14 @@ fn drain_video_frames(
         let mut decoded = Video::empty();
         match decoder.receive_frame(&mut decoded) {
             Ok(()) => {
+                let decoded = if is_hardware_frame_format(decoded.format()) {
+                    transfer_hardware_frame(&decoded)?
+                } else {
+                    decoded
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let pts_seconds = decoded.timestamp().or_else(|| decoded.pts()).map(|pts| {
                     normalized_pts_seconds(pts, timeline.time_base, timeline.stream_start_time)
                 });
@@ -791,16 +1253,23 @@ fn drain_video_frames(
                 let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
                 let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
                 frame_metadata.merge_side_data(mastering, max_cll, max_fall);
-                if frame_metadata != prior_metadata {
-                    shared.update_color_metadata(frame_metadata);
-                }
                 let frame_duration = if decoded.duration() > 0 {
                     decoded.duration() as f64 * f64::from(timeline.time_base)
                 } else {
                     shared.params().frame_interval()
                 };
                 let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
+                *hardware_output_started = true;
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if frame_metadata != prior_metadata {
+                    shared.update_color_metadata_for_generation(frame_metadata, generation);
+                }
                 let measured_peak_nits = measure_peak_nits(&yuv, &frame_metadata);
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let timed_frame = TimedYuv420Frame {
                     pts_seconds,
                     frame: yuv,
@@ -815,7 +1284,8 @@ fn drain_video_frames(
                     if cache_leading_frames {
                         let params = shared.params();
                         let frame_bytes =
-                            usize::try_from(params.width * params.height).unwrap_or(0) * 3 / 2;
+                            usize::try_from(params.width * params.height).unwrap_or(0) * 3 / 2
+                                * usize::from(timed_frame.frame.bytes_per_sample());
                         if frame_bytes > 0 {
                             let capacity_frames =
                                 shared.cache_capacity_bytes() / frame_bytes.max(1);
@@ -823,7 +1293,13 @@ fn drain_video_frames(
                                 capacity_frames.saturating_sub(VIDEO_QUEUE_CAPACITY);
                             let window_seconds = window_frames as f64 * params.frame_interval();
                             if pts_seconds >= timeline.start_seconds - window_seconds {
-                                shared.cache_only_frame(timed_frame.clone());
+                                if cancel.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                shared.cache_only_frame_for_generation(
+                                    timed_frame.clone(),
+                                    generation,
+                                );
                             }
                         }
                     }
@@ -833,7 +1309,10 @@ fn drain_video_frames(
                 if !wait_for_queue_space(shared, cancel) {
                     return Ok(());
                 }
-                shared.push_frame(timed_frame);
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                shared.push_frame_for_generation(timed_frame, generation);
                 seek_edge.pushed_any = true;
             }
             Err(ffmpeg::Error::Eof) => return Ok(()),
@@ -858,8 +1337,9 @@ fn convert_frame_to_yuv420(
     frame: &Video,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
 ) -> Result<Yuv420Frame, YtbError> {
-    if frame.format() == Pixel::YUV420P {
-        return copy_yuv420_frame(frame);
+    let (target_format, bit_depth) = yuv420_output_format(frame.format());
+    if frame.format() == target_format {
+        return copy_yuv420_frame(frame, bit_depth);
     }
     let key = (frame.format(), frame.width(), frame.height());
     if scaler_state
@@ -869,7 +1349,7 @@ fn convert_frame_to_yuv420(
         let scaler = ffmpeg::software::converter(
             (frame.width(), frame.height()),
             frame.format(),
-            Pixel::YUV420P,
+            target_format,
         )?;
         *scaler_state = Some((frame.format(), frame.width(), frame.height(), scaler));
     }
@@ -878,7 +1358,7 @@ fn convert_frame_to_yuv420(
         .expect("scaler は直前に初期化されていること");
     let mut converted = Video::empty();
     scaler.run(frame, &mut converted)?;
-    copy_yuv420_frame(&converted)
+    copy_yuv420_frame(&converted, bit_depth)
 }
 
 fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {
@@ -907,7 +1387,7 @@ mod tests {
         padded[..4].copy_from_slice(&[1, 2, 3, 4]);
         padded[stride..stride + 4].copy_from_slice(&[5, 6, 7, 8]);
         frame.data_mut(0)[..padded.len()].copy_from_slice(&padded);
-        assert_eq!(copy_plane(&frame, 0, 4, 2), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(copy_plane(&frame, 0, 4, 2, 8), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -918,6 +1398,7 @@ mod tests {
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
+                bit_depth: 8,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -947,6 +1428,7 @@ mod tests {
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
+                bit_depth: 8,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -964,6 +1446,7 @@ mod tests {
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
+                bit_depth: 8,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -996,6 +1479,7 @@ mod tests {
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
+                bit_depth: 8,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -1034,6 +1518,7 @@ mod tests {
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
+                bit_depth: 8,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -1064,6 +1549,129 @@ mod tests {
             Some(4000.0)
         );
         assert_eq!(shared.measured_peak_nits(), Some(4000.0));
+    }
+
+    #[test]
+    fn p8_hw_009_stale_decode_generation_cannot_write_shared_state() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+            },
+            VideoColorMetadata::default(),
+            1024,
+        );
+        let frame = TimedYuv420Frame {
+            pts_seconds: 0.0,
+            measured_peak_nits: None,
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                bit_depth: 8,
+                y: vec![0; 4],
+                u: vec![128; 1],
+                v: vec![128; 1],
+            },
+        };
+        let stale_generation = shared.decode_generation();
+        shared.invalidate_decode_generation();
+
+        shared.push_frame_for_generation(frame.clone(), stale_generation);
+        shared.cache_only_frame_for_generation(frame.clone(), stale_generation);
+        shared.update_color_metadata_for_generation(
+            VideoColorMetadata {
+                color_space: YuvColorSpace::Bt2020,
+                ..VideoColorMetadata::default()
+            },
+            stale_generation,
+        );
+        shared.set_eof_for_generation(stale_generation);
+        shared.set_error_for_generation("stale decoder error".into(), stale_generation);
+
+        assert_eq!(shared.queue_len(), 0);
+        assert_eq!(shared.cache_len(), 0);
+        assert_eq!(shared.color_metadata().color_space, YuvColorSpace::Bt601);
+        assert!(!shared.is_eof());
+        assert_eq!(shared.error(), None);
+
+        let current_generation = shared.decode_generation();
+        shared.push_frame_for_generation(frame, current_generation);
+        assert_eq!(shared.queue_len(), 1);
+    }
+
+    #[test]
+    fn p8_hw_006_format_negotiation_falls_back_to_software_format() {
+        ffmpeg::init().expect("ffmpeg を初期化できること");
+        unsafe {
+            let codec = ffmpeg::ffi::avcodec_find_decoder(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264);
+            assert!(!codec.is_null());
+            let mut context = ffmpeg::ffi::avcodec_alloc_context3(codec);
+            assert!(!context.is_null());
+            let desired = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11;
+            (*context).opaque = (desired as i32 as usize + 1) as *mut std::ffi::c_void;
+            let formats = [
+                ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12,
+                ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P,
+                ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE,
+            ];
+            let selected = hardware_get_format(context, formats.as_ptr());
+            ffmpeg::ffi::avcodec_free_context(&mut context);
+            assert_ne!(selected, ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE);
+            assert!(
+                formats[..2].contains(&selected),
+                "候補内のソフトウェア format へ退避すること: {selected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p8_hw_007_av1_decoder_search_finds_hw_configured_implementation() {
+        ffmpeg::init().expect("ffmpeg を初期化できること");
+        let implementations = [
+            HardwareCopyBackend::D3d11va,
+            HardwareCopyBackend::Nvdec,
+            HardwareCopyBackend::Vulkan,
+        ]
+        .into_iter()
+        .filter_map(|backend| {
+            find_hardware_decoder(ffmpeg::codec::Id::AV1, backend.device_type())
+                .map(|(codec, _)| format!("{}:{}", backend.name(), codec.name()))
+        })
+        .collect::<Vec<_>>();
+        assert!(
+            !implementations.is_empty(),
+            "AV1 decoder 列挙から hwaccel 対応実装を見つけられること"
+        );
+    }
+
+    #[test]
+    fn p8_hw_003_decoder_join_is_bounded_for_driver_hang() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (release_sender, release_receiver) = mpsc::channel();
+        let (finish_sender, finished) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || {
+            let _finish_notifier = FinishNotifier(finish_sender);
+            let _ = release_receiver.recv();
+        });
+        let started = Instant::now();
+        join_decode_task_with_timeout(
+            DecodeTask {
+                cancel,
+                join,
+                finished,
+                hardware_copy: true,
+            },
+            Duration::from_millis(50),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "ドライバ内で停止した decode thread を待ち続けないこと"
+        );
+        release_sender
+            .send(())
+            .expect("疑似停止 thread を解放できること");
+        thread::sleep(Duration::from_millis(200));
     }
 
     #[test]
