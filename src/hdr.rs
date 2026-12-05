@@ -23,20 +23,44 @@ pub enum HdrTransfer {
     Hlg,
 }
 
-/// Phase 7 で実装する HDR→SDR トーンマッピング方式。
+/// HDR→SDR トーンマッピング方式。mpv が受理する 9 方式に合わせる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToneMapping {
     Clip,
+    Mobius,
+    Reinhard,
     Hable,
+    Gamma,
+    Linear,
+    Spline,
     Bt2390,
+    Bt2446a,
 }
 
 impl ToneMapping {
+    pub const ALL: [Self; 9] = [
+        Self::Clip,
+        Self::Mobius,
+        Self::Reinhard,
+        Self::Hable,
+        Self::Gamma,
+        Self::Linear,
+        Self::Spline,
+        Self::Bt2390,
+        Self::Bt2446a,
+    ];
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "clip" => Some(Self::Clip),
+            "mobius" => Some(Self::Mobius),
+            "reinhard" => Some(Self::Reinhard),
             "hable" => Some(Self::Hable),
+            "gamma" => Some(Self::Gamma),
+            "linear" => Some(Self::Linear),
+            "spline" => Some(Self::Spline),
             "bt.2390" | "bt2390" => Some(Self::Bt2390),
+            "bt.2446a" | "bt2446a" => Some(Self::Bt2446a),
             _ => None,
         }
     }
@@ -44,16 +68,28 @@ impl ToneMapping {
     pub fn as_mpv_name(self) -> &'static str {
         match self {
             Self::Clip => "clip",
+            Self::Mobius => "mobius",
+            Self::Reinhard => "reinhard",
             Self::Hable => "hable",
+            Self::Gamma => "gamma",
+            Self::Linear => "linear",
+            Self::Spline => "spline",
             Self::Bt2390 => "bt.2390",
+            Self::Bt2446a => "bt.2446a",
         }
     }
 
     pub fn shader_kind(self) -> u32 {
         match self {
             Self::Clip => 0,
-            Self::Hable => 1,
-            Self::Bt2390 => 2,
+            Self::Mobius => 1,
+            Self::Reinhard => 2,
+            Self::Hable => 3,
+            Self::Gamma => 4,
+            Self::Linear => 5,
+            Self::Spline => 6,
+            Self::Bt2390 => 7,
+            Self::Bt2446a => 8,
         }
     }
 }
@@ -253,11 +289,15 @@ mod tests {
 
     #[test]
     fn tone_mapping_names_are_mpv_compatible() {
-        assert_eq!(ToneMapping::parse("clip"), Some(ToneMapping::Clip));
-        assert_eq!(ToneMapping::parse("hable"), Some(ToneMapping::Hable));
-        assert_eq!(ToneMapping::parse("bt.2390"), Some(ToneMapping::Bt2390));
-        assert_eq!(ToneMapping::Bt2390.as_mpv_name(), "bt.2390");
-        assert_eq!(ToneMapping::parse("mobius"), None);
+        for tone_mapping in ToneMapping::ALL {
+            assert_eq!(
+                ToneMapping::parse(tone_mapping.as_mpv_name()),
+                Some(tone_mapping)
+            );
+        }
+        assert_eq!(ToneMapping::parse("bt2390"), Some(ToneMapping::Bt2390));
+        assert_eq!(ToneMapping::parse("bt2446a"), Some(ToneMapping::Bt2446a));
+        assert_eq!(ToneMapping::Bt2446a.as_mpv_name(), "bt.2446a");
     }
 
     #[test]
@@ -266,6 +306,8 @@ mod tests {
             width: 2,
             height: 2,
             bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
             y: vec![235, 128, 128, 128],
             u: vec![128],
             v: vec![128],
@@ -285,6 +327,8 @@ mod tests {
             width: 2,
             height: 2,
             bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
             y: vec![235, 128, 128, 128],
             u: vec![128],
             v: vec![128],
@@ -305,6 +349,8 @@ mod tests {
             width: 2,
             height: 2,
             bit_depth: 10,
+            sar_num: 1,
+            sar_den: 1,
             y: code.to_le_bytes().repeat(4),
             u: vec![0, 128],
             v: vec![0, 128],

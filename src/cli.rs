@@ -341,6 +341,22 @@ mod tests {
     }
 
     #[test]
+    fn p9c_hdr_000_all_tone_mapping_cli_values_are_parsed() {
+        for tone_mapping in ToneMapping::ALL {
+            let mode = parse_args(&[
+                "ytb-player".to_string(),
+                "--input-ipc-server=x".to_string(),
+                format!("--tone-mapping={}", tone_mapping.as_mpv_name()),
+            ])
+            .unwrap();
+            let CliMode::Player(options) = mode else {
+                panic!("player mode になること");
+            };
+            assert_eq!(options.tone_mapping, tone_mapping);
+        }
+    }
+
+    #[test]
     fn p6_geo_002_startup_window_args_are_parsed() {
         let mode = parse_args(&[
             "ytb-player".to_string(),

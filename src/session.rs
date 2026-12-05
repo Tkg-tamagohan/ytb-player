@@ -17,6 +17,7 @@ use crate::model::{AudioTrack, HwDecodeMode, PlaybackControl, StreamManifest};
 use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
+use crate::render::GpuYuvRenderer;
 use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
 use crate::window::{parse_geometry, WindowPlaybackLink, WindowPropertyValue};
 use crate::ytdl::{StreamResolver, YtdlDiagnostic, YtdlOptions, YtdlResolver};
@@ -33,6 +34,7 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "paused-for-cache",
     "media-title",
     "video-params",
+    "video-out-params",
     "track-list",
     "sid",
     "ytdl-format",
@@ -141,6 +143,9 @@ pub struct PlayerSession {
     keep_open: bool,
     window_link: Arc<WindowPlaybackLink>,
     playback_operation: Mutex<()>,
+    screenshot_operation: Mutex<()>,
+    offscreen_renderer: Mutex<Option<GpuYuvRenderer>>,
+    input_worker_started: AtomicBool,
     next_client_id: AtomicU64,
     ytdl_options: YtdlOptions,
 }
@@ -221,6 +226,9 @@ impl PlayerSession {
             keep_open,
             window_link: Arc::new(WindowPlaybackLink::new()),
             playback_operation: Mutex::new(()),
+            screenshot_operation: Mutex::new(()),
+            offscreen_renderer: Mutex::new(None),
+            input_worker_started: AtomicBool::new(false),
             next_client_id: AtomicU64::new(1),
             ytdl_options,
         })
@@ -288,7 +296,65 @@ impl PlayerSession {
         core.log_levels.remove(&client_id);
     }
 
+    fn start_window_input_worker(self: &Arc<Self>) {
+        if self.input_worker_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (notify_tx, notify_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        self.window_link.set_input_notify(Some(Arc::new(move || {
+            let _ = notify_tx.try_send(());
+        })));
+        let session = Arc::downgrade(self);
+        let shutdown = self.shutdown_receiver();
+        std::thread::spawn(move || {
+            while !*shutdown.borrow() {
+                if notify_rx.recv().is_err() || *shutdown.borrow() {
+                    break;
+                }
+                let Some(session) = session.upgrade() else {
+                    break;
+                };
+                session.process_window_input_events();
+            }
+        });
+    }
+
+    fn adjust_volume_ticks(&self, ticks: f64) {
+        if !ticks.is_finite() || ticks == 0.0 {
+            return;
+        }
+        let (playback, volume) = {
+            let mut core = self.core.lock().expect("session core poisoned");
+            let volume = (core.volume + core.wheel_volume_delta * ticks).clamp(0.0, 100.0);
+            core.volume = volume;
+            (core.playback.clone(), volume)
+        };
+        if let Some(playback) = playback {
+            playback.set_volume(volume);
+        }
+        self.emit_events(self.observer_events("volume", serde_json::json!(volume)));
+    }
+
+    fn process_window_input_events(&self) {
+        for event in self.window_link.drain_input_events() {
+            match event {
+                crate::window::WindowInputEvent::AdjustVolumeTicks(ticks) => {
+                    self.adjust_volume_ticks(ticks);
+                }
+                crate::window::WindowInputEvent::SilentFrameStep => {
+                    let outcome = self.frame_step(1, None);
+                    self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::SilentFrameBackStep => {
+                    let outcome = self.frame_step(-1, None);
+                    self.emit_events(outcome.events);
+                }
+            }
+        }
+    }
+
     pub fn start_position_notifier(self: &Arc<Self>) {
+        self.start_window_input_worker();
         let session = Arc::clone(self);
         let mut shutdown = self.shutdown_receiver();
         tokio::spawn(async move {
@@ -695,6 +761,7 @@ impl PlayerSession {
             "eof-reached",
             "media-title",
             "video-params",
+            "video-out-params",
             "track-list",
             "sid",
             "ab-loop-a",
@@ -1114,15 +1181,15 @@ impl PlayerSession {
             "tone-mapping" => Some(Value::String(core.tone_mapping.as_mpv_name().to_string())),
             "hdr-compute-peak" => Some(Value::Bool(core.hdr_compute_peak)),
             "hwdec" => Some(Value::String(core.hwdec.as_mpv_name().to_string())),
-            "video-params" => core.video.as_ref().map(|video| {
+            "video-params" | "video-out-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 let metadata = video.shared().color_metadata();
                 serde_json::json!({
                     "w": params.width,
                     "h": params.height,
-                    "dw": params.width,
-                    "dh": params.height,
-                    "aspect": params.width as f64 / params.height.max(1) as f64,
+                    "dw": params.display_width().round() as u32,
+                    "dh": params.display_height().round() as u32,
+                    "aspect": params.display_aspect_ratio(),
                     "fps": params.fps,
                     "pixelformat": "yuv420p",
                     "colormatrix": color_matrix_name(metadata.color_space),
@@ -1508,6 +1575,10 @@ impl PlayerSession {
         };
         let lines = selected_subtitle_lines(sid, &tracks, position, cancel.as_ref());
         let result = (|| -> Result<(), crate::error::YtbError> {
+            let _screenshot_operation = self
+                .screenshot_operation
+                .lock()
+                .expect("screenshot operation poisoned");
             let _operation = self
                 .playback_operation
                 .lock()
@@ -1543,13 +1614,37 @@ impl PlayerSession {
                 hdr_compute_peak,
                 measured_peak_nits: frame.measured_peak_nits,
                 surface_output: None,
+                sdr_output_is_srgb: false,
             };
-            let mut rgba = crate::render::GpuYuvRenderer::new_headless()?
+            let mut renderer_guard = self
+                .offscreen_renderer
+                .lock()
+                .expect("offscreen renderer poisoned");
+            if renderer_guard.is_none() {
+                *renderer_guard = Some(crate::render::GpuYuvRenderer::new_headless()?);
+            }
+            let mut rgba = renderer_guard
+                .as_ref()
+                .expect("offscreen renderer は初期化済み")
                 .render_offscreen_with_options(&frame.frame, &options)?;
             if !lines.is_empty() {
                 SubtitleRenderer::system_default()?.render(&mut rgba, &lines)?;
             }
-            crate::render::write_png(&rgba, path)
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    crate::error::YtbError::InvalidInput(
+                        "screenshot path にファイル名がありません".to_string(),
+                    )
+                })?;
+            let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+            let write_result = crate::render::write_png(&rgba, &temp_path)
+                .and_then(|()| std::fs::rename(&temp_path, path).map_err(Into::into));
+            if write_result.is_err() {
+                let _ = std::fs::remove_file(&temp_path);
+            }
+            write_result
         })();
         let events = {
             let (same_generation, after_track_list) = {
@@ -2345,6 +2440,60 @@ mod tests {
         }
     }
 
+    fn ffmpeg_executable() -> std::path::PathBuf {
+        let root = std::env::var("FFMPEG_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(".ffmpeg-cache")
+                    .join(if cfg!(windows) { "windows" } else { "linux" })
+                    .join("ffmpeg")
+            });
+        root.join("bin").join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        })
+    }
+
+    fn generate_sar_video(path: &Path) {
+        let output = std::process::Command::new(ffmpeg_executable())
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=10:duration=0.5",
+                "-vf",
+                "setsar=2/1,format=yuv420p",
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+            ])
+            .arg(path)
+            .output()
+            .expect("ffmpeg を起動できること");
+        assert!(
+            output.status.success(),
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn session_with_sar_video() -> (tempfile::TempDir, Arc<PlayerSession>) {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("sar.mkv");
+        generate_sar_video(&input);
+        let session = session();
+        let video = Arc::new(crate::ffmpeg::VideoPlaybackHandle::start(&input, 0.0).unwrap());
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.duration = Some(0.5);
+            core.video = Some(video);
+        }
+        (temp, session)
+    }
+
     fn test_audio_track(spec: crate::model::AudioSpec, seconds: f64) -> crate::model::AudioTrack {
         let frames = (f64::from(spec.sample_rate) * seconds) as usize;
         crate::model::AudioTrack {
@@ -2394,6 +2543,173 @@ mod tests {
     }
 
     #[test]
+    fn p9c_hdr_002_tone_mapping_property_roundtrips_for_all_modes() {
+        let session = session();
+        for tone_mapping in ToneMapping::ALL {
+            let set = session.handle_command(
+                1,
+                CommandRequest {
+                    command: vec![
+                        Value::from("set_property"),
+                        Value::from("tone-mapping"),
+                        Value::from(tone_mapping.as_mpv_name()),
+                    ],
+                    request_id: Some(1),
+                },
+            );
+            assert_eq!(set.response.error, "success", "{tone_mapping:?}");
+            let get = session.handle_command(
+                1,
+                CommandRequest {
+                    command: vec![Value::from("get_property"), Value::from("tone-mapping")],
+                    request_id: Some(2),
+                },
+            );
+            assert_eq!(
+                get.response
+                    .data
+                    .and_then(|value| value.as_str().map(str::to_string)),
+                Some(tone_mapping.as_mpv_name().to_string()),
+                "{tone_mapping:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p9c_input_001_wheel_volume_event_updates_and_notifies_clamped_volume() {
+        let session = session();
+        session.configure_cache_options(None, None, 5.0);
+        let observe = session.handle_command(
+            7,
+            CommandRequest {
+                command: vec![
+                    Value::from("observe_property"),
+                    Value::from(42),
+                    Value::from("volume"),
+                ],
+                request_id: Some(1),
+            },
+        );
+        assert_eq!(observe.response.error, "success");
+        let mut receiver = session.subscribe();
+        session
+            .window_link
+            .push_input_event(crate::window::WindowInputEvent::AdjustVolumeTicks(-1.0));
+        session.process_window_input_events();
+        assert_eq!(
+            session.property_value("volume"),
+            Some(serde_json::json!(95.0))
+        );
+        let event = receiver
+            .try_recv()
+            .expect("volume property-change が送出されること");
+        let SessionEvent::Targeted { client_id, value } = event else {
+            panic!("observer 向けイベントになること");
+        };
+        assert_eq!(client_id, 7);
+        assert_eq!(value["event"], "property-change");
+        assert_eq!(value["name"], "volume");
+        assert_eq!(value["data"], 95.0);
+
+        session
+            .window_link
+            .push_input_event(crate::window::WindowInputEvent::AdjustVolumeTicks(100.0));
+        session.process_window_input_events();
+        assert_eq!(
+            session.property_value("volume"),
+            Some(serde_json::json!(100.0))
+        );
+    }
+
+    #[test]
+    fn p9c_input_002_comma_and_dot_events_drive_silent_frame_steps() {
+        let (_temp, session) = session_with_sar_video();
+        session
+            .window_link
+            .push_input_event(crate::window::WindowInputEvent::SilentFrameStep);
+        session.process_window_input_events();
+        let forward = session
+            .property_value("time-pos")
+            .and_then(|value| value.as_f64());
+        assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+        assert!(
+            forward.is_some_and(|value| value > 0.0),
+            ". 入力で 1 フレーム進むこと: {forward:?}"
+        );
+
+        session
+            .window_link
+            .push_input_event(crate::window::WindowInputEvent::SilentFrameBackStep);
+        session.process_window_input_events();
+        let backward = session
+            .property_value("time-pos")
+            .and_then(|value| value.as_f64());
+        assert!(
+            backward.is_some_and(|value| value < forward.unwrap()),
+            ", 入力で 1 フレーム戻ること: forward={forward:?}, backward={backward:?}"
+        );
+        assert!(session.window_link.drain_input_events().is_empty());
+    }
+
+    #[test]
+    fn p9c_shot_001_concurrent_screenshots_reuse_renderer_and_write_valid_png() {
+        let (temp, session) = session_with_sar_video();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let ready = {
+                let core = session.core.lock().expect("session core poisoned");
+                core.video
+                    .as_ref()
+                    .is_some_and(|video| video.shared().frame_for_screenshot(0.0).is_some())
+            };
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "decode 済みフレームを待てること");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = temp.path().join("shot.png");
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| session.screenshot_to_file(&output, Some(1)));
+            let second = scope.spawn(|| session.screenshot_to_file(&output, Some(2)));
+            let first = first.join().expect("first screenshot thread");
+            let second = second.join().expect("second screenshot thread");
+            assert_eq!(first.response.error, "success");
+            assert_eq!(second.response.error, "success");
+        });
+        assert!(session
+            .offscreen_renderer
+            .lock()
+            .expect("offscreen renderer poisoned")
+            .is_some());
+        let png = std::fs::read(&output).expect("PNG が残ること");
+        assert_eq!(&png[..8], [137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(!std::fs::read_dir(temp.path())
+            .expect("tempdir を読めること")
+            .any(|entry| entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
+    }
+
+    #[test]
+    fn p9c_sar_001_video_params_and_video_out_params_report_display_aspect() {
+        let (_temp, session) = session_with_sar_video();
+        for property in ["video-params", "video-out-params"] {
+            let value = session.property_value(property).expect(property);
+            assert_eq!(value["w"], 64);
+            assert_eq!(value["h"], 48);
+            assert_eq!(value["dw"], 128);
+            assert_eq!(value["dh"], 48);
+            assert!(
+                (value["aspect"].as_f64().unwrap() - (8.0 / 3.0)).abs() < 0.0001,
+                "{property}: {value}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_property_uses_mpv_error_words() {
         let session = session();
         let outcome = session.handle_command(
@@ -2421,7 +2737,7 @@ mod tests {
             session.property_value("hdr-compute-peak"),
             Some(Value::Bool(true))
         );
-        let outcome = session.set_property("tone-mapping", Value::from("mobius"), None);
+        let outcome = session.set_property("tone-mapping", Value::from("unknown"), None);
         assert_eq!(outcome.response.error, "invalid parameter");
     }
 

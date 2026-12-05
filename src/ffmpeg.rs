@@ -16,8 +16,8 @@ use crate::hdr::{
     measure_peak_nits, HdrTransfer, VideoColorMetadata, VideoColorRange, YuvColorSpace,
 };
 use crate::model::{
-    select_due_frame, FrameCache, HwDecodeMode, MediaInput, TimedYuv420Frame, VideoParams,
-    Yuv420Frame,
+    normalized_sample_aspect_ratio, select_due_frame, FrameCache, HwDecodeMode, MediaInput,
+    TimedYuv420Frame, VideoParams, Yuv420Frame,
 };
 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
@@ -50,6 +50,7 @@ pub fn decode_first_yuv420_frame(path: &Path) -> Result<Yuv420Frame, YtbError> {
     let video_stream_index = input.index();
     let context_decoder = ffmpeg::codec::context::Context::from_parameters(input.parameters())?;
     let mut decoder = context_decoder.decoder().video()?;
+    let stream_sar = probed_sample_aspect_ratio(&input, &decoder);
 
     for (stream, packet) in ictx.packets() {
         if stream.index() != video_stream_index {
@@ -57,12 +58,12 @@ pub fn decode_first_yuv420_frame(path: &Path) -> Result<Yuv420Frame, YtbError> {
         }
         decoder.send_packet(&packet)?;
         if let Some(frame) = receive_first_frame(&mut decoder)? {
-            return frame_from_video(&frame);
+            return frame_from_video(&frame, stream_sar);
         }
     }
     decoder.send_eof()?;
     if let Some(frame) = receive_first_frame(&mut decoder)? {
-        return frame_from_video(&frame);
+        return frame_from_video(&frame, stream_sar);
     }
     Err(YtbError::Ffmpeg(format!(
         "映像フレームを取得できませんでした: {}",
@@ -80,18 +81,69 @@ fn receive_first_frame(decoder: &mut ffmpeg::decoder::Video) -> Result<Option<Vi
     }
 }
 
-fn frame_from_video(frame: &Video) -> Result<Yuv420Frame, YtbError> {
+fn frame_from_video(frame: &Video, fallback_sar: (u32, u32)) -> Result<Yuv420Frame, YtbError> {
     let mut scaler_state = None;
-    convert_frame_to_yuv420(frame, &mut scaler_state)
+    convert_frame_to_yuv420(frame, &mut scaler_state, fallback_sar)
 }
 
-fn copy_yuv420_frame(frame: &Video, bit_depth: u8) -> Result<Yuv420Frame, YtbError> {
+fn sample_aspect_ratio(value: ffmpeg::Rational) -> (u32, u32) {
+    let numerator = u32::try_from(value.numerator()).unwrap_or(0);
+    let denominator = u32::try_from(value.denominator()).unwrap_or(0);
+    normalized_sample_aspect_ratio(numerator, denominator)
+}
+
+fn stream_sample_aspect_ratio(stream: &ffmpeg::format::stream::Stream<'_>) -> (u32, u32) {
+    let value = unsafe { (*stream.as_ptr()).sample_aspect_ratio };
+    let numerator = u32::try_from(value.num).unwrap_or(0);
+    let denominator = u32::try_from(value.den).unwrap_or(0);
+    normalized_sample_aspect_ratio(numerator, denominator)
+}
+
+fn codec_parameters_sample_aspect_ratio(parameters: &ffmpeg::codec::Parameters) -> (u32, u32) {
+    // ffmpeg-next は codecpar の sample_aspect_ratio を公開しないため、
+    // demuxer が保持する AVCodecParameters から直接読む。
+    let value = unsafe { (*parameters.as_ptr()).sample_aspect_ratio };
+    let numerator = u32::try_from(value.num).unwrap_or(0);
+    let denominator = u32::try_from(value.den).unwrap_or(0);
+    normalized_sample_aspect_ratio(numerator, denominator)
+}
+
+fn probed_sample_aspect_ratio(
+    stream: &ffmpeg::format::stream::Stream<'_>,
+    decoder: &ffmpeg::decoder::Video,
+) -> (u32, u32) {
+    match stream_sample_aspect_ratio(stream) {
+        (1, 1) => match codec_parameters_sample_aspect_ratio(&stream.parameters()) {
+            (1, 1) => sample_aspect_ratio(decoder.aspect_ratio()),
+            sar => sar,
+        },
+        sar => sar,
+    }
+}
+
+fn effective_frame_sample_aspect_ratio(frame: &Video, fallback_sar: (u32, u32)) -> (u32, u32) {
+    let frame_sar = sample_aspect_ratio(frame.aspect_ratio());
+    if fallback_sar == (1, 1) {
+        frame_sar
+    } else {
+        fallback_sar
+    }
+}
+
+fn copy_yuv420_frame(
+    frame: &Video,
+    bit_depth: u8,
+    fallback_sar: (u32, u32),
+) -> Result<Yuv420Frame, YtbError> {
     let width = frame.width();
     let height = frame.height();
+    let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(frame, fallback_sar);
     let result = Yuv420Frame {
         width,
         height,
         bit_depth,
+        sar_num,
+        sar_den,
         y: copy_plane(frame, 0, width, height, bit_depth),
         u: copy_plane(frame, 1, width.div_ceil(2), height.div_ceil(2), bit_depth),
         v: copy_plane(frame, 2, width.div_ceil(2), height.div_ceil(2), bit_depth),
@@ -182,11 +234,14 @@ pub fn probe_video_input_with_cancel(
     } else {
         0.0
     };
+    let (sar_num, sar_den) = probed_sample_aspect_ratio(&input, &decoder);
     Ok(VideoStreamProbe {
         params: VideoParams {
             width: decoder.width(),
             height: decoder.height(),
             fps: fps.unwrap_or(30.0),
+            sar_num,
+            sar_den,
         },
         duration_seconds: duration,
         color_metadata: color_metadata_from_decoder(&decoder),
@@ -1258,7 +1313,8 @@ fn drain_video_frames(
                 } else {
                     shared.params().frame_interval()
                 };
-                let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
+                let decoder_sar = (shared.params().sar_num, shared.params().sar_den);
+                let yuv = convert_frame_to_yuv420(&decoded, scaler_state, decoder_sar)?;
                 *hardware_output_started = true;
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
@@ -1336,10 +1392,11 @@ fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, stream_start_ti
 fn convert_frame_to_yuv420(
     frame: &Video,
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
+    fallback_sar: (u32, u32),
 ) -> Result<Yuv420Frame, YtbError> {
     let (target_format, bit_depth) = yuv420_output_format(frame.format());
     if frame.format() == target_format {
-        return copy_yuv420_frame(frame, bit_depth);
+        return copy_yuv420_frame(frame, bit_depth, fallback_sar);
     }
     let key = (frame.format(), frame.width(), frame.height());
     if scaler_state
@@ -1356,9 +1413,10 @@ fn convert_frame_to_yuv420(
     let (_, _, _, scaler) = scaler_state
         .as_mut()
         .expect("scaler は直前に初期化されていること");
+    let effective_sar = effective_frame_sample_aspect_ratio(frame, fallback_sar);
     let mut converted = Video::empty();
     scaler.run(frame, &mut converted)?;
-    copy_yuv420_frame(&converted, bit_depth)
+    copy_yuv420_frame(&converted, bit_depth, effective_sar)
 }
 
 fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {
@@ -1399,6 +1457,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -1429,6 +1489,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -1447,6 +1509,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -1457,6 +1521,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
             },
             VideoColorMetadata::default(),
             30,
@@ -1480,6 +1546,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -1489,6 +1557,8 @@ mod tests {
             width: 2,
             height: 2,
             fps: 10.0,
+            sar_num: 1,
+            sar_den: 1,
         };
         let eof_video = VideoPlaybackShared::new(params, VideoColorMetadata::default());
         eof_video.push_frame(make(1.1));
@@ -1519,6 +1589,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
@@ -1529,6 +1601,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
             },
             VideoColorMetadata::default(),
             1024,
@@ -1558,6 +1632,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
             },
             VideoColorMetadata::default(),
             1024,
@@ -1569,6 +1645,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; 4],
                 u: vec![128; 1],
                 v: vec![128; 1],
