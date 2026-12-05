@@ -224,19 +224,25 @@ where
     panic!("request_id={request_id} の応答がありません");
 }
 
-async fn wait_file_loaded<R>(reader: &mut R)
+async fn wait_file_loaded<R>(reader: &mut R, events: &mut Vec<Value>)
 where
     R: AsyncBufReadExt + Unpin,
 {
+    if let Some(index) = events
+        .iter()
+        .position(|value| value.get("event").and_then(Value::as_str) == Some("file-loaded"))
+    {
+        events.remove(index);
+        return;
+    }
     for _ in 0..100 {
-        let mut line = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut line))
-            .await
-            .expect("IPC event がタイムアウト")
-            .unwrap();
-        assert!(read > 0, "IPC 接続が閉じました");
-        let value: Value = serde_json::from_str(line.trim()).unwrap();
+        let value = read_json_line(reader, events).await;
         if value.get("event").and_then(Value::as_str) == Some("file-loaded") {
+            if let Some(index) = events.iter().rposition(|event| {
+                event.get("event").and_then(Value::as_str) == Some("file-loaded")
+            }) {
+                events.remove(index);
+            }
             return;
         }
     }
@@ -420,8 +426,11 @@ where
         json!({"command":["loadfile",media.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":1}),
     )
     .await;
-    assert_eq!(wait_response(&mut reader, 1).await["error"], "success");
-    wait_file_loaded(&mut reader).await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 1).await["error"],
+        "success"
+    );
+    wait_file_loaded(&mut reader, &mut events).await;
 
     // --- speed プロパティのクランプ (0.1〜16) ---
     set_property(
@@ -625,7 +634,7 @@ where
         wait_response_collecting(&mut reader, &mut events, 51).await["error"],
         "success"
     );
-    wait_file_loaded(&mut reader).await;
+    wait_file_loaded(&mut reader, &mut events).await;
     let loop_a = get_property(&mut reader, &mut writer, &mut events, 52, "ab-loop-a").await;
     assert_eq!(
         loop_a.as_str().unwrap_or_default(),
@@ -788,7 +797,7 @@ where
         wait_response_collecting(&mut reader, &mut events, 80).await["error"],
         "success"
     );
-    wait_file_loaded(&mut reader).await;
+    wait_file_loaded(&mut reader, &mut events).await;
     set_property(
         &mut reader,
         &mut writer,
@@ -856,7 +865,7 @@ where
         wait_response_collecting(&mut reader, &mut events, 95).await["error"],
         "success"
     );
-    wait_file_loaded(&mut reader).await;
+    wait_file_loaded(&mut reader, &mut events).await;
     let duration = get_property(&mut reader, &mut writer, &mut events, 1000, "duration")
         .await
         .as_f64()

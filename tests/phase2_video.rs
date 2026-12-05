@@ -330,10 +330,17 @@ where
     panic!("request_id={request_id} の応答がありません");
 }
 
-async fn wait_file_loaded<R>(reader: &mut R)
+async fn wait_file_loaded<R>(reader: &mut R, events: &mut Vec<Value>)
 where
     R: AsyncBufReadExt + Unpin,
 {
+    if let Some(index) = events
+        .iter()
+        .position(|value| value.get("event").and_then(Value::as_str) == Some("file-loaded"))
+    {
+        events.remove(index);
+        return;
+    }
     for _ in 0..100 {
         let mut line = String::new();
         let read = tokio::time::timeout(Duration::from_secs(4), reader.read_line(&mut line))
@@ -344,6 +351,9 @@ where
         let value: Value = serde_json::from_str(line.trim()).unwrap();
         if value.get("event").and_then(Value::as_str) == Some("file-loaded") {
             return;
+        }
+        if value.get("event").is_some() {
+            events.push(value);
         }
     }
     panic!("file-loaded event がありません");
@@ -451,13 +461,17 @@ where
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
+    let mut events = Vec::new();
     send_command(
         &mut writer,
         json!({"command":["loadfile",media.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":1}),
     )
     .await;
-    assert_eq!(wait_response(&mut reader, 1).await["error"], "success");
-    wait_file_loaded(&mut reader).await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 1).await["error"],
+        "success"
+    );
+    wait_file_loaded(&mut reader, &mut events).await;
 
     send_command(
         &mut writer,
@@ -505,7 +519,6 @@ where
     )
     .await;
     assert_eq!(wait_response(&mut reader, 20).await["error"], "success");
-    let mut events = Vec::new();
     send_command(
         &mut writer,
         json!({"command":["seek",999.0,"absolute"],"request_id":21}),
@@ -567,8 +580,11 @@ where
         json!({"command":["loadfile",video_only.to_string_lossy(),"replace",-1,{"start":"0"}],"request_id":6}),
     )
     .await;
-    assert_eq!(wait_response(&mut reader, 6).await["error"], "success");
-    wait_file_loaded(&mut reader).await;
+    assert_eq!(
+        wait_response_collecting(&mut reader, &mut events, 6).await["error"],
+        "success"
+    );
+    wait_file_loaded(&mut reader, &mut events).await;
     send_command(
         &mut writer,
         json!({"command":["get_property","time-pos"],"request_id":7}),
