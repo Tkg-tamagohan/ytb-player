@@ -213,8 +213,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         );
     }
     if color_params.output_kind == 4u {
-        let linear_bt709 = clamp(bt2020_to_bt709(normalized), vec3<f32>(0.0), vec3<f32>(64.0));
-        return vec4<f32>(linear_bt709 * max(source_peak / 100.0, 1.0), 1.0);
+        let scrgb = bt2020_to_bt709(linear_bt2020 * (reference_peak / 100.0));
+        return vec4<f32>(clamp(scrgb, vec3<f32>(0.0), vec3<f32>(64.0)), 1.0);
     }
 
     let ref_units = linear_bt2020 * (reference_peak / 203.0);
@@ -276,7 +276,6 @@ impl RenderColorOptions {
             .filter(|value| self.hdr_compute_peak && value.is_finite() && *value > 0.0);
         measured
             .or_else(|| self.metadata.metadata_peak_nits())
-            .or(self.measured_peak_nits)
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(1000.0)
     }
@@ -433,7 +432,31 @@ impl GpuYuvRenderer {
         frame: &Yuv420Frame,
         options: &RenderColorOptions,
     ) -> Result<RgbaFrame, YtbError> {
+        let (width, height, pixels) =
+            self.render_offscreen_raw(frame, options, wgpu::TextureFormat::Rgba8Unorm)?;
+        Ok(RgbaFrame {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    fn render_offscreen_raw(
+        &self,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        format: wgpu::TextureFormat,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
         frame.validate()?;
+        let bytes_per_pixel = match format {
+            wgpu::TextureFormat::Rgba8Unorm => 4,
+            wgpu::TextureFormat::Rgba16Float => 8,
+            _ => {
+                return Err(YtbError::InvalidInput(format!(
+                    "offscreen readback は {format:?} に対応しません"
+                )))
+            }
+        };
         let width = frame.width;
         let height = frame.height;
         let output_size = wgpu::Extent3d {
@@ -447,13 +470,13 @@ impl GpuYuvRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let (planes, _uniform_buffer, bind_group) = self.frame_resources(frame, options)?;
-        let pipeline = self.pipeline_for_format(wgpu::TextureFormat::Rgba8Unorm)?;
+        let pipeline = self.pipeline_for_format(format)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -468,7 +491,7 @@ impl GpuYuvRenderer {
         );
 
         let bytes_per_row = width
-            .checked_mul(4)
+            .checked_mul(bytes_per_pixel)
             .ok_or_else(|| YtbError::InvalidInput("RGBA 行バイト数が u32 に収まりません".into()))?;
         let padded_bytes_per_row_u64 = u64::from(bytes_per_row).div_ceil(256) * 256;
         let padded_bytes_per_row = u32::try_from(padded_bytes_per_row_u64)
@@ -521,7 +544,7 @@ impl GpuYuvRenderer {
         })?;
         let pixel_len_u64 = u64::from(width)
             .checked_mul(u64::from(height))
-            .and_then(|px| px.checked_mul(4))
+            .and_then(|px| px.checked_mul(u64::from(bytes_per_pixel)))
             .ok_or_else(|| YtbError::InvalidInput("RGBA ピクセル数が大きすぎます".into()))?;
         let pixel_len = usize::try_from(pixel_len_u64)
             .map_err(|_| YtbError::InvalidInput("RGBA ピクセル数が usize に収まりません".into()))?;
@@ -537,11 +560,7 @@ impl GpuYuvRenderer {
         drop(mapped);
         output_buffer.unmap();
 
-        Ok(RgbaFrame {
-            width,
-            height,
-            pixels,
-        })
+        Ok((width, height, pixels))
     }
 
     /// 現在の surface texture へ描画して present する。
@@ -955,5 +974,113 @@ mod tests {
         assert!(center[0] > 180, "red channel: {center:?}");
         assert!(center[1] < 80, "green channel: {center:?}");
         assert!(center[2] < 80, "blue channel: {center:?}");
+    }
+
+    fn half_to_f32(bytes: &[u8]) -> f32 {
+        let bits = u16::from_ne_bytes([bytes[0], bytes[1]]);
+        let sign = if bits & 0x8000 != 0 { -1.0_f32 } else { 1.0 };
+        let exponent = (bits >> 10) & 0x1f;
+        let fraction = bits & 0x3ff;
+        if exponent == 0 {
+            return sign * f32::from(fraction) * 2f32.powi(-24);
+        }
+        if exponent == 0x1f {
+            return if fraction == 0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            };
+        }
+        sign * (1.0 + f32::from(fraction) / 1024.0) * 2f32.powi(i32::from(exponent) - 15)
+    }
+
+    fn neutral_hdr_frame(y_value: u8) -> Yuv420Frame {
+        Yuv420Frame {
+            width: 2,
+            height: 2,
+            y: vec![y_value; 4],
+            u: vec![128],
+            v: vec![128],
+        }
+    }
+
+    fn extended_srgb_options(measured_peak_nits: f64) -> RenderColorOptions {
+        RenderColorOptions {
+            metadata: crate::hdr::VideoColorMetadata {
+                color_space: crate::hdr::YuvColorSpace::Bt2020,
+                transfer: crate::hdr::HdrTransfer::Pq,
+                ..crate::hdr::VideoColorMetadata::default()
+            },
+            hdr_compute_peak: true,
+            measured_peak_nits: Some(measured_peak_nits),
+            surface_output: Some(HdrSurfaceOutput::ExtendedSrgbLinear),
+            ..RenderColorOptions::default()
+        }
+    }
+
+    #[test]
+    fn p7_hdr_007_extended_srgb_linear_uses_absolute_luminance() {
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let dark_frame = neutral_hdr_frame(49);
+        let (_, _, dark) = renderer
+            .render_offscreen_raw(
+                &dark_frame,
+                &extended_srgb_options(1.014_580_497_862_563_4),
+                wgpu::TextureFormat::Rgba16Float,
+            )
+            .unwrap();
+        let dark_red = half_to_f32(&dark[0..2]);
+        assert!(
+            (0.008..0.012).contains(&dark_red),
+            "約 1 nit は scRGB 1.0 ではなく約 0.01 になること: {dark_red}"
+        );
+
+        let bright_frame = neutral_hdr_frame(235);
+        let (_, _, bright) = renderer
+            .render_offscreen_raw(
+                &bright_frame,
+                &extended_srgb_options(10_000.0),
+                wgpu::TextureFormat::Rgba16Float,
+            )
+            .unwrap();
+        let bright_red = half_to_f32(&bright[0..2]);
+        assert!(
+            (63.0..=64.0).contains(&bright_red),
+            "10000 nit は乗算後に 64 へクランプされること: {bright_red}"
+        );
+    }
+
+    #[test]
+    fn p7_hdr_008_compute_peak_disabled_ignores_measured_peak() {
+        let metadata = crate::hdr::VideoColorMetadata {
+            transfer: crate::hdr::HdrTransfer::Pq,
+            ..crate::hdr::VideoColorMetadata::default()
+        };
+        let without_metadata = RenderColorOptions {
+            metadata,
+            hdr_compute_peak: false,
+            measured_peak_nits: Some(50.0),
+            ..RenderColorOptions::default()
+        };
+        assert_eq!(without_metadata.source_peak_nits(), 1000.0);
+
+        let with_metadata = RenderColorOptions {
+            metadata: crate::hdr::VideoColorMetadata {
+                max_cll: Some(700),
+                ..metadata
+            },
+            hdr_compute_peak: false,
+            measured_peak_nits: Some(50.0),
+            ..RenderColorOptions::default()
+        };
+        assert_eq!(with_metadata.source_peak_nits(), 700.0);
+
+        let computed = RenderColorOptions {
+            metadata,
+            hdr_compute_peak: true,
+            measured_peak_nits: Some(50.0),
+            ..RenderColorOptions::default()
+        };
+        assert_eq!(computed.source_peak_nits(), 50.0);
     }
 }

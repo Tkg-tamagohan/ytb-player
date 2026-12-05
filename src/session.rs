@@ -1379,7 +1379,7 @@ impl PlayerSession {
                 metadata: video.shared().color_metadata(),
                 tone_mapping,
                 hdr_compute_peak,
-                measured_peak_nits: video.shared().measured_peak_nits(),
+                measured_peak_nits: frame.measured_peak_nits,
                 surface_output: None,
             };
             let mut rgba = crate::render::GpuYuvRenderer::new_headless()?

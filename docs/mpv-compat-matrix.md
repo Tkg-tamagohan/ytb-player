@@ -198,6 +198,9 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P7-HDR-001`: BT.2020 / PQ のメタデータを probe 段階で解釈できる。
 - `P7-HDR-002`: BT.2020 / HLG のメタデータを probe 段階で解釈できる。
 - `P7-HDR-003`: 同じ HDR 入力について `clip`、`hable`、`bt.2390` のオフスクリーン PNG が方式ごとに異なり、同一方式の再描画では PNG とピクセル列が一致する。
-- `P7-HDR-004`: BT.2100 PQ/HLG の HDR surface を capabilities から選択し、利用できない環境では SDR 変換へ退避する。
+- `P7-HDR-004`: BT.2100 PQ/HLG の HDR surface を format ごとの capabilities から選択し、利用できない環境では Extended sRGB Linear または SDR 変換へ退避する。
 - `P7-HDR-005`: HDR 実機での発色・輝度の見た目は自動化できないため未検証とする。
 - `P7-HDR-006`: `tone-mapping` と `hdr-compute-peak` を実行時プロパティとして更新でき、未対応方式は `invalid parameter` とする。
+- `P7-HDR-007`: Extended sRGB Linear 出力は source peak 正規化を介さず絶対輝度から scRGB 線形値へ変換し、暗部を白飛びさせず高輝度を乗算後にクランプする。
+- `P7-HDR-008`: `hdr-compute-peak=no` では静的輝度メタデータまたは 1000nit 既定を使い、実測ピークを使わない。
+- `P7-HDR-009`: 実測ピーク輝度は表示フレームごとに保持され、先読みフレームやシーク前フレームの値で現在フレームをトーンマッピングしない。

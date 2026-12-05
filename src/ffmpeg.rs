@@ -286,7 +286,6 @@ pub struct VideoPlaybackShared {
     step_frame: Mutex<Option<TimedYuv420Frame>>,
     last_presented: Mutex<Option<TimedYuv420Frame>>,
     color_metadata: Mutex<VideoColorMetadata>,
-    measured_peak_bits: AtomicU64,
 }
 
 impl VideoPlaybackShared {
@@ -309,7 +308,6 @@ impl VideoPlaybackShared {
             step_frame: Mutex::new(None),
             last_presented: Mutex::new(None),
             color_metadata: Mutex::new(color_metadata),
-            measured_peak_bits: AtomicU64::new(0),
         }
     }
 
@@ -321,8 +319,23 @@ impl VideoPlaybackShared {
     }
 
     pub fn measured_peak_nits(&self) -> Option<f64> {
-        let bits = self.measured_peak_bits.load(Ordering::Acquire);
-        (bits != 0).then_some(f64::from_bits(bits))
+        if let Some(frame) = self
+            .step_frame
+            .lock()
+            .expect("step frame poisoned")
+            .as_ref()
+        {
+            return frame.measured_peak_nits;
+        }
+        if let Some(frame) = self
+            .last_presented
+            .lock()
+            .expect("last presented poisoned")
+            .as_ref()
+        {
+            return frame.measured_peak_nits;
+        }
+        None
     }
 
     fn update_color_metadata(&self, metadata: VideoColorMetadata) {
@@ -330,13 +343,6 @@ impl VideoPlaybackShared {
             .color_metadata
             .lock()
             .expect("video color metadata poisoned") = metadata;
-    }
-
-    fn update_measured_peak(&self, peak_nits: f64) {
-        if peak_nits.is_finite() && peak_nits > 0.0 {
-            self.measured_peak_bits
-                .store(peak_nits.to_bits(), Ordering::Release);
-        }
     }
 
     /// 逆コマ送り用キャッシュから目標時刻以前で最も近いフレームを返す。
@@ -794,9 +800,12 @@ fn drain_video_frames(
                     shared.params().frame_interval()
                 };
                 let yuv = convert_frame_to_yuv420(&decoded, scaler_state)?;
-                if let Some(peak_nits) = measure_peak_nits(&yuv, &frame_metadata) {
-                    shared.update_measured_peak(peak_nits);
-                }
+                let measured_peak_nits = measure_peak_nits(&yuv, &frame_metadata);
+                let timed_frame = TimedYuv420Frame {
+                    pts_seconds,
+                    frame: yuv,
+                    measured_peak_nits,
+                };
                 if pts_seconds + frame_duration < timeline.start_seconds {
                     // コマ送りの再整列では、シーク目標より前の GOP 先行フレームを
                     // 逆コマ送り用にキャッシュへ積む。ただし容量で保持できる枚数分の
@@ -814,26 +823,17 @@ fn drain_video_frames(
                                 capacity_frames.saturating_sub(VIDEO_QUEUE_CAPACITY);
                             let window_seconds = window_frames as f64 * params.frame_interval();
                             if pts_seconds >= timeline.start_seconds - window_seconds {
-                                shared.cache_only_frame(TimedYuv420Frame {
-                                    pts_seconds,
-                                    frame: yuv.clone(),
-                                });
+                                shared.cache_only_frame(timed_frame.clone());
                             }
                         }
                     }
-                    seek_edge.latest_skipped = Some(TimedYuv420Frame {
-                        pts_seconds,
-                        frame: yuv,
-                    });
+                    seek_edge.latest_skipped = Some(timed_frame);
                     continue;
                 }
                 if !wait_for_queue_space(shared, cancel) {
                     return Ok(());
                 }
-                shared.push_frame(TimedYuv420Frame {
-                    pts_seconds,
-                    frame: yuv,
-                });
+                shared.push_frame(timed_frame);
                 seek_edge.pushed_any = true;
             }
             Err(ffmpeg::Error::Eof) => return Ok(()),
@@ -914,6 +914,7 @@ mod tests {
     fn due_frame_selection_drops_only_undisplayed_old_frames() {
         let make = |pts_seconds| TimedYuv420Frame {
             pts_seconds,
+            measured_peak_nits: None,
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
@@ -942,6 +943,7 @@ mod tests {
     fn due_frame_selection_keeps_future_frame() {
         let make = |pts_seconds| TimedYuv420Frame {
             pts_seconds,
+            measured_peak_nits: None,
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
@@ -958,6 +960,7 @@ mod tests {
     fn p5_shot_001_evicted_current_frame_is_recovered_from_last_presented() {
         let make = |pts_seconds| TimedYuv420Frame {
             pts_seconds,
+            measured_peak_nits: None,
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
@@ -989,6 +992,7 @@ mod tests {
     fn p5_shot_002_end_of_stream_and_long_frame_interval_remain_visible() {
         let make = |pts_seconds| TimedYuv420Frame {
             pts_seconds,
+            measured_peak_nits: None,
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
@@ -1020,6 +1024,46 @@ mod tests {
                 .pts_seconds,
             10.0
         );
+    }
+
+    #[test]
+    fn measured_peak_stays_attached_to_each_frame() {
+        let make = |pts_seconds, measured_peak_nits| TimedYuv420Frame {
+            pts_seconds,
+            measured_peak_nits: Some(measured_peak_nits),
+            frame: Yuv420Frame {
+                width: 2,
+                height: 2,
+                y: vec![0; 4],
+                u: vec![128; 1],
+                v: vec![128; 1],
+            },
+        };
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+            },
+            VideoColorMetadata::default(),
+            1024,
+        );
+        shared.push_frame(make(0.0, 100.0));
+        shared.push_frame(make(0.1, 4000.0));
+
+        assert_eq!(
+            shared.frame_for_screenshot(0.0).unwrap().measured_peak_nits,
+            Some(100.0)
+        );
+        assert_eq!(
+            shared.frame_for_screenshot(0.1).unwrap().measured_peak_nits,
+            Some(4000.0)
+        );
+        assert_eq!(
+            shared.take_due_frame(0.1).unwrap().measured_peak_nits,
+            Some(4000.0)
+        );
+        assert_eq!(shared.measured_peak_nits(), Some(4000.0));
     }
 
     #[test]

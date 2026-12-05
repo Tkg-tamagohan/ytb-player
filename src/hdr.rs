@@ -210,25 +210,31 @@ pub fn select_hdr_surface(
     capabilities: &wgpu::SurfaceCapabilities,
     transfer: HdrTransfer,
 ) -> Option<HdrSurfaceSelection> {
-    let format = wgpu::TextureFormat::Rgba16Float;
-    let spaces = capabilities.color_spaces(format);
     let (preferred, output) = match transfer {
         HdrTransfer::Sdr => return None,
         HdrTransfer::Pq => (wgpu::SurfaceColorSpace::Bt2100Pq, HdrSurfaceOutput::Pq),
         HdrTransfer::Hlg => (wgpu::SurfaceColorSpace::Bt2100Hlg, HdrSurfaceOutput::Hlg),
     };
-    if spaces.contains(preferred.to_color_spaces()?) {
+    let preferred_spaces = preferred.to_color_spaces()?;
+    if let Some(entry) = capabilities
+        .format_capabilities
+        .iter()
+        .find(|entry| entry.color_spaces.contains(preferred_spaces))
+    {
         return Some(HdrSurfaceSelection {
-            format,
+            format: entry.format,
             color_space: preferred,
             output,
         });
     }
     let linear = wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
-    spaces
-        .contains(linear.to_color_spaces()?)
-        .then_some(HdrSurfaceSelection {
-            format,
+    let linear_spaces = linear.to_color_spaces()?;
+    capabilities
+        .format_capabilities
+        .iter()
+        .find(|entry| entry.color_spaces.contains(linear_spaces))
+        .map(|entry| HdrSurfaceSelection {
+            format: entry.format,
             color_space: linear,
             output: HdrSurfaceOutput::ExtendedSrgbLinear,
         })

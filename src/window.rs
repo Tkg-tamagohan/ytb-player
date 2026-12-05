@@ -890,7 +890,7 @@ impl PlayerWindowApp {
             metadata,
             tone_mapping,
             hdr_compute_peak,
-            measured_peak_nits: video.measured_peak_nits(),
+            measured_peak_nits: frame.measured_peak_nits,
             surface_output,
         };
         let (Some(renderer), Some(surface), Some(config)) = (

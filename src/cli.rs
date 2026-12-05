@@ -210,8 +210,6 @@ fn is_known_phase0_argument(arg: &str) -> bool {
         || arg.starts_with("--ontop=")
         || arg.starts_with("--border=")
         || arg.starts_with("--geometry=")
-        || arg.starts_with("--tone-mapping=")
-        || arg.starts_with("--hdr-compute-peak=")
 }
 
 #[cfg(test)]
