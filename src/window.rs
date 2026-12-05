@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -144,6 +144,7 @@ pub enum WindowPropertyValue {
 pub struct WindowPlaybackLink {
     state: Mutex<WindowPlaybackState>,
     window_control: Mutex<WindowControlState>,
+    window_control_revision: AtomicU64,
     window_id: Mutex<Option<u64>>,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
     shutdown: AtomicBool,
@@ -159,6 +160,7 @@ impl WindowPlaybackLink {
                 generation: 0,
             }),
             window_control: Mutex::new(WindowControlState::default()),
+            window_control_revision: AtomicU64::new(0),
             window_id: Mutex::new(None),
             window_notifications: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
@@ -274,6 +276,26 @@ impl WindowPlaybackLink {
 
     pub fn configure_window_control(&self, state: WindowControlState) {
         *self.window_control.lock().expect("window control poisoned") = state;
+        self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn window_control_revision(&self) -> u64 {
+        self.window_control_revision.load(Ordering::Acquire)
+    }
+
+    fn bump_window_control_revision(&self) {
+        self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn remove_pending_window_notification_locked(
+        &self,
+        property: &'static str,
+        _control: &mut WindowControlState,
+    ) {
+        self.window_notifications
+            .lock()
+            .expect("window notifications poisoned")
+            .retain(|(queued, _)| *queued != property);
     }
 
     pub fn window_control_state(&self) -> WindowControlState {
@@ -284,17 +306,17 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
-        self.window_control
-            .lock()
-            .expect("window control poisoned")
-            .fullscreen = fullscreen;
+        let mut control = self.window_control.lock().expect("window control poisoned");
+        control.fullscreen = fullscreen;
+        self.bump_window_control_revision();
+        self.remove_pending_window_notification_locked("fullscreen", &mut control);
     }
 
     pub fn set_maximized(&self, maximized: bool) {
-        self.window_control
-            .lock()
-            .expect("window control poisoned")
-            .maximized = maximized;
+        let mut control = self.window_control.lock().expect("window control poisoned");
+        control.maximized = maximized;
+        self.bump_window_control_revision();
+        self.remove_pending_window_notification_locked("window-maximized", &mut control);
     }
 
     pub fn set_ontop(&self, ontop: bool) {
@@ -302,6 +324,7 @@ impl WindowPlaybackLink {
             .lock()
             .expect("window control poisoned")
             .ontop = ontop;
+        self.bump_window_control_revision();
     }
 
     pub fn set_border(&self, border: bool) {
@@ -309,6 +332,7 @@ impl WindowPlaybackLink {
             .lock()
             .expect("window control poisoned")
             .border = border;
+        self.bump_window_control_revision();
     }
 
     pub fn set_geometry(&self, geometry: Option<String>) {
@@ -316,6 +340,7 @@ impl WindowPlaybackLink {
             .lock()
             .expect("window control poisoned")
             .geometry = geometry;
+        self.bump_window_control_revision();
     }
 
     pub fn set_window_id(&self, window_id: u64) {
@@ -326,11 +351,42 @@ impl WindowPlaybackLink {
         }
     }
 
-    pub fn queue_window_notification(&self, property: &'static str, value: WindowPropertyValue) {
-        self.window_notifications
+    /// OS 側で検出した fullscreen/maximized を、IPC 側の control revision が
+    /// 変わっていない場合だけ反映する。返り値は実際に反映できたかどうか。
+    pub fn sync_window_mode_if_revision(
+        &self,
+        fullscreen: bool,
+        maximized: bool,
+        expected_revision: u64,
+    ) -> bool {
+        let mut control = self.window_control.lock().expect("window control poisoned");
+        if self.window_control_revision() != expected_revision {
+            return false;
+        }
+        let mut notifications = self
+            .window_notifications
             .lock()
-            .expect("window notifications poisoned")
-            .push((property, value));
+            .expect("window notifications poisoned");
+        if control.fullscreen != fullscreen {
+            control.fullscreen = fullscreen;
+            notifications.retain(|(queued, _)| *queued != "fullscreen");
+            notifications.push(("fullscreen", WindowPropertyValue::Bool(fullscreen)));
+        }
+        if control.maximized != maximized {
+            control.maximized = maximized;
+            notifications.retain(|(queued, _)| *queued != "window-maximized");
+            notifications.push(("window-maximized", WindowPropertyValue::Bool(maximized)));
+        }
+        true
+    }
+
+    pub fn queue_window_notification(&self, property: &'static str, value: WindowPropertyValue) {
+        let mut notifications = self
+            .window_notifications
+            .lock()
+            .expect("window notifications poisoned");
+        notifications.retain(|(queued, _)| *queued != property);
+        notifications.push((property, value));
     }
 
     pub fn drain_window_notifications(&self) -> Vec<(&'static str, WindowPropertyValue)> {
@@ -577,6 +633,7 @@ impl PlayerWindowApp {
         let Some(window) = self.window.clone() else {
             return;
         };
+        let control_revision = self.link.window_control_revision();
         let desired = self.link.window_control_state();
         let previous = self.applied_window_state.clone().unwrap_or_default();
         let apply_fullscreen = |window: &Window| {
@@ -650,13 +707,18 @@ impl PlayerWindowApp {
             self.applied_geometry = Some(desired.geometry.clone());
         }
         self.applied_window_state = Some(desired.clone());
-        self.sync_actual_window_mode(&window, desired);
+        self.sync_actual_window_mode(&window, desired, control_revision);
     }
 
     /// IPC からの mode 変更が残っていないときだけ、OS/ユーザー操作による実状態を
     /// `WindowControlState` と observer 通知へ反映する。mode 変更直後は winit/OS の
     /// 反映遅延をユーザ操作と誤認しないよう、実状態が desired と一致するまで待つ。
-    fn sync_actual_window_mode(&mut self, window: &Window, desired: WindowControlState) {
+    fn sync_actual_window_mode(
+        &mut self,
+        window: &Window,
+        desired: WindowControlState,
+        control_revision: u64,
+    ) {
         let actual_fullscreen = window.fullscreen().is_some();
         let actual_maximized = window.is_maximized();
         if actual_fullscreen == desired.fullscreen && actual_maximized == desired.maximized {
@@ -670,19 +732,12 @@ impl PlayerWindowApp {
             return;
         }
         self.pending_mode_change = None;
-        if actual_fullscreen != desired.fullscreen {
-            self.link.set_fullscreen(actual_fullscreen);
-            self.link.queue_window_notification(
-                "fullscreen",
-                WindowPropertyValue::Bool(actual_fullscreen),
-            );
-        }
-        if actual_maximized != desired.maximized {
-            self.link.set_maximized(actual_maximized);
-            self.link.queue_window_notification(
-                "window-maximized",
-                WindowPropertyValue::Bool(actual_maximized),
-            );
+        if !self.link.sync_window_mode_if_revision(
+            actual_fullscreen,
+            actual_maximized,
+            control_revision,
+        ) {
+            return;
         }
         if let Some(applied) = self.applied_window_state.as_mut() {
             applied.fullscreen = actual_fullscreen;
@@ -910,6 +965,27 @@ mod tests {
             vec![("window-id", WindowPropertyValue::U64(42))]
         );
         assert!(link.drain_window_notifications().is_empty());
+    }
+
+    #[test]
+    fn p6_win_007_ipc_update_discards_pending_os_mode_notification() {
+        let link = WindowPlaybackLink::new();
+        let revision = link.window_control_revision();
+        assert!(link.sync_window_mode_if_revision(false, true, revision));
+        link.set_maximized(false);
+        assert!(
+            link.drain_window_notifications().is_empty(),
+            "IPC 更新時に古い OS 通知が残っていないこと"
+        );
+    }
+
+    #[test]
+    fn p6_win_008_stale_revision_does_not_overwrite_ipc_mode_update() {
+        let link = WindowPlaybackLink::new();
+        let stale_revision = link.window_control_revision();
+        link.set_maximized(true);
+        assert!(!link.sync_window_mode_if_revision(false, false, stale_revision));
+        assert!(link.window_control_state().maximized);
     }
 
     #[test]

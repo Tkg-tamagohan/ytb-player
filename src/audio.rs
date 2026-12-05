@@ -353,9 +353,7 @@ fn run_null_sink(
 
 /// cpal の既定出力デバイスを使うシンク。
 pub struct CpalAudioSink {
-    device: cpal::Device,
     spec: AudioSpec,
-    sample_format: OutputSampleFormat,
 }
 
 fn supported_output_sample_format(format: SampleFormat) -> Option<OutputSampleFormat> {
@@ -410,12 +408,8 @@ impl CpalAudioSink {
         let device = host.default_output_device().ok_or_else(|| {
             YtbError::InvalidInput("既定音声出力デバイスがありません".to_string())
         })?;
-        let (spec, sample_format) = output_config_for_device(&device)?;
-        Ok(Self {
-            device,
-            spec,
-            sample_format,
-        })
+        let (spec, _) = output_config_for_device(&device)?;
+        Ok(Self { spec })
     }
 }
 
@@ -429,13 +423,7 @@ impl AudioSink for CpalAudioSink {
         playback: Arc<PlaybackShared>,
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
-        start_cpal_output(
-            self.device.clone(),
-            self.spec,
-            self.sample_format,
-            playback,
-            on_eof,
-        )
+        self.start_on_device(playback, "auto", on_eof)
     }
 
     fn supports_output_device(&self, device_name: &str) -> bool {
@@ -449,7 +437,11 @@ impl AudioSink for CpalAudioSink {
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
         let device = if device_name == "auto" {
-            self.device.clone()
+            cpal::default_host()
+                .default_output_device()
+                .ok_or_else(|| {
+                    YtbError::InvalidInput("既定音声出力デバイスがありません".to_string())
+                })?
         } else {
             find_output_device(device_name)?
         };

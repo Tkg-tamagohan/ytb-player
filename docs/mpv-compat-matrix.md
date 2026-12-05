@@ -180,6 +180,8 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P6-WIN-004`: Windows 実ウィンドウで `window-id` が 0 以外の HWND として取得できる。
 - `P6-WIN-005`: `window-id` は初期化時に observer 通知へ載る。
 - `P6-WIN-006`: IPC 反映待ちでない間に OS / ユーザー操作で変わった最大化・全画面状態を `window-maximized` / `fullscreen` へ同期し、observer へ通知する。
+- `P6-WIN-007`: IPC による最大化・全画面更新は未配信の古い OS 状態通知を破棄する。
+- `P6-WIN-008`: OS 状態同期は IPC 更新前の古い窓制御 revision では状態を上書きしない。
 - `P6-AUD-001`: `audio-device` 実行時変更で出力ストリームだけを再構築し、`AudioClock` の再生位置が巻き戻らない。
 - `P6-AUD-002`: `--audio-device=help` の列挙が本体 UI の `'name' (description)` パーサで利用できる。
 - `P6-AUD-003`: Windows/WASAPI のデバイス名を mpv 互換の `wasapi/{guid}` 形で列挙し、同じ値で出力先を解釈できる。

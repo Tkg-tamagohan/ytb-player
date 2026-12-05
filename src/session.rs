@@ -1512,6 +1512,18 @@ impl PlayerSession {
         }
         let mut events = Vec::new();
         for (property, value) in notifications {
+            let state = self.window_link.window_control_state();
+            let current = match (property, value) {
+                ("fullscreen", WindowPropertyValue::Bool(value)) => value == state.fullscreen,
+                ("window-maximized", WindowPropertyValue::Bool(value)) => value == state.maximized,
+                ("window-id", WindowPropertyValue::U64(value)) => {
+                    self.window_link.window_id() == Some(value)
+                }
+                _ => true,
+            };
+            if !current {
+                continue;
+            }
             let value = match value {
                 WindowPropertyValue::Bool(value) => Value::Bool(value),
                 WindowPropertyValue::U64(value) => Value::from(value),
