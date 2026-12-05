@@ -519,7 +519,7 @@ struct PlaneResourceKey {
 struct PlaneResources {
     y_texture: wgpu::Texture,
     u_texture: wgpu::Texture,
-    v_texture: wgpu::Texture,
+    v_texture: Option<wgpu::Texture>,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     uploaded_frame_id: Option<u64>,
@@ -965,12 +965,16 @@ impl GpuYuvRenderer {
             .lock()
             .expect("plane resource cache poisoned");
         if !caches.contains_key(&key) {
+            // 同時に描画するフレーム仕様は原則 1 種類なので、過去解像度の GPU リソースを溜めない。
+            caches.clear();
             let y_texture =
                 create_plane_texture(&self.device, "y", frame.width, frame.height, y_format);
             let u_texture =
                 create_plane_texture(&self.device, "u", chroma_width, chroma_height, uv_format);
             let v_texture =
-                create_plane_texture(&self.device, "v", chroma_width, chroma_height, uv_format);
+                (frame.plane_layout == crate::model::Yuv420PlaneLayout::Planar3).then(|| {
+                    create_plane_texture(&self.device, "v", chroma_width, chroma_height, uv_format)
+                });
             let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("color-conversion-uniform"),
                 size: 48,
@@ -982,7 +986,10 @@ impl GpuYuvRenderer {
             let v_view = if frame.plane_layout == crate::model::Yuv420PlaneLayout::SemiPlanar2 {
                 u_texture.create_view(&wgpu::TextureViewDescriptor::default())
             } else {
-                v_texture.create_view(&wgpu::TextureViewDescriptor::default())
+                v_texture
+                    .as_ref()
+                    .expect("planar v texture")
+                    .create_view(&wgpu::TextureViewDescriptor::default())
             };
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("yuv420-bind-group"),
@@ -1070,7 +1077,7 @@ impl GpuYuvRenderer {
                     );
                     write_plane(
                         &self.queue,
-                        &resources.v_texture,
+                        resources.v_texture.as_ref().expect("planar v texture"),
                         &plane_bytes_for_upload(
                             &frame.v,
                             frame.bit_depth,
@@ -1251,7 +1258,7 @@ fn plane_bytes_for_upload<'a>(
 
 fn high_bit_plane_to8(plane: &[u8], bit_depth: u8, upper_aligned: bool) -> Vec<u8> {
     let bit_depth = bit_depth.clamp(9, 16);
-    let max_code = u32::from((1_u16 << bit_depth) - 1);
+    let max_code = (1_u32 << u32::from(bit_depth)) - 1;
     let shift = 16 - bit_depth;
     plane
         .as_chunks::<2>()
@@ -1727,5 +1734,11 @@ mod tests {
             1,
             "同一 frame_id の 2 回目描画ではテクスチャ転送をしないこと"
         );
+    }
+
+    #[test]
+    fn p9d_gpu_004_high_bit_fallback_supports_16bit_boundary() {
+        let input = 65535_u16.to_le_bytes();
+        assert_eq!(high_bit_plane_to8(&input, 16, false), vec![255]);
     }
 }

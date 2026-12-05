@@ -644,6 +644,15 @@ impl VideoPlaybackShared {
             .expect("video color metadata poisoned")
     }
 
+    pub fn ensure_measured_peak_nits(&self, frame: &TimedYuv420Frame) -> Option<f64> {
+        if self.hdr_compute_peak() {
+            let metadata = self.color_metadata();
+            return frame
+                .measured_peak_nits_or_compute(|| measure_peak_nits(&frame.frame, &metadata));
+        }
+        frame.measured_peak_nits()
+    }
+
     pub fn measured_peak_nits(&self) -> Option<f64> {
         if let Some(frame) = self
             .step_frame
@@ -651,7 +660,7 @@ impl VideoPlaybackShared {
             .expect("step frame poisoned")
             .as_ref()
         {
-            return frame.measured_peak_nits();
+            return self.ensure_measured_peak_nits(frame);
         }
         if let Some(frame) = self
             .last_presented
@@ -659,7 +668,7 @@ impl VideoPlaybackShared {
             .expect("last presented poisoned")
             .as_ref()
         {
-            return frame.measured_peak_nits();
+            return self.ensure_measured_peak_nits(frame);
         }
         None
     }
@@ -1838,5 +1847,29 @@ mod tests {
             seek_timestamp_seconds(0.0, ffmpeg::Rational(1, 1000), ffmpeg::ffi::AV_NOPTS_VALUE),
             0
         );
+    }
+
+    #[test]
+    fn p9d_hdr_001_enabling_compute_peak_measures_currently_presented_frame() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata {
+                color_space: YuvColorSpace::Bt2020,
+                transfer: HdrTransfer::Pq,
+                ..VideoColorMetadata::default()
+            },
+            1024,
+        );
+        shared.push_frame(test_timed_frame(0.0));
+        assert!(shared.take_due_frame(0.0).is_some());
+        assert_eq!(shared.measured_peak_nits(), None);
+        shared.set_hdr_compute_peak(true);
+        assert!(shared.measured_peak_nits().is_some());
     }
 }

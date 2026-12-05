@@ -236,17 +236,24 @@ impl WindowPlaybackLink {
         self.notify_wake();
     }
 
+    fn notify_session(&self) {
+        if let Some(callback) = self
+            .session_notify
+            .lock()
+            .expect("window session notify poisoned")
+            .clone()
+        {
+            callback();
+        }
+    }
+
     fn notify_wake(&self) {
-        for callback in [
-            self.wake_notify
-                .lock()
-                .expect("window wake notify poisoned")
-                .clone(),
-            self.session_notify
-                .lock()
-                .expect("window session notify poisoned")
-                .clone(),
-        ]
+        self.notify_session();
+        for callback in [self
+            .wake_notify
+            .lock()
+            .expect("window wake notify poisoned")
+            .clone()]
         .into_iter()
         .flatten()
         {
@@ -406,6 +413,15 @@ impl WindowPlaybackLink {
             .unwrap_or(0.0)
     }
 
+    pub fn playback_speed(&self) -> f64 {
+        self.state
+            .lock()
+            .expect("window playback state poisoned")
+            .fallback_clock
+            .map(|(_, _, _, _, speed)| speed)
+            .unwrap_or(1.0)
+    }
+
     pub fn playback(
         &self,
     ) -> (
@@ -518,19 +534,29 @@ impl WindowPlaybackLink {
         if self.window_control_revision() != expected_revision {
             return false;
         }
-        let mut notifications = self
-            .window_notifications
-            .lock()
-            .expect("window notifications poisoned");
-        if control.fullscreen != fullscreen {
-            control.fullscreen = fullscreen;
-            notifications.retain(|(queued, _)| *queued != "fullscreen");
-            notifications.push(("fullscreen", WindowPropertyValue::Bool(fullscreen)));
-        }
-        if control.maximized != maximized {
-            control.maximized = maximized;
-            notifications.retain(|(queued, _)| *queued != "window-maximized");
-            notifications.push(("window-maximized", WindowPropertyValue::Bool(maximized)));
+        let changed = {
+            let mut notifications = self
+                .window_notifications
+                .lock()
+                .expect("window notifications poisoned");
+            let mut changed = false;
+            if control.fullscreen != fullscreen {
+                control.fullscreen = fullscreen;
+                notifications.retain(|(queued, _)| *queued != "fullscreen");
+                notifications.push(("fullscreen", WindowPropertyValue::Bool(fullscreen)));
+                changed = true;
+            }
+            if control.maximized != maximized {
+                control.maximized = maximized;
+                notifications.retain(|(queued, _)| *queued != "window-maximized");
+                notifications.push(("window-maximized", WindowPropertyValue::Bool(maximized)));
+                changed = true;
+            }
+            changed
+        };
+        drop(control);
+        if changed {
+            self.notify_session();
         }
         true
     }
@@ -542,6 +568,8 @@ impl WindowPlaybackLink {
             .expect("window notifications poisoned");
         notifications.retain(|(queued, _)| *queued != property);
         notifications.push((property, value));
+        drop(notifications);
+        self.notify_session();
     }
 
     pub fn drain_window_notifications(&self) -> Vec<(&'static str, WindowPropertyValue)> {
@@ -1052,7 +1080,7 @@ impl PlayerWindowApp {
             metadata,
             tone_mapping,
             hdr_compute_peak,
-            measured_peak_nits: frame.measured_peak_nits(),
+            measured_peak_nits: video.ensure_measured_peak_nits(&frame),
             surface_output,
             sdr_output_is_srgb: self
                 .surface_config
@@ -1195,11 +1223,21 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         let speed = audio
             .as_ref()
             .map(|playback| playback.control().speed)
-            .unwrap_or(1.0);
+            .unwrap_or_else(|| self.link.playback_speed());
         let master_seconds = audio
             .as_ref()
             .map(|playback| playback.position_seconds())
             .unwrap_or_else(|| self.link.fallback_seconds());
+        let hidden = self.window.as_ref().is_some_and(|window| {
+            window.is_minimized() == Some(true)
+                || window.inner_size().width == 0
+                || window.inner_size().height == 0
+        });
+        if hidden && playing {
+            if let Some(video) = video.as_ref() {
+                let _ = video.take_due_frame(master_seconds);
+            }
+        }
         let step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
         let next_pts = video.and_then(|video| video.front_pts_seconds());
         match window_wake_schedule(
@@ -1212,11 +1250,13 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         ) {
             WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
             WindowWakeSchedule::WakeAt(deadline) => {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
                 if deadline <= Instant::now() {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                } else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
                 }
             }
         }
@@ -1394,5 +1434,28 @@ mod tests {
             window_wake_schedule(now, true, false, Some(0.2), 0.0, 2.0),
             WindowWakeSchedule::WakeAt(now + Duration::from_millis(100))
         );
+    }
+
+    #[test]
+    fn p9d_window_003_window_notification_wakes_session_notifier() {
+        let link = WindowPlaybackLink::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counting = Arc::clone(&calls);
+        link.set_session_notify(Some(Arc::new(move || {
+            counting.fetch_add(1, Ordering::SeqCst);
+        })));
+        link.queue_window_notification("window-id", WindowPropertyValue::U64(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let revision = link.window_control_revision();
+        assert!(link.sync_window_mode_if_revision(true, false, revision));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn p9d_window_004_fallback_clock_speed_is_used_for_frame_deadline() {
+        let link = Arc::new(WindowPlaybackLink::new());
+        link.set_playback(None, None, 0.0, 1.0, 1);
+        link.set_speed(2.0);
+        assert_eq!(link.playback_speed(), 2.0);
     }
 }
