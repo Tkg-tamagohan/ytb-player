@@ -63,6 +63,7 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
             options.audio_device.clone(),
             options.ytdl_options.clone(),
         );
+        session.configure_hdr_options(options.tone_mapping, options.hdr_compute_peak);
         session
             .window_link()
             .configure_window_control(ytb_player::window::WindowControlState {
@@ -93,6 +94,7 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
         options.audio_device.clone(),
         options.ytdl_options.clone(),
     );
+    session.configure_hdr_options(options.tone_mapping, options.hdr_compute_peak);
     session
         .window_link()
         .configure_window_control(ytb_player::window::WindowControlState {

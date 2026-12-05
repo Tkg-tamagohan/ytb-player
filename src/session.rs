@@ -12,6 +12,7 @@ use crate::decode::{decode_audio_file, StreamingAudioDecodeHandle};
 use crate::demux::probe_stream_types;
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::{probe_video_file, VideoPlaybackHandle};
+use crate::hdr::{HdrTransfer, ToneMapping, YuvColorSpace};
 use crate::model::{AudioTrack, PlaybackControl, StreamManifest};
 use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
@@ -43,6 +44,8 @@ const OBSERVABLE_PROPERTIES: &[&str] = &[
     "geometry",
     "ontop",
     "border",
+    "tone-mapping",
+    "hdr-compute-peak",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +106,24 @@ struct SessionCore {
     ab_loop_b: Option<f64>,
     subtitles: Vec<SubtitleTrack>,
     sid: SidSelection,
+    tone_mapping: ToneMapping,
+    hdr_compute_peak: bool,
+}
+
+fn color_matrix_name(color_space: YuvColorSpace) -> &'static str {
+    match color_space {
+        YuvColorSpace::Bt601 => "bt601",
+        YuvColorSpace::Bt709 => "bt709",
+        YuvColorSpace::Bt2020 => "bt2020nc",
+    }
+}
+
+fn transfer_name(transfer: HdrTransfer) -> &'static str {
+    match transfer {
+        HdrTransfer::Sdr => "bt709",
+        HdrTransfer::Pq => "pq",
+        HdrTransfer::Hlg => "hlg",
+    }
 }
 
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
@@ -180,6 +201,8 @@ impl PlayerSession {
                 ab_loop_b: None,
                 subtitles: Vec::new(),
                 sid: SidSelection::Auto,
+                tone_mapping: ToneMapping::Clip,
+                hdr_compute_peak: false,
             }),
             event_tx,
             shutdown_tx,
@@ -198,6 +221,17 @@ impl PlayerSession {
 
     pub fn window_link(&self) -> Arc<WindowPlaybackLink> {
         Arc::clone(&self.window_link)
+    }
+
+    /// 起動引数で与えられた HDR 変換設定を IPC 状態と窓描画へ反映する。
+    pub fn configure_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            core.tone_mapping = tone_mapping;
+            core.hdr_compute_peak = hdr_compute_peak;
+        }
+        self.window_link
+            .set_hdr_options(tone_mapping, hdr_compute_peak);
     }
 
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
@@ -999,8 +1033,11 @@ impl PlayerSession {
             )),
             "ontop" => Some(Value::Bool(self.window_link.window_control_state().ontop)),
             "border" => Some(Value::Bool(self.window_link.window_control_state().border)),
+            "tone-mapping" => Some(Value::String(core.tone_mapping.as_mpv_name().to_string())),
+            "hdr-compute-peak" => Some(Value::Bool(core.hdr_compute_peak)),
             "video-params" => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
+                let metadata = video.shared().color_metadata();
                 serde_json::json!({
                     "w": params.width,
                     "h": params.height,
@@ -1009,6 +1046,13 @@ impl PlayerSession {
                     "aspect": params.width as f64 / params.height.max(1) as f64,
                     "fps": params.fps,
                     "pixelformat": "yuv420p",
+                    "colormatrix": color_matrix_name(metadata.color_space),
+                    "colorprimaries": if metadata.bt2020_primaries { "bt2020" } else { "unknown" },
+                    "colortrc": transfer_name(metadata.transfer),
+                    "max-cll": metadata.max_cll,
+                    "max-fall": metadata.max_fall,
+                    "mastering-max-luminance": metadata.mastering_max_luminance,
+                    "measured-peak-nits": video.shared().measured_peak_nits(),
                 })
             }),
             _ => None,
@@ -1213,6 +1257,27 @@ impl PlayerSession {
                     self.window_link
                         .set_geometry((!geometry.is_empty()).then(|| geometry.to_string()));
                 }),
+            "tone-mapping" => value
+                .as_str()
+                .and_then(ToneMapping::parse)
+                .map(|tone_mapping| {
+                    let hdr_compute_peak = {
+                        let mut core = self.core.lock().expect("session core poisoned");
+                        core.tone_mapping = tone_mapping;
+                        core.hdr_compute_peak
+                    };
+                    self.window_link
+                        .set_hdr_options(tone_mapping, hdr_compute_peak);
+                }),
+            "hdr-compute-peak" => value.as_bool().map(|hdr_compute_peak| {
+                let tone_mapping = {
+                    let mut core = self.core.lock().expect("session core poisoned");
+                    core.hdr_compute_peak = hdr_compute_peak;
+                    core.tone_mapping
+                };
+                self.window_link
+                    .set_hdr_options(tone_mapping, hdr_compute_peak);
+            }),
             _ => None,
         };
         if valid.is_none() {
@@ -1306,7 +1371,19 @@ impl PlayerSession {
                         "screenshot 対象の decode 済みフレームがありません".to_string(),
                     )
                 })?;
-            let mut rgba = crate::render::render_yuv420_offscreen(&frame.frame)?;
+            let (tone_mapping, hdr_compute_peak) = {
+                let core = self.core.lock().expect("session core poisoned");
+                (core.tone_mapping, core.hdr_compute_peak)
+            };
+            let options = crate::render::RenderColorOptions {
+                metadata: video.shared().color_metadata(),
+                tone_mapping,
+                hdr_compute_peak,
+                measured_peak_nits: frame.measured_peak_nits,
+                surface_output: None,
+            };
+            let mut rgba = crate::render::GpuYuvRenderer::new_headless()?
+                .render_offscreen_with_options(&frame.frame, &options)?;
             if !lines.is_empty() {
                 SubtitleRenderer::system_default()?.render(&mut rgba, &lines)?;
             }
@@ -2128,6 +2205,25 @@ mod tests {
             },
         );
         assert_eq!(outcome.response.error, "property unavailable");
+    }
+
+    #[test]
+    fn p7_hdr_006_tone_mapping_properties_roundtrip() {
+        let session = session();
+        let outcome = session.set_property("tone-mapping", Value::from("hable"), None);
+        assert_eq!(outcome.response.error, "success");
+        assert_eq!(
+            session.property_value("tone-mapping"),
+            Some(Value::from("hable"))
+        );
+        let outcome = session.set_property("hdr-compute-peak", Value::Bool(true), None);
+        assert_eq!(outcome.response.error, "success");
+        assert_eq!(
+            session.property_value("hdr-compute-peak"),
+            Some(Value::Bool(true))
+        );
+        let outcome = session.set_property("tone-mapping", Value::from("mobius"), None);
+        assert_eq!(outcome.response.error, "invalid parameter");
     }
 
     #[test]

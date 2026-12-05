@@ -13,8 +13,9 @@ use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 use crate::audio::PlaybackShared;
 use crate::error::YtbError;
 use crate::ffmpeg::VideoPlaybackShared;
+use crate::hdr::{select_hdr_surface, HdrSurfaceOutput, ToneMapping};
 use crate::model::TimedYuv420Frame;
-use crate::render::{GpuYuvRenderer, SurfaceDrawResult};
+use crate::render::{GpuYuvRenderer, RenderColorOptions, SurfaceDrawResult};
 
 struct WindowPlaybackState {
     video: Option<Arc<VideoPlaybackShared>>,
@@ -148,6 +149,8 @@ pub struct WindowPlaybackLink {
     window_id: Mutex<Option<u64>>,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
     shutdown: AtomicBool,
+    tone_mapping: Mutex<ToneMapping>,
+    hdr_compute_peak: AtomicBool,
 }
 
 impl WindowPlaybackLink {
@@ -164,7 +167,22 @@ impl WindowPlaybackLink {
             window_id: Mutex::new(None),
             window_notifications: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
+            tone_mapping: Mutex::new(ToneMapping::Clip),
+            hdr_compute_peak: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
+        *self.tone_mapping.lock().expect("tone mapping poisoned") = tone_mapping;
+        self.hdr_compute_peak
+            .store(hdr_compute_peak, Ordering::Release);
+    }
+
+    pub fn hdr_options(&self) -> (ToneMapping, bool) {
+        (
+            *self.tone_mapping.lock().expect("tone mapping poisoned"),
+            self.hdr_compute_peak.load(Ordering::Acquire),
+        )
     }
 
     pub fn set_playback(
@@ -501,6 +519,8 @@ struct PlayerWindowApp {
     instance: Option<wgpu::Instance>,
     surface: Option<wgpu::Surface<'static>>,
     surface_config: Option<wgpu::SurfaceConfiguration>,
+    surface_capabilities: Option<wgpu::SurfaceCapabilities>,
+    sdr_surface_format: Option<wgpu::TextureFormat>,
     renderer: Option<GpuYuvRenderer>,
     current_frame: Option<TimedYuv420Frame>,
     current_generation: Option<u64>,
@@ -523,6 +543,8 @@ impl PlayerWindowApp {
             instance: None,
             surface: None,
             surface_config: None,
+            surface_capabilities: None,
+            sdr_surface_format: None,
             renderer: None,
             current_frame: None,
             current_generation: None,
@@ -592,6 +614,8 @@ impl PlayerWindowApp {
         self.instance = Some(instance);
         self.surface = Some(surface);
         self.surface_config = Some(config);
+        self.surface_capabilities = Some(capabilities);
+        self.sdr_surface_format = Some(format);
         self.renderer = Some(renderer);
         self.apply_window_state(event_loop);
         if self.screen_index.is_some() {
@@ -780,6 +804,43 @@ impl PlayerWindowApp {
         self.handle_clear_result(result);
     }
 
+    fn configure_color_output(
+        &mut self,
+        metadata: crate::hdr::VideoColorMetadata,
+    ) -> Option<HdrSurfaceOutput> {
+        let selection = metadata
+            .is_hdr()
+            .then(|| {
+                self.surface_capabilities
+                    .as_ref()
+                    .and_then(|capabilities| select_hdr_surface(capabilities, metadata.transfer))
+            })
+            .flatten();
+        let (Some(surface), Some(renderer), Some(config)) = (
+            self.surface.as_ref(),
+            self.renderer.as_ref(),
+            self.surface_config.as_mut(),
+        ) else {
+            return None;
+        };
+        if let Some(selection) = selection {
+            if config.format != selection.format || config.color_space != selection.color_space {
+                config.format = selection.format;
+                config.color_space = selection.color_space;
+                surface.configure(renderer.device(), config);
+            }
+            return Some(selection.output);
+        }
+        if let Some(sdr_format) = self.sdr_surface_format {
+            if config.format != sdr_format || config.color_space != wgpu::SurfaceColorSpace::Auto {
+                config.format = sdr_format;
+                config.color_space = wgpu::SurfaceColorSpace::Auto;
+                surface.configure(renderer.device(), config);
+            }
+        }
+        None
+    }
+
     fn redraw(&mut self) {
         if self.link.is_shutdown()
             || self.renderer.is_none()
@@ -816,11 +877,21 @@ impl PlayerWindowApp {
         if let Some(frame) = video.take_due_frame(master_seconds) {
             self.current_frame = Some(frame);
         }
-        let Some(frame) = self.current_frame.as_ref() else {
+        let Some(frame) = self.current_frame.clone() else {
             if !self.surface_cleared {
                 self.clear_surface_once();
             }
             return;
+        };
+        let metadata = video.color_metadata();
+        let surface_output = self.configure_color_output(metadata);
+        let (tone_mapping, hdr_compute_peak) = self.link.hdr_options();
+        let options = RenderColorOptions {
+            metadata,
+            tone_mapping,
+            hdr_compute_peak,
+            measured_peak_nits: frame.measured_peak_nits,
+            surface_output,
         };
         let (Some(renderer), Some(surface), Some(config)) = (
             self.renderer.as_ref(),
@@ -829,7 +900,7 @@ impl PlayerWindowApp {
         ) else {
             return;
         };
-        match renderer.render_to_surface(&frame.frame, surface, config) {
+        match renderer.render_to_surface_with_options(&frame.frame, surface, config, &options) {
             SurfaceDrawResult::Presented => self.surface_cleared = false,
             SurfaceDrawResult::Skipped => {}
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => self.reconfigure_surface(),

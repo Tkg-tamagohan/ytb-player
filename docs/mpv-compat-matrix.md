@@ -24,7 +24,7 @@
 | P0-ARG-015 | `--screen` `--ontop` `--border` `--geometry` | ウィンドウ状態へ反映する。 | 受理のみ |
 | P0-ARG-016 | `--audio-device=help` | 音声デバイス一覧を返す。 | Phase 1 で実装 |
 | P0-ARG-017 | `--script=<wheel.lua>` | Lua 実装は持たないが、ホイール操作をネイティブ実装へ移すため受理して無視する。 | 警告対象 |
-| P0-ARG-018 | HDR 関連引数 | HDR Phase まで警告して受理する。 | 警告対象 |
+| P0-ARG-018 | HDR 関連引数 | Phase 7 では `--tone-mapping=<clip|hable|bt.2390>` と `--hdr-compute-peak=<yes|no>` を色変換状態へ反映する。 | Phase 7 で実装 |
 | P0-ARG-019 | 不明な追加引数 | 起動失敗にせず警告する。実験的な暫定措置として統合前に開示する。 | 警告対象 |
 
 ## コマンド
@@ -61,6 +61,7 @@
 | P0-PROP-011 | `fullscreen` `window-maximized` `window-id` | ウィンドウ状態と HWND を返す。 |
 | P0-PROP-012 | `ytdl-format` `ab-loop-a` `ab-loop-b` | format expression とループ範囲を返す。`ytdl-format` は Phase 3 で実装し、ループ範囲は後続 Phase とする。 |
 | P0-PROP-013 | `geometry` `ontop` `border` | ウィンドウ配置と装飾状態を返す。 |
+| P0-PROP-014 | `tone-mapping` `hdr-compute-peak` | HDR→SDR トーンマッピング方式とピーク輝度実測の有効状態を返し、実行時更新できる。`video-params` には色行列、原色、伝達関数、輝度メタデータ、実測ピークを併せて返す。 |
 
 ## IPC 応答と EOF
 
@@ -191,3 +192,15 @@ Windows では yt-browser がパイプ存在確認のため一度接続してす
 - `P6-AUD-007`: 読み込み開始時に設定済み出力デバイスを開けないときは `auto` へ退避し、再生を成立させる。
 - `P6-AUD-008`: 実行時切替と元デバイス復帰の双方に失敗したときは `auto` へ退避し、`audio-device` と observer 通知を実状態へ合わせる。
 - `P6-AUD-009`: 非 WASAPI デバイスは `<host>/<device-id>` を正規化名とし、引用符と改行を本体 UI の行形式へ使える形へ正規化する。
+
+## Phase 7 の検証 ID
+
+- `P7-HDR-001`: BT.2020 / PQ のメタデータを probe 段階で解釈できる。
+- `P7-HDR-002`: BT.2020 / HLG のメタデータを probe 段階で解釈できる。
+- `P7-HDR-003`: 同じ HDR 入力について `clip`、`hable`、`bt.2390` のオフスクリーン PNG が方式ごとに異なり、同一方式の再描画では PNG とピクセル列が一致する。
+- `P7-HDR-004`: BT.2100 PQ/HLG の HDR surface を format ごとの capabilities から選択し、利用できない環境では Extended sRGB Linear または SDR 変換へ退避する。
+- `P7-HDR-005`: HDR 実機での発色・輝度の見た目は自動化できないため未検証とする。
+- `P7-HDR-006`: `tone-mapping` と `hdr-compute-peak` を実行時プロパティとして更新でき、未対応方式は `invalid parameter` とする。
+- `P7-HDR-007`: Extended sRGB Linear 出力は source peak 正規化を介さず絶対輝度から scRGB 線形値へ変換し、暗部を白飛びさせず高輝度を乗算後にクランプする。
+- `P7-HDR-008`: `hdr-compute-peak=no` では静的輝度メタデータまたは 1000nit 既定を使い、実測ピークを使わない。
+- `P7-HDR-009`: 実測ピーク輝度は表示フレームごとに保持され、先読みフレームやシーク前フレームの値で現在フレームをトーンマッピングしない。

@@ -1,0 +1,271 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ytb_player::ffmpeg::{decode_first_yuv420_frame, probe_video_file, VideoPlaybackHandle};
+use ytb_player::hdr::{
+    measure_peak_nits, select_hdr_surface, HdrSurfaceOutput, HdrTransfer, ToneMapping,
+    YuvColorSpace,
+};
+use ytb_player::render::{write_png, GpuYuvRenderer, RenderColorOptions};
+
+fn ffmpeg_executable() -> PathBuf {
+    let root = std::env::var("FFMPEG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(".ffmpeg-cache")
+                .join(if cfg!(windows) { "windows" } else { "linux" })
+                .join("ffmpeg")
+        });
+    let exe = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    root.join("bin").join(exe)
+}
+
+fn generate_hdr_input(path: &Path, transfer: &str) {
+    let filter = format!(
+        "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
+    );
+    let output = Command::new(ffmpeg_executable())
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "gradients=size=64x48:rate=10:duration=0.5:c0=black:c1=white:nb_colors=2:speed=0:x0=0:y0=0:x1=63:y1=0",
+            "-vf",
+            &filter,
+            "-c:v",
+            "libaom-av1",
+            "-cpu-used",
+            "8",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn generate_hdr_brightness_steps(path: &Path) {
+    let output = Command::new(ffmpeg_executable())
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x202020:s=64x48:r=10:d=0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=64x48:r=10:d=0.2",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+            "-c:v",
+            "libaom-av1",
+            "-cpu-used",
+            "8",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("{message}");
+}
+
+#[test]
+fn p7_hdr_001_probe_interprets_bt2020_pq_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("pq.mkv");
+    generate_hdr_input(&input, "smpte2084");
+    let probe = probe_video_file(&input).unwrap();
+    assert_eq!(probe.color_metadata.color_space, YuvColorSpace::Bt2020);
+    assert!(probe.color_metadata.bt2020_primaries);
+    assert_eq!(probe.color_metadata.transfer, HdrTransfer::Pq);
+
+    let playback = VideoPlaybackHandle::start(&input, 0.0).unwrap();
+    let shared = playback.shared();
+    wait_until(
+        || shared.queue_len() > 0 || shared.error().is_some(),
+        "HDR 入力の最初のフレームを decode スレッドで得られること",
+    );
+    assert_eq!(shared.error(), None);
+    assert_eq!(shared.color_metadata().transfer, HdrTransfer::Pq);
+    let first_frame = shared
+        .take_due_frame(0.0)
+        .expect("最初の表示フレームを取得できること");
+    assert!(first_frame
+        .measured_peak_nits
+        .is_some_and(|peak| peak > 0.0));
+    assert_eq!(shared.measured_peak_nits(), first_frame.measured_peak_nits);
+}
+
+#[test]
+fn p7_hdr_002_probe_interprets_bt2020_hlg_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("hlg.mkv");
+    generate_hdr_input(&input, "arib-std-b67");
+    let probe = probe_video_file(&input).unwrap();
+    assert_eq!(probe.color_metadata.color_space, YuvColorSpace::Bt2020);
+    assert!(probe.color_metadata.bt2020_primaries);
+    assert_eq!(probe.color_metadata.transfer, HdrTransfer::Hlg);
+}
+
+#[test]
+fn p7_hdr_003_tone_mapped_pngs_are_reproducible_and_distinct() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("pq.mkv");
+    generate_hdr_input(&input, "smpte2084");
+    let probe = probe_video_file(&input).unwrap();
+    let frame = decode_first_yuv420_frame(&input).unwrap();
+    let measured_peak = measure_peak_nits(&frame, &probe.color_metadata);
+    assert!(measured_peak.is_some_and(|peak| peak > 0.0));
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let tone_mappings = [ToneMapping::Clip, ToneMapping::Hable, ToneMapping::Bt2390];
+    let mut pngs = Vec::new();
+    let mut pixels = Vec::new();
+    for tone_mapping in tone_mappings {
+        let options = RenderColorOptions {
+            metadata: probe.color_metadata,
+            tone_mapping,
+            hdr_compute_peak: true,
+            measured_peak_nits: measured_peak,
+            surface_output: None,
+        };
+        let first = renderer
+            .render_offscreen_with_options(&frame, &options)
+            .unwrap();
+        let second = renderer
+            .render_offscreen_with_options(&frame, &options)
+            .unwrap();
+        assert_eq!(first.pixels, second.pixels, "{tone_mapping:?} の再現性");
+        let first_path = temp.path().join(format!("{tone_mapping:?}-1.png"));
+        let second_path = temp.path().join(format!("{tone_mapping:?}-2.png"));
+        write_png(&first, &first_path).unwrap();
+        write_png(&second, &second_path).unwrap();
+        let first_png = std::fs::read(&first_path).unwrap();
+        let second_png = std::fs::read(&second_path).unwrap();
+        assert_eq!(first_png, second_png, "{tone_mapping:?} の PNG 再現性");
+        pngs.push(first_png);
+        pixels.push(first.pixels);
+    }
+    assert_ne!(pngs[0], pngs[1], "clip と hable の PNG は異なること");
+    assert_ne!(pngs[0], pngs[2], "clip と bt.2390 の PNG は異なること");
+    assert_ne!(pngs[1], pngs[2], "hable と bt.2390 の PNG は異なること");
+    assert_ne!(pixels[0], pixels[1]);
+    assert_ne!(pixels[0], pixels[2]);
+    assert_ne!(pixels[1], pixels[2]);
+}
+
+fn surface_capabilities(
+    entries: &[(wgpu::TextureFormat, wgpu::SurfaceColorSpaces)],
+) -> wgpu::SurfaceCapabilities {
+    wgpu::SurfaceCapabilities {
+        formats: entries.iter().map(|entry| entry.0).collect(),
+        format_capabilities: entries
+            .iter()
+            .map(|entry| wgpu::SurfaceFormatCapabilities {
+                format: entry.0,
+                color_spaces: entry.1,
+            })
+            .collect(),
+        present_modes: vec![wgpu::PresentMode::Fifo],
+        alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+        usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+    }
+}
+
+#[test]
+fn p7_hdr_004_hdr_surface_selection_falls_back_to_sdr_conversion() {
+    let sdr_only = surface_capabilities(&[(
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::SurfaceColorSpaces::SRGB,
+    )]);
+    assert_eq!(select_hdr_surface(&sdr_only, HdrTransfer::Pq), None);
+
+    let pq_capable = surface_capabilities(&[
+        (
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::BT2100_PQ,
+        ),
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+        ),
+    ]);
+    let selection = select_hdr_surface(&pq_capable, HdrTransfer::Pq).unwrap();
+    assert_eq!(selection.output, HdrSurfaceOutput::Pq);
+    assert_eq!(selection.format, wgpu::TextureFormat::Rgb10a2Unorm);
+    assert_eq!(selection.color_space, wgpu::SurfaceColorSpace::Bt2100Pq);
+
+    let hlg_capable = surface_capabilities(&[
+        (
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::BT2100_HLG,
+        ),
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+        ),
+    ]);
+    let selection = select_hdr_surface(&hlg_capable, HdrTransfer::Hlg).unwrap();
+    assert_eq!(selection.output, HdrSurfaceOutput::Hlg);
+    assert_eq!(selection.format, wgpu::TextureFormat::Rgb10a2Unorm);
+    assert_eq!(selection.color_space, wgpu::SurfaceColorSpace::Bt2100Hlg);
+
+    let linear_only = surface_capabilities(&[(
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+    )]);
+    let selection = select_hdr_surface(&linear_only, HdrTransfer::Pq).unwrap();
+    assert_eq!(selection.output, HdrSurfaceOutput::ExtendedSrgbLinear);
+    assert_eq!(selection.format, wgpu::TextureFormat::Rgba16Float);
+}
+
+#[test]
+fn p7_hdr_009_measured_peak_is_attached_to_each_decoded_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("pq-steps.mkv");
+    generate_hdr_brightness_steps(&input);
+    let playback = VideoPlaybackHandle::start(&input, 0.0).unwrap();
+    let shared = playback.shared();
+    wait_until(
+        || shared.is_eof() || shared.error().is_some(),
+        "明暗が変化する HDR 入力を EOF まで decode できること",
+    );
+    assert_eq!(shared.error(), None);
+
+    let dark = shared
+        .frame_for_screenshot(0.0)
+        .expect("暗い先頭フレームを取得できること");
+    let bright = shared
+        .frame_for_screenshot(0.2)
+        .expect("明るい後続フレームを取得できること");
+    let dark_peak = dark.measured_peak_nits.expect("暗いフレームの実測ピーク");
+    let bright_peak = bright
+        .measured_peak_nits
+        .expect("明るいフレームの実測ピーク");
+    assert!(
+        bright_peak > dark_peak * 10.0,
+        "フレームごとのピークが区別できること: dark={dark_peak}, bright={bright_peak}"
+    );
+}

@@ -511,6 +511,7 @@ impl FrameCache {
 pub struct TimedYuv420Frame {
     pub pts_seconds: f64,
     pub frame: Yuv420Frame,
+    pub measured_peak_nits: Option<f64>,
 }
 
 /// 映像ストリームの表示に必要な基本情報。
@@ -595,6 +596,7 @@ mod frame_cache_tests {
         let y_size = (width * height) as usize;
         let chroma = y_size / 4;
         TimedYuv420Frame {
+            measured_peak_nits: None,
             frame: Yuv420Frame {
                 width,
                 height,
@@ -677,6 +679,7 @@ mod frame_cache_tests {
         let mut cache = FrameCache::new(1024 * 1024);
         let frame = TimedYuv420Frame {
             pts_seconds: 0.5,
+            measured_peak_nits: None,
             frame: Yuv420Frame {
                 width: 2,
                 height: 2,
