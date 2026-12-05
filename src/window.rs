@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -5,8 +6,9 @@ use std::time::{Duration, Instant};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, ModifiersState};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 
@@ -134,6 +136,16 @@ fn parse_signed_pair(value: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// 窓入力から上位層へ受け渡す再生操作イベント。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowInputEvent {
+    AdjustVolumeTicks(f64),
+    SilentFrameStep,
+    SilentFrameBackStep,
+}
+
+type WindowInputNotify = Arc<dyn Fn() + Send + Sync>;
+
 /// イベントループ側で検出した窓プロパティ変更。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowPropertyValue {
@@ -151,6 +163,8 @@ pub struct WindowPlaybackLink {
     shutdown: AtomicBool,
     tone_mapping: Mutex<ToneMapping>,
     hdr_compute_peak: AtomicBool,
+    input_events: Mutex<VecDeque<WindowInputEvent>>,
+    input_notify: Mutex<Option<WindowInputNotify>>,
 }
 
 impl WindowPlaybackLink {
@@ -169,6 +183,8 @@ impl WindowPlaybackLink {
             shutdown: AtomicBool::new(false),
             tone_mapping: Mutex::new(ToneMapping::Clip),
             hdr_compute_peak: AtomicBool::new(false),
+            input_events: Mutex::new(VecDeque::new()),
+            input_notify: Mutex::new(None),
         }
     }
 
@@ -183,6 +199,37 @@ impl WindowPlaybackLink {
             *self.tone_mapping.lock().expect("tone mapping poisoned"),
             self.hdr_compute_peak.load(Ordering::Acquire),
         )
+    }
+
+    /// 入力イベント到着を上位層へ知らせるコールバックを登録する。
+    pub fn set_input_notify(&self, callback: Option<WindowInputNotify>) {
+        *self
+            .input_notify
+            .lock()
+            .expect("window input notify poisoned") = callback;
+    }
+
+    pub(crate) fn push_input_event(&self, event: WindowInputEvent) {
+        self.input_events
+            .lock()
+            .expect("window input events poisoned")
+            .push_back(event);
+        let callback = self
+            .input_notify
+            .lock()
+            .expect("window input notify poisoned")
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    pub fn drain_input_events(&self) -> Vec<WindowInputEvent> {
+        self.input_events
+            .lock()
+            .expect("window input events poisoned")
+            .drain(..)
+            .collect()
     }
 
     pub fn set_playback(
@@ -512,6 +559,24 @@ fn numeric_window_id(window: &Window) -> Option<u64> {
     }
 }
 
+fn mouse_wheel_volume_ticks(delta: MouseScrollDelta) -> f64 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+        MouseScrollDelta::PixelDelta(PhysicalPosition { y, .. }) => y / 30.0,
+    }
+}
+
+fn unmodified_frame_step_key(key: &str, modifiers: ModifiersState) -> Option<WindowInputEvent> {
+    if !modifiers.is_empty() {
+        return None;
+    }
+    match key {
+        "," => Some(WindowInputEvent::SilentFrameBackStep),
+        "." => Some(WindowInputEvent::SilentFrameStep),
+        _ => None,
+    }
+}
+
 struct PlayerWindowApp {
     link: Arc<WindowPlaybackLink>,
     title: String,
@@ -532,6 +597,7 @@ struct PlayerWindowApp {
     /// 全画面・最大化中に保留された geometry を通常窓復帰後へ適用するため、
     /// 実際に適用済みの geometry だけを独立して記録する。
     applied_geometry: Option<Option<String>>,
+    modifiers: ModifiersState,
 }
 
 impl PlayerWindowApp {
@@ -554,6 +620,7 @@ impl PlayerWindowApp {
             applied_window_state: None,
             pending_mode_change: None,
             applied_geometry: None,
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -892,6 +959,10 @@ impl PlayerWindowApp {
             hdr_compute_peak,
             measured_peak_nits: frame.measured_peak_nits,
             surface_output,
+            sdr_output_is_srgb: self
+                .surface_config
+                .as_ref()
+                .is_some_and(|config| config.format.is_srgb()),
         };
         let (Some(renderer), Some(surface), Some(config)) = (
             self.renderer.as_ref(),
@@ -952,6 +1023,25 @@ impl ApplicationHandler for PlayerWindowApp {
                     if self.current_frame.is_none() {
                         self.surface_cleared = false;
                         self.clear_surface_once();
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let ticks = mouse_wheel_volume_ticks(delta);
+                if ticks != 0.0 {
+                    self.link
+                        .push_input_event(WindowInputEvent::AdjustVolumeTicks(ticks));
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    if let Key::Character(text) = event.logical_key.as_ref() {
+                        if let Some(input) = unmodified_frame_step_key(text, self.modifiers) {
+                            self.link.push_input_event(input);
+                        }
                     }
                 }
             }
@@ -1073,5 +1163,31 @@ mod tests {
         let resumed = link.fallback_seconds();
         assert!(resumed >= paused, "paused={paused}, resumed={resumed}");
         assert!(resumed < paused + 0.2, "paused={paused}, resumed={resumed}");
+    }
+    #[test]
+    fn p9c_input_000_mouse_wheel_and_unmodified_keys_map_to_window_events() {
+        assert_eq!(
+            mouse_wheel_volume_ticks(MouseScrollDelta::LineDelta(0.0, 2.0)),
+            2.0
+        );
+        assert_eq!(
+            mouse_wheel_volume_ticks(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                0.0, 60.0
+            ))),
+            2.0
+        );
+        assert_eq!(
+            unmodified_frame_step_key(",", ModifiersState::empty()),
+            Some(WindowInputEvent::SilentFrameBackStep)
+        );
+        assert_eq!(
+            unmodified_frame_step_key(".", ModifiersState::empty()),
+            Some(WindowInputEvent::SilentFrameStep)
+        );
+        assert_eq!(unmodified_frame_step_key(",", ModifiersState::SHIFT), None);
+        assert_eq!(
+            unmodified_frame_step_key("x", ModifiersState::empty()),
+            None
+        );
     }
 }

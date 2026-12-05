@@ -140,7 +140,7 @@ fn p7_hdr_003_tone_mapped_pngs_are_reproducible_and_distinct() {
     let measured_peak = measure_peak_nits(&frame, &probe.color_metadata);
     assert!(measured_peak.is_some_and(|peak| peak > 0.0));
     let renderer = GpuYuvRenderer::new_headless().unwrap();
-    let tone_mappings = [ToneMapping::Clip, ToneMapping::Hable, ToneMapping::Bt2390];
+    let tone_mappings = ToneMapping::ALL;
     let mut pngs = Vec::new();
     let mut pixels = Vec::new();
     for tone_mapping in tone_mappings {
@@ -150,6 +150,7 @@ fn p7_hdr_003_tone_mapped_pngs_are_reproducible_and_distinct() {
             hdr_compute_peak: true,
             measured_peak_nits: measured_peak,
             surface_output: None,
+            sdr_output_is_srgb: false,
         };
         let first = renderer
             .render_offscreen_with_options(&frame, &options)
@@ -268,4 +269,89 @@ fn p7_hdr_009_measured_peak_is_attached_to_each_decoded_frame() {
         bright_peak > dark_peak * 10.0,
         "フレームごとのピークが区別できること: dark={dark_peak}, bright={bright_peak}"
     );
+}
+
+fn neutral_pq_frame(y_value: u8) -> ytb_player::model::Yuv420Frame {
+    ytb_player::model::Yuv420Frame {
+        width: 2,
+        height: 2,
+        bit_depth: 8,
+        sar_num: 1,
+        sar_den: 1,
+        y: vec![y_value; 4],
+        u: vec![128],
+        v: vec![128],
+    }
+}
+
+#[test]
+fn p9c_hdr_001_all_tone_mapping_modes_preserve_hdr_brightness_order() {
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let metadata = ytb_player::hdr::VideoColorMetadata {
+        color_space: YuvColorSpace::Bt2020,
+        transfer: HdrTransfer::Pq,
+        ..ytb_player::hdr::VideoColorMetadata::default()
+    };
+    for tone_mapping in ToneMapping::ALL {
+        let options = RenderColorOptions {
+            metadata,
+            tone_mapping,
+            hdr_compute_peak: true,
+            measured_peak_nits: Some(10_000.0),
+            surface_output: None,
+            sdr_output_is_srgb: false,
+        };
+        let dark = renderer
+            .render_offscreen_with_options(&neutral_pq_frame(49), &options)
+            .unwrap();
+        let bright = renderer
+            .render_offscreen_with_options(&neutral_pq_frame(235), &options)
+            .unwrap();
+        let dark_luma = dark.pixel(1, 1)[..3]
+            .iter()
+            .map(|value| u32::from(*value))
+            .sum::<u32>();
+        let bright_luma = bright.pixel(1, 1)[..3]
+            .iter()
+            .map(|value| u32::from(*value))
+            .sum::<u32>();
+        assert!(
+            bright_luma > dark_luma,
+            "{tone_mapping:?} で HDR 輝度の大小関係が保存されること: dark={dark_luma}, bright={bright_luma}"
+        );
+    }
+}
+
+#[test]
+fn p9c_sar_002_decoder_probe_and_frame_propagate_sample_aspect_ratio() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("sar.mkv");
+    let output = Command::new(ffmpeg_executable())
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=10:duration=0.2",
+            "-vf",
+            "setsar=2/1,format=yuv420p",
+            "-c:v",
+            "libaom-av1",
+            "-cpu-used",
+            "8",
+        ])
+        .arg(&input)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let probe = probe_video_file(&input).unwrap();
+    assert_eq!((probe.params.sar_num, probe.params.sar_den), (2, 1));
+    assert!((probe.params.display_aspect_ratio() - (8.0 / 3.0)).abs() < 0.0001);
+    let frame = decode_first_yuv420_frame(&input).unwrap();
+    assert_eq!((frame.sar_num, frame.sar_den), (2, 1));
+    assert!((frame.display_aspect_ratio() - (8.0 / 3.0)).abs() < 0.0001);
 }

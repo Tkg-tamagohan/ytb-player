@@ -99,8 +99,131 @@ fn srgb_encode_channel(linear: f32) -> f32 {
     return 1.055 * pow(max(linear, 0.0), 1.0 / 2.4) - 0.055;
 }
 
+fn srgb_decode_channel(encoded: f32) -> f32 {
+    let clamped = clamp(encoded, 0.0, 1.0);
+    if clamped <= 0.04045 {
+        return clamped / 12.92;
+    }
+    return pow((clamped + 0.055) / 1.055, 2.4);
+}
+
 fn hable_curve(x: f32) -> f32 {
     return ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
+fn mobius_tone_channel(sig: f32, sig_peak: f32) -> f32 {
+    if sig_peak <= 1.000001 {
+        return sig;
+    }
+    let j = 0.3;
+    let a = -j * j * (sig_peak - 1.0) / (j * j - 2.0 * j + sig_peak);
+    let b = (j * j - 2.0 * j * sig_peak + sig_peak) / max(0.000001, sig_peak - 1.0);
+    let scale = (b * b + 2.0 * b * j + j * j) / (b - a);
+    if sig <= j {
+        return sig;
+    }
+    return scale * (sig + a) / (sig + b);
+}
+
+fn reinhard_tone_channel(sig: f32, sig_peak: f32) -> f32 {
+    let contrast = 0.5;
+    let offset = (1.0 - contrast) / contrast;
+    let scale = (sig_peak + offset) / max(sig_peak, 0.000001);
+    return sig / max(sig + offset, 0.000001) * scale;
+}
+
+fn gamma_tone_channel(sig: f32, sig_peak: f32) -> f32 {
+    let cutoff = 0.05;
+    let gamma = 1.0 / 1.8;
+    let scale = pow(cutoff / max(sig_peak, 0.000001), gamma) / cutoff;
+    if sig <= cutoff {
+        return scale * sig;
+    }
+    return pow(max(sig, 0.0) / max(sig_peak, 0.000001), gamma);
+}
+
+fn smoothstep_unit(edge0: f32, edge1: f32, value: f32) -> f32 {
+    if edge0 == edge1 {
+        return f32(value >= edge0);
+    }
+    let x = clamp((value - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return x * x * (3.0 - 2.0 * x);
+}
+
+fn spline_tone_channel(sig: f32, sig_peak: f32) -> f32 {
+    // libplacebo / mpv の single-pivot hyperbolic spline を PQ 符号域で評価する。
+    // ここでは黒レベル 0・静的メタデータのみを使い、scene average 不明時の既定 knee を使う。
+    let output_peak_nits = 100.0;
+    let input_peak_nits = max(sig_peak * output_peak_nits, output_peak_nits);
+    let input_nits = clamp(sig, 0.0, sig_peak) * output_peak_nits;
+    let input_max = pq_encode_channel(input_peak_nits / 10000.0);
+    let output_max = pq_encode_channel(output_peak_nits / 10000.0);
+    var x = pq_encode_channel(clamp(input_nits, 0.0, input_peak_nits) / 10000.0);
+
+    let knee_min = 0.1;
+    let knee_max = 0.8;
+    var src_pivot = input_max * 0.4;
+    src_pivot = clamp(src_pivot, input_max * knee_min, input_max * knee_max);
+    let target_ratio = src_pivot / max(input_max, 0.0000001);
+    let adapted = output_max * target_ratio;
+    let dst_knee_min = output_max * knee_min;
+    let dst_knee_max = output_max * knee_max;
+    var adaptation = 0.3;
+    adaptation = mix(1.0, adaptation, smoothstep_unit(0.0, dst_knee_min, src_pivot));
+    var dst_pivot = mix(min(src_pivot, dst_knee_max), adapted, adaptation);
+    dst_pivot = max(dst_pivot, dst_knee_min);
+
+    var slope = dst_pivot / max(src_pivot, 0.0000001);
+    let ratio = clamp(1.5 * (input_max / max(output_max, 0.0000001) - 1.0), 0.2, 1.2);
+    slope = pow(slope, 0.5 * ratio);
+
+    let in_min = -src_pivot;
+    let in_max = input_max - src_pivot;
+    let out_min = -dst_pivot;
+    let out_max = output_max - dst_pivot;
+    let linear = 0.9 * 0.15;
+    var xu = 0.0;
+    if slope * in_max > out_max {
+        xu = linear * out_max / max(slope, 0.0000001);
+    }
+    let yu = slope * xu;
+    let pk = (slope * in_min - out_min) / max(out_min * in_min, 0.0000001);
+    let qk = (slope * (in_max - xu) - (out_max - yu))
+        / max((out_max - yu) * (in_max - xu), 0.0000001);
+
+    x = x - src_pivot;
+    if x > xu {
+        x = yu + slope * (x - xu) / (1.0 + qk * (x - xu));
+    } else if x > 0.0 {
+        x = x * slope;
+    } else {
+        x = slope * x / (1.0 + pk * x);
+    }
+    x = clamp(x + dst_pivot, 0.0, output_max);
+    let output_nits = pq_eotf_channel(x) * 10000.0;
+    return clamp(output_nits / output_peak_nits, 0.0, 1.0);
+}
+
+fn bt2446a_tone_channel(sig: f32, sig_peak: f32, dst_peak: f32) -> f32 {
+    let output_peak_nits = max(dst_peak * 203.0, 1.0);
+    let input_peak_nits = max(sig_peak * output_peak_nits, output_peak_nits);
+    let input_nits = max(sig, 0.0) * output_peak_nits;
+    let phdr = 1.0 + 32.0 * pow(input_peak_nits / 10000.0, 1.0 / 2.4);
+    let psdr = 1.0 + 32.0 * pow(output_peak_nits / 10000.0, 1.0 / 2.4);
+    let input_normalized = clamp(input_nits / input_peak_nits, 0.0, 1.0);
+    var x = pow(input_normalized, 1.0 / 2.4);
+    x = log(1.0 + (phdr - 1.0) * x) / log(phdr);
+    if x <= 0.7399 {
+        x = 1.0770 * x;
+    } else if x < 0.9909 {
+        x = (-1.1510 * x + 2.7811) * x - 0.6302;
+    } else {
+        x = 0.5 * x + 0.5;
+    }
+    x = (pow(psdr, x) - 1.0) / (psdr - 1.0);
+    let white = pow(output_peak_nits, 1.0 / 2.4);
+    let output_nits = pow(max(white * x, 0.0), 2.4);
+    return clamp(output_nits / output_peak_nits, 0.0, 1.0);
 }
 
 fn bt2390_tone_channel(sig: f32, sig_peak: f32, dst_peak: f32) -> f32 {
@@ -126,14 +249,14 @@ fn bt2390_tone_channel(sig: f32, sig_peak: f32, dst_peak: f32) -> f32 {
 }
 
 fn decode_yuv(y: f32, u: f32, v: f32) -> vec3<f32> {
+    let quantum = exp2(f32(color_params.bit_depth - 8u));
+    let max_code = exp2(f32(color_params.bit_depth)) - 1.0;
+    let center = 128.0 * quantum / max_code;
     var yy = y;
-    var uu = u - 0.5;
-    var vv = v - 0.5;
+    var uu = u - center;
+    var vv = v - center;
     if color_params.range_full == 0u {
-        let quantum = exp2(f32(color_params.bit_depth - 8u));
-        let max_code = exp2(f32(color_params.bit_depth)) - 1.0;
         let black = 16.0 * quantum / max_code;
-        let center = 128.0 * quantum / max_code;
         let y_scale = max_code / (219.0 * quantum);
         let uv_scale = max_code / (224.0 * quantum);
         yy = y_scale * (y - black);
@@ -154,20 +277,11 @@ fn decode_yuv(y: f32, u: f32, v: f32) -> vec3<f32> {
             yy + 1.855600 * uu,
         );
     }
-    // 従来の SDR 既定は BT.601 limited range。範囲の係数を二重適用しないため元の式へ戻す。
-    if color_params.range_full == 0u {
-        let quantum = exp2(f32(color_params.bit_depth - 8u));
-        let max_code = exp2(f32(color_params.bit_depth)) - 1.0;
-        let black = 16.0 * quantum / max_code;
-        let y_scale = max_code / (219.0 * quantum);
-        yy = y_scale * (y - black);
-        uu = u - 0.5;
-        vv = v - 0.5;
-    }
+    // 正規化済み輝度と色差へ ITU-R BT.601 の標準係数を適用する。
     return vec3<f32>(
-        yy + 1.596027 * vv,
-        yy - 0.391762 * uu - 0.812968 * vv,
-        yy + 2.017232 * uu,
+        yy + 1.402000 * vv,
+        yy - 0.344136 * uu - 0.714136 * vv,
+        yy + 1.772000 * uu,
     );
 }
 
@@ -179,7 +293,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let encoded_rgb = decode_yuv(y, u, v);
 
     if color_params.transfer_kind == 0u {
-        return vec4<f32>(clamp(encoded_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        var sdr_rgb = clamp(encoded_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        if color_params.output_kind == 1u {
+            sdr_rgb = vec3<f32>(
+                srgb_decode_channel(sdr_rgb.x),
+                srgb_decode_channel(sdr_rgb.y),
+                srgb_decode_channel(sdr_rgb.z),
+            );
+        }
+        return vec4<f32>(sdr_rgb, 1.0);
     }
 
     var linear_bt2020 = encoded_rgb;
@@ -231,29 +353,71 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let sig_peak = max(source_peak / 203.0, 0.0000001);
     let dst_peak = max(color_params.target_peak_nits / 203.0, 0.0000001);
     var tone_mapped = vec3<f32>(0.0);
+    let normalized_rgb = ref_units / vec3<f32>(dst_peak);
+    let normalized_peak = max(sig_peak / dst_peak, 1.0);
     if color_params.tone_mapping == 0u {
-        tone_mapped = clamp(ref_units / dst_peak, vec3<f32>(0.0), vec3<f32>(1.0));
+        tone_mapped = clamp(normalized_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if color_params.tone_mapping == 1u {
+        tone_mapped = vec3<f32>(
+            mobius_tone_channel(normalized_rgb.x, normalized_peak),
+            mobius_tone_channel(normalized_rgb.y, normalized_peak),
+            mobius_tone_channel(normalized_rgb.z, normalized_peak),
+        );
+    } else if color_params.tone_mapping == 2u {
+        tone_mapped = vec3<f32>(
+            reinhard_tone_channel(normalized_rgb.x, normalized_peak),
+            reinhard_tone_channel(normalized_rgb.y, normalized_peak),
+            reinhard_tone_channel(normalized_rgb.z, normalized_peak),
+        );
+    } else if color_params.tone_mapping == 3u {
         let exposure = max(sig_peak / dst_peak, 1.0);
         tone_mapped = vec3<f32>(
-            hable_curve(ref_units.x / dst_peak) / hable_curve(exposure),
-            hable_curve(ref_units.y / dst_peak) / hable_curve(exposure),
-            hable_curve(ref_units.z / dst_peak) / hable_curve(exposure),
+            hable_curve(normalized_rgb.x) / hable_curve(exposure),
+            hable_curve(normalized_rgb.y) / hable_curve(exposure),
+            hable_curve(normalized_rgb.z) / hable_curve(exposure),
         );
-    } else {
+    } else if color_params.tone_mapping == 4u {
+        tone_mapped = vec3<f32>(
+            gamma_tone_channel(normalized_rgb.x, normalized_peak),
+            gamma_tone_channel(normalized_rgb.y, normalized_peak),
+            gamma_tone_channel(normalized_rgb.z, normalized_peak),
+        );
+    } else if color_params.tone_mapping == 5u {
+        tone_mapped = min(1.0 / normalized_peak, 1.0) * normalized_rgb;
+    } else if color_params.tone_mapping == 6u {
+        tone_mapped = vec3<f32>(
+            spline_tone_channel(normalized_rgb.x, normalized_peak),
+            spline_tone_channel(normalized_rgb.y, normalized_peak),
+            spline_tone_channel(normalized_rgb.z, normalized_peak),
+        );
+    } else if color_params.tone_mapping == 7u {
         tone_mapped = vec3<f32>(
             bt2390_tone_channel(ref_units.x, sig_peak, dst_peak),
             bt2390_tone_channel(ref_units.y, sig_peak, dst_peak),
             bt2390_tone_channel(ref_units.z, sig_peak, dst_peak),
         );
+    } else {
+        tone_mapped = vec3<f32>(
+            bt2446a_tone_channel(normalized_rgb.x, normalized_peak, dst_peak),
+            bt2446a_tone_channel(normalized_rgb.y, normalized_peak, dst_peak),
+            bt2446a_tone_channel(normalized_rgb.z, normalized_peak, dst_peak),
+        );
     }
+    tone_mapped = clamp(tone_mapped, vec3<f32>(0.0), vec3<f32>(1.0));
     let linear_bt709 = clamp(bt2020_to_bt709(tone_mapped), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(
+    var output_rgb = vec3<f32>(
         clamp(srgb_encode_channel(linear_bt709.x), 0.0, 1.0),
         clamp(srgb_encode_channel(linear_bt709.y), 0.0, 1.0),
         clamp(srgb_encode_channel(linear_bt709.z), 0.0, 1.0),
-        1.0,
     );
+    if color_params.output_kind == 1u {
+        output_rgb = vec3<f32>(
+            srgb_decode_channel(output_rgb.x),
+            srgb_decode_channel(output_rgb.y),
+            srgb_decode_channel(output_rgb.z),
+        );
+    }
+    return vec4<f32>(output_rgb, 1.0);
 }
 "#;
 
@@ -265,6 +429,7 @@ pub struct RenderColorOptions {
     pub hdr_compute_peak: bool,
     pub measured_peak_nits: Option<f64>,
     pub surface_output: Option<HdrSurfaceOutput>,
+    pub sdr_output_is_srgb: bool,
 }
 
 impl Default for RenderColorOptions {
@@ -275,6 +440,7 @@ impl Default for RenderColorOptions {
             hdr_compute_peak: false,
             measured_peak_nits: None,
             surface_output: None,
+            sdr_output_is_srgb: false,
         }
     }
 }
@@ -296,7 +462,10 @@ impl RenderColorOptions {
             self.metadata.matrix_kind(),
             self.metadata.transfer_kind(),
             self.tone_mapping.shader_kind(),
-            self.surface_output.map_or(0, HdrSurfaceOutput::shader_kind),
+            self.surface_output.map_or_else(
+                || u32::from(self.sdr_output_is_srgb),
+                HdrSurfaceOutput::shader_kind,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -335,15 +504,25 @@ impl GpuYuvRenderer {
             backends: wgpu::Backends::all(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: true,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .map_err(|e| YtbError::Render(format!("wgpu adapter を取得できません: {e}")))?;
+        let options = |force_fallback_adapter| wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        };
+        let adapter = match instance.request_adapter(&options(false)).await {
+            Ok(adapter) => adapter,
+            Err(first_error) => {
+                instance
+                    .request_adapter(&options(true))
+                    .await
+                    .map_err(|fallback_error| {
+                        YtbError::Render(format!(
+                        "wgpu adapter を取得できません: {first_error}; fallback: {fallback_error}"
+                    ))
+                    })?
+            }
+        };
         Self::from_adapter(&adapter).await
     }
 
@@ -405,13 +584,13 @@ impl GpuYuvRenderer {
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("yuv420-nearest-sampler"),
+            label: Some("yuv420-linear-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         Ok(Self {
@@ -458,6 +637,18 @@ impl GpuYuvRenderer {
         options: &RenderColorOptions,
         format: wgpu::TextureFormat,
     ) -> Result<(u32, u32, Vec<u8>), YtbError> {
+        self.render_offscreen_raw_viewport(frame, options, format, frame.width, frame.height, None)
+    }
+
+    fn render_offscreen_raw_viewport(
+        &self,
+        frame: &Yuv420Frame,
+        options: &RenderColorOptions,
+        format: wgpu::TextureFormat,
+        output_width: u32,
+        output_height: u32,
+        viewport: Option<(f32, f32, f32, f32)>,
+    ) -> Result<(u32, u32, Vec<u8>), YtbError> {
         frame.validate()?;
         let bytes_per_pixel = match format {
             wgpu::TextureFormat::Rgba8Unorm => 4,
@@ -468,8 +659,8 @@ impl GpuYuvRenderer {
                 )))
             }
         };
-        let width = frame.width;
-        let height = frame.height;
+        let width = output_width;
+        let height = output_height;
         let output_size = wgpu::Extent3d {
             width,
             height,
@@ -499,6 +690,7 @@ impl GpuYuvRenderer {
             &pipeline,
             &bind_group,
             "yuv420-offscreen-pass",
+            viewport,
         );
 
         let bytes_per_row = width
@@ -626,6 +818,7 @@ impl GpuYuvRenderer {
                     &pipeline,
                     &bind_group,
                     "yuv420-surface-pass",
+                    aspect_viewport(config.width, config.height, frame.display_aspect_ratio()),
                 );
                 self.queue.submit([encoder.finish()]);
                 drop(bind_group);
@@ -870,12 +1063,42 @@ pub fn render_yuv420_offscreen(frame: &Yuv420Frame) -> Result<RgbaFrame, YtbErro
     GpuYuvRenderer::new_headless()?.render_offscreen(frame)
 }
 
+/// 表面寸法と映像 DAR から中央配置の viewport を求める。
+pub fn aspect_viewport(
+    surface_width: u32,
+    surface_height: u32,
+    display_aspect_ratio: f64,
+) -> Option<(f32, f32, f32, f32)> {
+    if surface_width == 0
+        || surface_height == 0
+        || !display_aspect_ratio.is_finite()
+        || display_aspect_ratio <= 0.0
+    {
+        return None;
+    }
+    let surface_width_f = f64::from(surface_width);
+    let surface_height_f = f64::from(surface_height);
+    let surface_aspect = surface_width_f / surface_height_f;
+    let (width, height) = if surface_aspect > display_aspect_ratio {
+        (surface_height_f * display_aspect_ratio, surface_height_f)
+    } else {
+        (surface_width_f, surface_width_f / display_aspect_ratio)
+    };
+    Some((
+        ((surface_width_f - width) / 2.0) as f32,
+        ((surface_height_f - height) / 2.0) as f32,
+        width.max(1.0) as f32,
+        height.max(1.0) as f32,
+    ))
+}
+
 fn encode_draw(
     encoder: &mut wgpu::CommandEncoder,
     output_view: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
     label: &'static str,
+    viewport: Option<(f32, f32, f32, f32)>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -895,6 +1118,9 @@ fn encode_draw(
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
+    if let Some((x, y, width, height)) = viewport {
+        pass.set_viewport(x, y, width, height, 0.0, 1.0);
+    }
     pass.draw(0..3, 0..1);
 }
 
@@ -1024,6 +1250,8 @@ mod tests {
             width: 0,
             height: 0,
             bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
             y: vec![],
             u: vec![],
             v: vec![],
@@ -1054,6 +1282,8 @@ mod tests {
             width,
             height,
             bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
             y: vec![81; (width * height) as usize],
             u: vec![90; ((width / 2) * (height / 2)) as usize],
             v: vec![240; ((width / 2) * (height / 2)) as usize],
@@ -1063,6 +1293,137 @@ mod tests {
         assert!(center[0] > 180, "red channel: {center:?}");
         assert!(center[1] < 80, "green channel: {center:?}");
         assert!(center[2] < 80, "blue channel: {center:?}");
+    }
+
+    fn gray_bt601_frame(y_value: u8) -> Yuv420Frame {
+        Yuv420Frame {
+            width: 2,
+            height: 2,
+            bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
+            y: vec![y_value; 4],
+            u: vec![128],
+            v: vec![128],
+        }
+    }
+
+    #[test]
+    fn p9c_color_001_bt601_gray_is_achromatic_in_limited_and_full_range() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let frame = gray_bt601_frame(128);
+        for range in [
+            crate::hdr::VideoColorRange::Limited,
+            crate::hdr::VideoColorRange::Full,
+        ] {
+            let options = RenderColorOptions {
+                metadata: crate::hdr::VideoColorMetadata {
+                    range,
+                    ..crate::hdr::VideoColorMetadata::default()
+                },
+                ..RenderColorOptions::default()
+            };
+            let rgba = renderer
+                .render_offscreen_with_options(&frame, &options)
+                .unwrap();
+            let center = rgba.pixel(1, 1);
+            assert!(
+                center[0].abs_diff(center[1]) <= 1 && center[1].abs_diff(center[2]) <= 1,
+                "{range:?} の無彩色グレーで色かぶりしないこと: {center:?}"
+            );
+            assert!(
+                (120..=136).contains(&center[0]),
+                "{range:?} の中間グレーが潰れないこと: {center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p9c_color_002_srgb_output_correction_darkens_linearized_mid_gray() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let frame = gray_bt601_frame(128);
+        let plain = renderer
+            .render_offscreen_with_options(&frame, &RenderColorOptions::default())
+            .unwrap();
+        let corrected = renderer
+            .render_offscreen_with_options(
+                &frame,
+                &RenderColorOptions {
+                    sdr_output_is_srgb: true,
+                    ..RenderColorOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            corrected.pixel(1, 1)[0] < plain.pixel(1, 1)[0],
+            "sRGB 二重ガンマ防止では線形値へ下げること: plain={:?}, corrected={:?}",
+            plain.pixel(1, 1),
+            corrected.pixel(1, 1)
+        );
+    }
+
+    #[test]
+    fn p9c_viewport_001_aspect_viewport_calculates_pillarbox_and_letterbox() {
+        let pillar = aspect_viewport(1600, 900, 9.0 / 16.0).unwrap();
+        assert!((pillar.0 - 546.875).abs() < 0.01, "{pillar:?}");
+        assert_eq!(pillar.1, 0.0);
+        assert!((pillar.2 - 506.25).abs() < 0.01, "{pillar:?}");
+        assert_eq!(pillar.3, 900.0);
+
+        let letter = aspect_viewport(1600, 900, 16.0 / 9.0).unwrap();
+        assert_eq!(letter.0, 0.0);
+        assert_eq!(letter.1, 0.0);
+        assert_eq!(letter.2, 1600.0);
+        assert_eq!(letter.3, 900.0);
+
+        let wide_letter = aspect_viewport(1600, 900, 21.0 / 9.0).unwrap();
+        assert_eq!(wide_letter.0, 0.0);
+        assert!(wide_letter.1 > 0.0, "{wide_letter:?}");
+        assert_eq!(wide_letter.2, 1600.0);
+        assert!(wide_letter.3 < 900.0, "{wide_letter:?}");
+    }
+
+    #[test]
+    fn p9c_viewport_002_offscreen_render_applies_pillarbox_viewport() {
+        let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let width = 90;
+        let height = 160;
+        let frame = Yuv420Frame {
+            width,
+            height,
+            bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
+            y: vec![235; (width * height) as usize],
+            u: vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
+            v: vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
+        };
+        let dar = frame.display_aspect_ratio();
+        let viewport = aspect_viewport(160, 90, dar);
+        let (_, _, pixels) = renderer
+            .render_offscreen_raw_viewport(
+                &frame,
+                &RenderColorOptions::default(),
+                wgpu::TextureFormat::Rgba8Unorm,
+                160,
+                90,
+                viewport,
+            )
+            .unwrap();
+        let pixel = |x, y| {
+            let index = (y as usize * 160 + x as usize) * 4;
+            [pixels[index], pixels[index + 1], pixels[index + 2]]
+        };
+        assert_eq!(pixel(20, 45), [0, 0, 0], "左黒帯が黒いこと");
+        assert!(
+            pixel(80, 45).iter().all(|value| *value > 240),
+            "中央に映像が描画されること: {:?}",
+            pixel(80, 45)
+        );
+        assert_eq!(pixel(140, 45), [0, 0, 0], "右黒帯が黒いこと");
     }
 
     fn half_to_f32(bytes: &[u8]) -> f32 {
@@ -1088,6 +1449,8 @@ mod tests {
             width: 2,
             height: 2,
             bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
             y: vec![y_value; 4],
             u: vec![128],
             v: vec![128],

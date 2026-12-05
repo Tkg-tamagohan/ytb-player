@@ -353,12 +353,18 @@ pub struct Yuv420Frame {
     pub width: u32,
     pub height: u32,
     pub bit_depth: u8,
+    pub sar_num: u32,
+    pub sar_den: u32,
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
 }
 
 impl Yuv420Frame {
+    pub fn display_aspect_ratio(&self) -> f64 {
+        display_aspect_ratio(self.width, self.height, self.sar_num, self.sar_den)
+    }
+
     pub fn chroma_width(&self) -> u32 {
         self.width.div_ceil(2)
     }
@@ -596,12 +602,32 @@ pub struct TimedYuv420Frame {
     pub measured_peak_nits: Option<f64>,
 }
 
+/// 無効または未定義の SAR を正方形画素へ正規化する。
+pub fn normalized_sample_aspect_ratio(sar_num: u32, sar_den: u32) -> (u32, u32) {
+    if sar_num == 0 || sar_den == 0 {
+        (1, 1)
+    } else {
+        (sar_num, sar_den)
+    }
+}
+
+/// 符号付き幅・高さと SAR から表示アスペクト比を求める。
+pub fn display_aspect_ratio(width: u32, height: u32, sar_num: u32, sar_den: u32) -> f64 {
+    let (sar_num, sar_den) = normalized_sample_aspect_ratio(sar_num, sar_den);
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    (f64::from(width) * f64::from(sar_num)) / (f64::from(height) * f64::from(sar_den))
+}
+
 /// 映像ストリームの表示に必要な基本情報。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoParams {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    pub sar_num: u32,
+    pub sar_den: u32,
 }
 
 impl VideoParams {
@@ -611,6 +637,19 @@ impl VideoParams {
         } else {
             1.0 / 30.0
         }
+    }
+
+    pub fn display_width(&self) -> f64 {
+        let (sar_num, sar_den) = normalized_sample_aspect_ratio(self.sar_num, self.sar_den);
+        f64::from(self.width) * f64::from(sar_num) / f64::from(sar_den)
+    }
+
+    pub fn display_height(&self) -> f64 {
+        f64::from(self.height)
+    }
+
+    pub fn display_aspect_ratio(&self) -> f64 {
+        display_aspect_ratio(self.width, self.height, self.sar_num, self.sar_den)
     }
 }
 
@@ -683,6 +722,8 @@ mod frame_cache_tests {
                 width,
                 height,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; y_size],
                 u: vec![0; chroma],
                 v: vec![0; chroma],
@@ -767,6 +808,8 @@ mod frame_cache_tests {
                 width: 2,
                 height: 2,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![0; 4],
                 u: vec![0; 1],
                 v: vec![0; 1],
@@ -789,6 +832,8 @@ mod tests {
                 width,
                 height,
                 bit_depth: 8,
+                sar_num: 1,
+                sar_den: 1,
                 y: vec![],
                 u: vec![],
                 v: vec![],
@@ -817,6 +862,8 @@ mod tests {
             width: u32::MAX,
             height: 2,
             bit_depth: 8,
+            sar_num: 1,
+            sar_den: 1,
             y: vec![],
             u: vec![],
             v: vec![],
