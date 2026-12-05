@@ -17,12 +17,13 @@ use crate::hdr::{
 };
 use crate::model::{
     normalized_sample_aspect_ratio, select_due_frame, FrameCache, HwDecodeMode, MediaInput,
-    TimedYuv420Frame, VideoParams, Yuv420Frame,
+    TimedYuv420Frame, VideoParams, Yuv420Frame, Yuv420PlaneLayout,
 };
 
 const VIDEO_QUEUE_CAPACITY: usize = 8;
-/// 逆コマ送りフレームキャッシュの既定総バイト数上限（64 MiB）。
-pub const FRAME_CACHE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
+/// 逆コマ送りフレームキャッシュの既定総バイト数上限（16 MiB）。
+/// `--demuxer-max-back-bytes` 未指定時は mpv 同様の既定値へ合わせる。
+pub const FRAME_CACHE_CAPACITY_BYTES: usize = 16 * 1024 * 1024;
 const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 
 fn seek_timestamp_seconds(
@@ -130,61 +131,117 @@ fn effective_frame_sample_aspect_ratio(frame: &Video, fallback_sar: (u32, u32)) 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Yuv420OutputFormat {
+    pixel: Pixel,
+    bit_depth: u8,
+    plane_layout: Yuv420PlaneLayout,
+    high_bit_upper_aligned: bool,
+}
+
 fn copy_yuv420_frame(
     frame: &Video,
-    bit_depth: u8,
+    output: Yuv420OutputFormat,
     fallback_sar: (u32, u32),
 ) -> Result<Yuv420Frame, YtbError> {
     let width = frame.width();
     let height = frame.height();
     let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(frame, fallback_sar);
-    let result = Yuv420Frame {
-        width,
-        height,
-        bit_depth,
-        sar_num,
-        sar_den,
-        y: copy_plane(frame, 0, width, height, bit_depth),
-        u: copy_plane(frame, 1, width.div_ceil(2), height.div_ceil(2), bit_depth),
-        v: copy_plane(frame, 2, width.div_ceil(2), height.div_ceil(2), bit_depth),
+    let y = copy_plane(frame, 0, width, height, output.bit_depth, 1);
+    let result = match output.plane_layout {
+        Yuv420PlaneLayout::Planar3 => Yuv420Frame::new_planar(
+            width,
+            height,
+            output.bit_depth,
+            sar_num,
+            sar_den,
+            output.high_bit_upper_aligned,
+            y,
+            copy_plane(
+                frame,
+                1,
+                width.div_ceil(2),
+                height.div_ceil(2),
+                output.bit_depth,
+                1,
+            ),
+            copy_plane(
+                frame,
+                2,
+                width.div_ceil(2),
+                height.div_ceil(2),
+                output.bit_depth,
+                1,
+            ),
+        ),
+        Yuv420PlaneLayout::SemiPlanar2 => Yuv420Frame::new_semi_planar(
+            width,
+            height,
+            output.bit_depth,
+            sar_num,
+            sar_den,
+            output.high_bit_upper_aligned,
+            y,
+            copy_plane(
+                frame,
+                1,
+                width.div_ceil(2),
+                height.div_ceil(2),
+                output.bit_depth,
+                2,
+            ),
+        ),
     };
     result.validate()?;
     Ok(result)
 }
 
-fn copy_plane(frame: &Video, plane: usize, width: u32, height: u32, bit_depth: u8) -> Vec<u8> {
+fn copy_plane(
+    frame: &Video,
+    plane: usize,
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    components: usize,
+) -> Vec<u8> {
     let stride = frame.stride(plane);
-    let row_len = width as usize * if bit_depth > 8 { 2 } else { 1 };
+    let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
+    let row_len = width as usize * bytes_per_sample * components;
     let mut output = Vec::with_capacity(row_len * height as usize);
     let data = frame.data(plane);
     for row in 0..height as usize {
         let start = row * stride;
         output.extend_from_slice(&data[start..start + row_len]);
     }
-    if bit_depth > 8 && bit_depth < 16 {
-        left_align_plane(&mut output, bit_depth);
-    }
     output
 }
 
-fn left_align_plane(plane: &mut [u8], bit_depth: u8) {
-    let shift = 16 - bit_depth;
-    for bytes in plane.as_chunks_mut::<2>().0 {
-        let value = u16::from_le_bytes([bytes[0], bytes[1]]);
-        bytes.copy_from_slice(&(value << shift).to_le_bytes());
-    }
-}
-
-fn yuv420_output_format(source: Pixel) -> (Pixel, u8) {
+fn yuv420_output_format(source: Pixel) -> Yuv420OutputFormat {
+    let planar = |pixel, bit_depth| Yuv420OutputFormat {
+        pixel,
+        bit_depth,
+        plane_layout: Yuv420PlaneLayout::Planar3,
+        high_bit_upper_aligned: false,
+    };
     match source {
-        Pixel::YUV420P9LE | Pixel::YUV420P9BE => (Pixel::YUV420P9LE, 9),
-        Pixel::YUV420P10LE | Pixel::YUV420P10BE | Pixel::P010LE | Pixel::P010BE => {
-            (Pixel::YUV420P10LE, 10)
-        }
-        Pixel::YUV420P12LE | Pixel::YUV420P12BE => (Pixel::YUV420P12LE, 12),
-        Pixel::YUV420P14LE | Pixel::YUV420P14BE => (Pixel::YUV420P14LE, 14),
-        Pixel::YUV420P16LE | Pixel::YUV420P16BE => (Pixel::YUV420P16LE, 16),
-        _ => (Pixel::YUV420P, 8),
+        Pixel::NV12 => Yuv420OutputFormat {
+            pixel: Pixel::NV12,
+            bit_depth: 8,
+            plane_layout: Yuv420PlaneLayout::SemiPlanar2,
+            high_bit_upper_aligned: false,
+        },
+        Pixel::P010LE | Pixel::P010BE => Yuv420OutputFormat {
+            pixel: Pixel::P010LE,
+            bit_depth: 10,
+            plane_layout: Yuv420PlaneLayout::SemiPlanar2,
+            high_bit_upper_aligned: true,
+        },
+        Pixel::YUV420P9LE | Pixel::YUV420P9BE => planar(Pixel::YUV420P9LE, 9),
+        Pixel::YUV420P10LE | Pixel::YUV420P10BE => planar(Pixel::YUV420P10LE, 10),
+        Pixel::YUV420P12LE | Pixel::YUV420P12BE => planar(Pixel::YUV420P12LE, 12),
+        Pixel::YUV420P14LE | Pixel::YUV420P14BE => planar(Pixel::YUV420P14LE, 14),
+        Pixel::YUV420P16LE | Pixel::YUV420P16BE => planar(Pixel::YUV420P16LE, 16),
+        _ => planar(Pixel::YUV420P, 8),
     }
 }
 
@@ -535,6 +592,8 @@ fn open_video_decoder(
     Ok((decoder, false))
 }
 
+type FrameArrivalNotify = Arc<dyn Fn() + Send + Sync>;
+
 /// decode 済み映像フレームの有界キューと EOF 状態。
 pub struct VideoPlaybackShared {
     queue: Mutex<VecDeque<TimedYuv420Frame>>,
@@ -547,9 +606,12 @@ pub struct VideoPlaybackShared {
     last_presented: Mutex<Option<TimedYuv420Frame>>,
     color_metadata: Mutex<VideoColorMetadata>,
     decode_write: Mutex<u64>,
+    hdr_compute_peak: AtomicBool,
+    frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
 }
 
 impl VideoPlaybackShared {
+    #[cfg(test)]
     fn new(params: VideoParams, color_metadata: VideoColorMetadata) -> Self {
         Self::with_cache_capacity(params, color_metadata, FRAME_CACHE_CAPACITY_BYTES)
     }
@@ -570,6 +632,8 @@ impl VideoPlaybackShared {
             last_presented: Mutex::new(None),
             color_metadata: Mutex::new(color_metadata),
             decode_write: Mutex::new(0),
+            hdr_compute_peak: AtomicBool::new(false),
+            frame_arrival_notify: Mutex::new(None),
         }
     }
 
@@ -580,6 +644,15 @@ impl VideoPlaybackShared {
             .expect("video color metadata poisoned")
     }
 
+    pub fn ensure_measured_peak_nits(&self, frame: &TimedYuv420Frame) -> Option<f64> {
+        if self.hdr_compute_peak() {
+            let metadata = self.color_metadata();
+            return frame
+                .measured_peak_nits_or_compute(|| measure_peak_nits(&frame.frame, &metadata));
+        }
+        frame.measured_peak_nits()
+    }
+
     pub fn measured_peak_nits(&self) -> Option<f64> {
         if let Some(frame) = self
             .step_frame
@@ -587,7 +660,7 @@ impl VideoPlaybackShared {
             .expect("step frame poisoned")
             .as_ref()
         {
-            return frame.measured_peak_nits;
+            return self.ensure_measured_peak_nits(frame);
         }
         if let Some(frame) = self
             .last_presented
@@ -595,9 +668,44 @@ impl VideoPlaybackShared {
             .expect("last presented poisoned")
             .as_ref()
         {
-            return frame.measured_peak_nits;
+            return self.ensure_measured_peak_nits(frame);
         }
         None
+    }
+
+    pub fn set_hdr_compute_peak(&self, enabled: bool) {
+        self.hdr_compute_peak.store(enabled, Ordering::Release);
+    }
+
+    pub fn hdr_compute_peak(&self) -> bool {
+        self.hdr_compute_peak.load(Ordering::Acquire)
+    }
+
+    pub fn set_frame_arrival_notify(&self, callback: Option<FrameArrivalNotify>) {
+        *self
+            .frame_arrival_notify
+            .lock()
+            .expect("frame arrival notify poisoned") = callback;
+    }
+
+    fn notify_frame_arrival(&self) {
+        let callback = self
+            .frame_arrival_notify
+            .lock()
+            .expect("frame arrival notify poisoned")
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    /// 表示対象になったフレームだけ HDR ピークを遅延計測し、clone 間キャッシュへ保存する。
+    fn prepare_display_frame(&self, frame: TimedYuv420Frame) -> TimedYuv420Frame {
+        if self.hdr_compute_peak() {
+            let metadata = self.color_metadata();
+            frame.measured_peak_nits_or_compute(|| measure_peak_nits(&frame.frame, &metadata));
+        }
+        frame
     }
 
     fn update_color_metadata(&self, metadata: VideoColorMetadata) {
@@ -709,7 +817,7 @@ impl VideoPlaybackShared {
             .expect("step frame poisoned")
             .as_ref()
         {
-            return Some(frame.clone());
+            return Some(self.prepare_display_frame(frame.clone()));
         }
         let cache_frame = self
             .frame_cache
@@ -750,7 +858,7 @@ impl VideoPlaybackShared {
                 || self.is_eof()
                 || has_future_frame;
             if reached {
-                return Some(frame);
+                return Some(self.prepare_display_frame(frame));
             }
         }
         self.last_presented
@@ -758,11 +866,28 @@ impl VideoPlaybackShared {
             .expect("last presented poisoned")
             .as_ref()
             .cloned()
+            .map(|frame| self.prepare_display_frame(frame))
     }
 
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
     pub fn present_step_frame(&self, frame: TimedYuv420Frame) {
         *self.step_frame.lock().expect("step frame poisoned") = Some(frame);
+        self.notify_frame_arrival();
+    }
+
+    pub fn has_step_frame(&self) -> bool {
+        self.step_frame
+            .lock()
+            .expect("step frame poisoned")
+            .is_some()
+    }
+
+    pub fn front_pts_seconds(&self) -> Option<f64> {
+        self.queue
+            .lock()
+            .expect("video queue poisoned")
+            .front()
+            .map(|frame| frame.pts_seconds)
     }
 
     pub fn params(&self) -> VideoParams {
@@ -785,11 +910,19 @@ impl VideoPlaybackShared {
         self.error.lock().expect("video error poisoned").clone()
     }
 
+    /// 非表示窓では redraw が走らないため、保留されたコマ送り枠と
+    /// 期限到来した通常キューを続けて消費し、復帰時へ残す最新表示だけを返す。
+    pub fn take_latest_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
+        let first = self.take_due_frame(master_seconds)?;
+        Some(self.take_due_frame(master_seconds).unwrap_or(first))
+    }
+
     /// 音声マスタークロックに追いついた最新フレームを取り出す。
     /// 表示できなかった古いフレーム数を dropped_frames へ加算する。
     /// コマ送りで差し込まれたフレームはマスタークロックより優先される。
     pub fn take_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
         if let Some(frame) = self.step_frame.lock().expect("step frame poisoned").take() {
+            let frame = self.prepare_display_frame(frame);
             *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
             return Some(frame);
         }
@@ -801,9 +934,9 @@ impl VideoPlaybackShared {
             self.dropped_frames
                 .fetch_add(selection.dropped_before_present as u64, Ordering::AcqRel);
         }
-        *self.last_presented.lock().expect("last presented poisoned") =
-            Some(selection.frame.clone());
-        Some(selection.frame)
+        let frame = self.prepare_display_frame(selection.frame);
+        *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
+        Some(frame)
     }
 
     pub fn cache_capacity_bytes(&self) -> usize {
@@ -837,10 +970,15 @@ impl VideoPlaybackShared {
             .lock()
             .expect("frame cache poisoned")
             .push(frame.clone());
-        self.queue
-            .lock()
-            .expect("video queue poisoned")
-            .push_back(frame);
+        let woke_empty_queue = {
+            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let was_empty = queue.is_empty();
+            queue.push_back(frame);
+            was_empty
+        };
+        if woke_empty_queue {
+            self.notify_frame_arrival();
+        }
     }
 
     fn clear(&self) {
@@ -909,10 +1047,30 @@ impl VideoPlaybackHandle {
         cancel: Option<Arc<AtomicBool>>,
         hwdec: HwDecodeMode,
     ) -> Result<Self, YtbError> {
+        Self::start_input_with_cancel_and_cache_capacity(
+            input,
+            start_seconds,
+            cancel,
+            hwdec,
+            FRAME_CACHE_CAPACITY_BYTES,
+        )
+    }
+
+    pub fn start_input_with_cancel_and_cache_capacity(
+        input: MediaInput,
+        start_seconds: f64,
+        cancel: Option<Arc<AtomicBool>>,
+        hwdec: HwDecodeMode,
+        cache_capacity_bytes: usize,
+    ) -> Result<Self, YtbError> {
         let probe = probe_video_input_with_cancel(&input, cancel)?;
         let handle = Self {
             input,
-            shared: Arc::new(VideoPlaybackShared::new(probe.params, probe.color_metadata)),
+            shared: Arc::new(VideoPlaybackShared::with_cache_capacity(
+                probe.params,
+                probe.color_metadata,
+                cache_capacity_bytes,
+            )),
             task: Mutex::new(None),
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
@@ -1322,15 +1480,10 @@ fn drain_video_frames(
                 if frame_metadata != prior_metadata {
                     shared.update_color_metadata_for_generation(frame_metadata, generation);
                 }
-                let measured_peak_nits = measure_peak_nits(&yuv, &frame_metadata);
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let timed_frame = TimedYuv420Frame {
-                    pts_seconds,
-                    frame: yuv,
-                    measured_peak_nits,
-                };
+                let timed_frame = TimedYuv420Frame::new(pts_seconds, yuv);
                 if pts_seconds + frame_duration < timeline.start_seconds {
                     // コマ送りの再整列では、シーク目標より前の GOP 先行フレームを
                     // 逆コマ送り用にキャッシュへ積む。ただし容量で保持できる枚数分の
@@ -1394,9 +1547,9 @@ fn convert_frame_to_yuv420(
     scaler_state: &mut Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
     fallback_sar: (u32, u32),
 ) -> Result<Yuv420Frame, YtbError> {
-    let (target_format, bit_depth) = yuv420_output_format(frame.format());
-    if frame.format() == target_format {
-        return copy_yuv420_frame(frame, bit_depth, fallback_sar);
+    let output = yuv420_output_format(frame.format());
+    if frame.format() == output.pixel {
+        return copy_yuv420_frame(frame, output, fallback_sar);
     }
     let key = (frame.format(), frame.width(), frame.height());
     if scaler_state
@@ -1406,7 +1559,7 @@ fn convert_frame_to_yuv420(
         let scaler = ffmpeg::software::converter(
             (frame.width(), frame.height()),
             frame.format(),
-            target_format,
+            output.pixel,
         )?;
         *scaler_state = Some((frame.format(), frame.width(), frame.height(), scaler));
     }
@@ -1416,7 +1569,7 @@ fn convert_frame_to_yuv420(
     let effective_sar = effective_frame_sample_aspect_ratio(frame, fallback_sar);
     let mut converted = Video::empty();
     scaler.run(frame, &mut converted)?;
-    copy_yuv420_frame(&converted, bit_depth, effective_sar)
+    copy_yuv420_frame(&converted, output, effective_sar)
 }
 
 fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {
@@ -1436,6 +1589,14 @@ mod tests {
     use super::*;
     use crate::model::select_due_frame;
 
+    fn test_yuv_frame() -> Yuv420Frame {
+        Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![0; 4], vec![128; 1], vec![128; 1])
+    }
+
+    fn test_timed_frame(pts_seconds: f64) -> TimedYuv420Frame {
+        TimedYuv420Frame::new(pts_seconds, test_yuv_frame())
+    }
+
     #[test]
     fn copy_plane_removes_stride_padding() {
         let mut frame = Video::new(Pixel::YUV420P, 4, 2);
@@ -1445,25 +1606,63 @@ mod tests {
         padded[..4].copy_from_slice(&[1, 2, 3, 4]);
         padded[stride..stride + 4].copy_from_slice(&[5, 6, 7, 8]);
         frame.data_mut(0)[..padded.len()].copy_from_slice(&padded);
-        assert_eq!(copy_plane(&frame, 0, 4, 2, 8), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            copy_plane(&frame, 0, 4, 2, 8, 1),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn p9d_hidden_001_latest_due_frame_collapses_step_and_queue() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata::default(),
+            1024,
+        );
+        shared.present_step_frame(test_timed_frame(0.05));
+        shared.push_frame(test_timed_frame(0.0));
+        shared.push_frame(test_timed_frame(0.1));
+
+        let frame = shared
+            .take_latest_due_frame(0.2)
+            .expect("step と期限到来 queue から最新フレームを取得できる");
+        assert_eq!(frame.pts_seconds, 0.1);
+        assert!(!shared.has_step_frame());
+        assert_eq!(shared.queue_len(), 0);
+    }
+
+    #[test]
+    fn p9d_hidden_002_latest_due_frame_keeps_step_when_queue_is_not_due() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata::default(),
+            1024,
+        );
+        shared.present_step_frame(test_timed_frame(0.05));
+        shared.push_frame(test_timed_frame(1.0));
+
+        let frame = shared
+            .take_latest_due_frame(0.2)
+            .expect("期限未到達 queue だけのときは step フレームを取得できる");
+        assert_eq!(frame.pts_seconds, 0.05);
+        assert_eq!(shared.queue_len(), 1);
     }
 
     #[test]
     fn due_frame_selection_drops_only_undisplayed_old_frames() {
-        let make = |pts_seconds| TimedYuv420Frame {
-            pts_seconds,
-            measured_peak_nits: None,
-            frame: Yuv420Frame {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; 4],
-                u: vec![128; 1],
-                v: vec![128; 1],
-            },
-        };
+        let make = test_timed_frame;
         let mut queue = VecDeque::from([make(0.0), make(0.1), make(0.2), make(1.0)]);
         let selected = select_due_frame(&mut queue, 0.21, 0.1).expect("due frame");
         assert_eq!(selected.frame.pts_seconds, 0.2);
@@ -1482,40 +1681,14 @@ mod tests {
 
     #[test]
     fn due_frame_selection_keeps_future_frame() {
-        let make = |pts_seconds| TimedYuv420Frame {
-            pts_seconds,
-            measured_peak_nits: None,
-            frame: Yuv420Frame {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; 4],
-                u: vec![128; 1],
-                v: vec![128; 1],
-            },
-        };
+        let make = test_timed_frame;
         let mut queue = VecDeque::from([make(1.0)]);
         assert!(select_due_frame(&mut queue, 0.2, 0.1).is_none());
         assert_eq!(queue.len(), 1);
     }
     #[test]
     fn p5_shot_001_evicted_current_frame_is_recovered_from_last_presented() {
-        let make = |pts_seconds| TimedYuv420Frame {
-            pts_seconds,
-            measured_peak_nits: None,
-            frame: Yuv420Frame {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; 4],
-                u: vec![128; 1],
-                v: vec![128; 1],
-            },
-        };
+        let make = test_timed_frame;
         let shared = VideoPlaybackShared::with_cache_capacity(
             VideoParams {
                 width: 2,
@@ -1539,20 +1712,7 @@ mod tests {
 
     #[test]
     fn p5_shot_002_end_of_stream_and_long_frame_interval_remain_visible() {
-        let make = |pts_seconds| TimedYuv420Frame {
-            pts_seconds,
-            measured_peak_nits: None,
-            frame: Yuv420Frame {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; 4],
-                u: vec![128; 1],
-                v: vec![128; 1],
-            },
-        };
+        let make = test_timed_frame;
         let params = VideoParams {
             width: 2,
             height: 2,
@@ -1582,19 +1742,8 @@ mod tests {
 
     #[test]
     fn measured_peak_stays_attached_to_each_frame() {
-        let make = |pts_seconds, measured_peak_nits| TimedYuv420Frame {
-            pts_seconds,
-            measured_peak_nits: Some(measured_peak_nits),
-            frame: Yuv420Frame {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; 4],
-                u: vec![128; 1],
-                v: vec![128; 1],
-            },
+        let make = |pts_seconds, measured_peak_nits| {
+            TimedYuv420Frame::with_measured_peak(pts_seconds, test_yuv_frame(), measured_peak_nits)
         };
         let shared = VideoPlaybackShared::with_cache_capacity(
             VideoParams {
@@ -1611,15 +1760,21 @@ mod tests {
         shared.push_frame(make(0.1, 4000.0));
 
         assert_eq!(
-            shared.frame_for_screenshot(0.0).unwrap().measured_peak_nits,
+            shared
+                .frame_for_screenshot(0.0)
+                .unwrap()
+                .measured_peak_nits(),
             Some(100.0)
         );
         assert_eq!(
-            shared.frame_for_screenshot(0.1).unwrap().measured_peak_nits,
+            shared
+                .frame_for_screenshot(0.1)
+                .unwrap()
+                .measured_peak_nits(),
             Some(4000.0)
         );
         assert_eq!(
-            shared.take_due_frame(0.1).unwrap().measured_peak_nits,
+            shared.take_due_frame(0.1).unwrap().measured_peak_nits(),
             Some(4000.0)
         );
         assert_eq!(shared.measured_peak_nits(), Some(4000.0));
@@ -1638,20 +1793,7 @@ mod tests {
             VideoColorMetadata::default(),
             1024,
         );
-        let frame = TimedYuv420Frame {
-            pts_seconds: 0.0,
-            measured_peak_nits: None,
-            frame: Yuv420Frame {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; 4],
-                u: vec![128; 1],
-                v: vec![128; 1],
-            },
-        };
+        let frame = test_timed_frame(0.0);
         let stale_generation = shared.decode_generation();
         shared.invalidate_decode_generation();
 
@@ -1760,5 +1902,29 @@ mod tests {
             seek_timestamp_seconds(0.0, ffmpeg::Rational(1, 1000), ffmpeg::ffi::AV_NOPTS_VALUE),
             0
         );
+    }
+
+    #[test]
+    fn p9d_hdr_001_enabling_compute_peak_measures_currently_presented_frame() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata {
+                color_space: YuvColorSpace::Bt2020,
+                transfer: HdrTransfer::Pq,
+                ..VideoColorMetadata::default()
+            },
+            1024,
+        );
+        shared.push_frame(test_timed_frame(0.0));
+        assert!(shared.take_due_frame(0.0).is_some());
+        assert_eq!(shared.measured_peak_nits(), None);
+        shared.set_hdr_compute_peak(true);
+        assert!(shared.measured_peak_nits().is_some());
     }
 }

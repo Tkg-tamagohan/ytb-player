@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// FFmpeg へ渡す 1 入力の場所、HTTP ヘッダ、lavf オプション。
@@ -345,9 +345,19 @@ impl StreamingPcmBuffer {
     }
 }
 
-/// YUV420P の映像フレーム。
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+/// YUV420 の平面配置。`SemiPlanar2` は NV12/P010LE のように
+/// Y 平面とインターリーブ UV 平面を持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Yuv420PlaneLayout {
+    Planar3,
+    SemiPlanar2,
+}
+
+/// YUV420 の映像フレーム。
 /// 8bit では 1 画素 1 バイト、9bit 超では little-endian の 1 画素 2 バイトで保持する。
-/// 9bit 超の値は 16bit 正規化へ左詰めし、下位 bit を丸めず decode 時の色深度を保つ。
+/// 平面本体は `Arc<[u8]>` で共有し、clone は参照カウント操作だけで完了する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Yuv420Frame {
     pub width: u32,
@@ -355,12 +365,76 @@ pub struct Yuv420Frame {
     pub bit_depth: u8,
     pub sar_num: u32,
     pub sar_den: u32,
-    pub y: Vec<u8>,
-    pub u: Vec<u8>,
-    pub v: Vec<u8>,
+    pub frame_id: u64,
+    pub plane_layout: Yuv420PlaneLayout,
+    /// 9bit 超で上位詰め（P010LE など）なら true。planar 9〜16bit は通常 false で下位詰め。
+    pub high_bit_upper_aligned: bool,
+    pub y: Arc<[u8]>,
+    pub u: Arc<[u8]>,
+    pub v: Arc<[u8]>,
+    pub uv: Arc<[u8]>,
 }
 
 impl Yuv420Frame {
+    pub fn next_frame_id() -> u64 {
+        NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_planar(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            frame_id: Self::next_frame_id(),
+            plane_layout: Yuv420PlaneLayout::Planar3,
+            high_bit_upper_aligned,
+            y: y.into(),
+            u: u.into(),
+            v: v.into(),
+            uv: Arc::from([]),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_semi_planar(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        sar_num: u32,
+        sar_den: u32,
+        high_bit_upper_aligned: bool,
+        y: Vec<u8>,
+        uv: Vec<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            frame_id: Self::next_frame_id(),
+            plane_layout: Yuv420PlaneLayout::SemiPlanar2,
+            high_bit_upper_aligned,
+            y: y.into(),
+            u: Arc::from([]),
+            v: Arc::from([]),
+            uv: uv.into(),
+        }
+    }
+
     pub fn display_aspect_ratio(&self) -> f64 {
         display_aspect_ratio(self.width, self.height, self.sar_num, self.sar_den)
     }
@@ -409,12 +483,20 @@ impl Yuv420Frame {
             .ok_or_else(|| {
                 crate::error::YtbError::InvalidInput("YUV420  chroma 寸法が大きすぎます".into())
             })?;
-        if self.y.len() != y_len || self.u.len() != c_len || self.v.len() != c_len {
+        let valid = match self.plane_layout {
+            Yuv420PlaneLayout::Planar3 => {
+                self.y.len() == y_len && self.u.len() == c_len && self.v.len() == c_len
+            }
+            Yuv420PlaneLayout::SemiPlanar2 => self.y.len() == y_len && self.uv.len() == c_len * 2,
+        };
+        if !valid {
             return Err(crate::error::YtbError::InvalidInput(format!(
-                "YUV420 平面長が不正です: y={}（期待 {y_len}）、u={}、v={}（期待 {c_len}）",
+                "YUV420 平面長が不正です: layout={:?}, y={}（期待 {y_len}）、u={}、v={}、uv={}（planar 期待 {c_len}）",
+                self.plane_layout,
                 self.y.len(),
                 self.u.len(),
-                self.v.len()
+                self.v.len(),
+                self.uv.len()
             )));
         }
         Ok(())
@@ -428,8 +510,18 @@ impl Yuv420Frame {
         }
     }
 
+    /// 16bit テクスチャ正規化値を符号深度の 0.0〜1.0 へ直す係数。
+    /// 下位詰め 10/12bit planar だけ 1.0 より大きく、8bit と上位詰め P010LE は 1.0。
+    pub fn sample_scale(&self) -> f32 {
+        if self.bit_depth <= 8 || self.bit_depth >= 16 || self.high_bit_upper_aligned {
+            return 1.0;
+        }
+        let max_code = (1_u32 << self.bit_depth) - 1;
+        65535.0 / max_code as f32
+    }
+
     /// 最大符号を 0.0〜1.0 の正規化値で返す。
-    /// 9bit 超は little-endian 16bit 左詰め表現を読む。
+    /// 下位詰め 9bit 超は符号深度に応じて拡大し、上位詰め P010LE は 16bit 正規化値を読む。
     pub fn max_normalized_sample(&self, plane: &[u8]) -> Option<f64> {
         if self.bit_depth <= 8 {
             return plane.iter().copied().max().map(|v| f64::from(v) / 255.0);
@@ -440,7 +532,40 @@ impl Yuv420Frame {
             .iter()
             .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
             .max()
-            .map(|v| f64::from(v) / 65535.0)
+            .map(|v| (f64::from(v) / 65535.0 * f64::from(self.sample_scale())).min(1.0))
+    }
+
+    /// 4x4 ストライド標本化した Y 平面の最大符号を返す。
+    pub fn max_normalized_luma_strided(&self) -> Option<f64> {
+        if self.bit_depth <= 8 {
+            let mut max_value = None::<u8>;
+            for row in (0..self.height).step_by(4) {
+                let row_start = (row * self.width) as usize;
+                for x in (0..self.width).step_by(4) {
+                    let value = *self.y.get(row_start + x as usize)?;
+                    max_value = Some(max_value.map_or(value, |current| current.max(value)));
+                }
+            }
+            return max_value.map(|value| f64::from(value) / 255.0);
+        }
+        let width = self.width as usize;
+        let mut max_value = None::<u16>;
+        for row in (0..self.height).step_by(4) {
+            for x in (0..self.width).step_by(4) {
+                let sample = (row as usize * width + x as usize) * 2;
+                let bytes = self.y.get(sample..sample + 2)?;
+                let value = u16::from_le_bytes([bytes[0], bytes[1]]);
+                max_value = Some(max_value.map_or(value, |current| current.max(value)));
+            }
+        }
+        max_value.map(|v| (f64::from(v) / 65535.0 * f64::from(self.sample_scale())).min(1.0))
+    }
+
+    pub fn plane_bytes(&self) -> usize {
+        match self.plane_layout {
+            Yuv420PlaneLayout::Planar3 => self.y.len() + self.u.len() + self.v.len(),
+            Yuv420PlaneLayout::SemiPlanar2 => self.y.len() + self.uv.len(),
+        }
     }
 }
 
@@ -529,7 +654,7 @@ impl FrameCache {
     }
 
     fn frame_bytes(frame: &Yuv420Frame) -> usize {
-        frame.y.len() + frame.u.len() + frame.v.len()
+        frame.plane_bytes()
     }
 
     /// フレームを追加する。容量超過分は古い順に eviction する。
@@ -594,12 +719,67 @@ impl FrameCache {
     }
 }
 
-/// PTS を付けた 8bit YUV420P 映像フレーム。
-#[derive(Debug, Clone, PartialEq)]
+/// PTS を付けた YUV420 映像フレーム。
+/// HDR ピーク実測値だけは clone 間で共有し、表示対象になった最初の 1 回だけ計算する。
+#[derive(Debug, Clone)]
 pub struct TimedYuv420Frame {
     pub pts_seconds: f64,
     pub frame: Yuv420Frame,
-    pub measured_peak_nits: Option<f64>,
+    measured_peak_nits: Arc<Mutex<Option<Option<f64>>>>,
+}
+
+impl TimedYuv420Frame {
+    pub fn new(pts_seconds: f64, frame: Yuv420Frame) -> Self {
+        Self {
+            pts_seconds,
+            frame,
+            measured_peak_nits: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_measured_peak(pts_seconds: f64, frame: Yuv420Frame, peak_nits: f64) -> Self {
+        let frame = Self::new(pts_seconds, frame);
+        frame.set_measured_peak_nits(Some(peak_nits));
+        frame
+    }
+
+    pub fn measured_peak_nits(&self) -> Option<f64> {
+        let cache = *self
+            .measured_peak_nits
+            .lock()
+            .expect("measured peak cache poisoned");
+        cache.flatten()
+    }
+
+    pub fn set_measured_peak_nits(&self, peak_nits: Option<f64>) {
+        *self
+            .measured_peak_nits
+            .lock()
+            .expect("measured peak cache poisoned") = Some(peak_nits);
+    }
+
+    /// 未計算なら `compute` を 1 回だけ評価し、clone 間で共有されるキャッシュへ保存する。
+    pub fn measured_peak_nits_or_compute(
+        &self,
+        compute: impl FnOnce() -> Option<f64>,
+    ) -> Option<f64> {
+        let mut cache = self
+            .measured_peak_nits
+            .lock()
+            .expect("measured peak cache poisoned");
+        if cache.is_none() {
+            *cache = Some(compute());
+        }
+        (*cache).flatten()
+    }
+}
+
+impl PartialEq for TimedYuv420Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.pts_seconds == other.pts_seconds
+            && self.frame == other.frame
+            && self.measured_peak_nits() == other.measured_peak_nits()
+    }
 }
 
 /// 無効または未定義の SAR を正方形画素へ正規化する。
@@ -716,20 +896,20 @@ mod frame_cache_tests {
     fn frame(pts: f64, width: u32, height: u32) -> TimedYuv420Frame {
         let y_size = (width * height) as usize;
         let chroma = y_size / 4;
-        TimedYuv420Frame {
-            measured_peak_nits: None,
-            frame: Yuv420Frame {
+        TimedYuv420Frame::new(
+            pts,
+            Yuv420Frame::new_planar(
                 width,
                 height,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; y_size],
-                u: vec![0; chroma],
-                v: vec![0; chroma],
-            },
-            pts_seconds: pts,
-        }
+                8,
+                1,
+                1,
+                false,
+                vec![0; y_size],
+                vec![0; chroma],
+                vec![0; chroma],
+            ),
+        )
     }
 
     #[test]
@@ -801,20 +981,10 @@ mod frame_cache_tests {
     #[test]
     fn p4_cache_005_duplicate_pts_push_is_skipped() {
         let mut cache = FrameCache::new(1024 * 1024);
-        let frame = TimedYuv420Frame {
-            pts_seconds: 0.5,
-            measured_peak_nits: None,
-            frame: Yuv420Frame {
-                width: 2,
-                height: 2,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![0; 4],
-                u: vec![0; 1],
-                v: vec![0; 1],
-            },
-        };
+        let frame = TimedYuv420Frame::new(
+            0.5,
+            Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![0; 4], vec![0; 1], vec![0; 1]),
+        );
         cache.push(frame.clone());
         cache.push(frame);
         assert_eq!(cache.len(), 1, "同一 pts の重複投入はスキップされるべき");
@@ -828,18 +998,32 @@ mod tests {
     #[test]
     fn validate_rejects_zero_dimensions() {
         for (width, height) in [(0, 1), (1, 0), (0, 0)] {
-            let frame = Yuv420Frame {
-                width,
-                height,
-                bit_depth: 8,
-                sar_num: 1,
-                sar_den: 1,
-                y: vec![],
-                u: vec![],
-                v: vec![],
-            };
+            let frame =
+                Yuv420Frame::new_planar(width, height, 8, 1, 1, false, vec![], vec![], vec![]);
             assert!(frame.validate().is_err());
         }
+    }
+
+    #[test]
+    fn p9d_frame_001_clone_shares_plane_buffers_without_copying() {
+        let frame =
+            Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![1, 2, 3, 4], vec![5], vec![6]);
+        let cloned = frame.clone();
+        assert_eq!(frame.y.as_ptr(), cloned.y.as_ptr());
+        assert_eq!(frame.u.as_ptr(), cloned.u.as_ptr());
+        assert_eq!(frame.v.as_ptr(), cloned.v.as_ptr());
+        assert_eq!(cloned.frame_id, frame.frame_id);
+    }
+
+    #[test]
+    fn p9d_frame_002_timed_clone_shares_peak_measurement_cache() {
+        let frame = TimedYuv420Frame::new(
+            0.0,
+            Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![0; 4], vec![0], vec![0]),
+        );
+        let cloned = frame.clone();
+        frame.set_measured_peak_nits(Some(123.0));
+        assert_eq!(cloned.measured_peak_nits(), Some(123.0));
     }
 
     #[test]
@@ -858,16 +1042,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_huge_dimensions() {
-        let frame = Yuv420Frame {
-            width: u32::MAX,
-            height: 2,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![],
-            u: vec![],
-            v: vec![],
-        };
+        let frame = Yuv420Frame::new_planar(u32::MAX, 2, 8, 1, 1, false, vec![], vec![], vec![]);
         assert!(frame.validate().is_err());
     }
 

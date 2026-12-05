@@ -104,6 +104,7 @@ fn p7_hdr_001_probe_interprets_bt2020_pq_metadata() {
 
     let playback = VideoPlaybackHandle::start(&input, 0.0).unwrap();
     let shared = playback.shared();
+    shared.set_hdr_compute_peak(true);
     wait_until(
         || shared.queue_len() > 0 || shared.error().is_some(),
         "HDR 入力の最初のフレームを decode スレッドで得られること",
@@ -114,9 +115,12 @@ fn p7_hdr_001_probe_interprets_bt2020_pq_metadata() {
         .take_due_frame(0.0)
         .expect("最初の表示フレームを取得できること");
     assert!(first_frame
-        .measured_peak_nits
+        .measured_peak_nits()
         .is_some_and(|peak| peak > 0.0));
-    assert_eq!(shared.measured_peak_nits(), first_frame.measured_peak_nits);
+    assert_eq!(
+        shared.measured_peak_nits(),
+        first_frame.measured_peak_nits()
+    );
 }
 
 #[test]
@@ -257,6 +261,7 @@ fn p7_hdr_009_measured_peak_is_attached_to_each_decoded_frame() {
     generate_hdr_brightness_steps(&input);
     let playback = VideoPlaybackHandle::start(&input, 0.0).unwrap();
     let shared = playback.shared();
+    shared.set_hdr_compute_peak(true);
     wait_until(
         || shared.is_eof() || shared.error().is_some(),
         "明暗が変化する HDR 入力を EOF まで decode できること",
@@ -269,9 +274,9 @@ fn p7_hdr_009_measured_peak_is_attached_to_each_decoded_frame() {
     let bright = shared
         .frame_for_screenshot(0.2)
         .expect("明るい後続フレームを取得できること");
-    let dark_peak = dark.measured_peak_nits.expect("暗いフレームの実測ピーク");
+    let dark_peak = dark.measured_peak_nits().expect("暗いフレームの実測ピーク");
     let bright_peak = bright
-        .measured_peak_nits
+        .measured_peak_nits()
         .expect("明るいフレームの実測ピーク");
     assert!(
         bright_peak > dark_peak * 10.0,
@@ -280,16 +285,17 @@ fn p7_hdr_009_measured_peak_is_attached_to_each_decoded_frame() {
 }
 
 fn neutral_pq_frame(y_value: u8) -> ytb_player::model::Yuv420Frame {
-    ytb_player::model::Yuv420Frame {
-        width: 2,
-        height: 2,
-        bit_depth: 8,
-        sar_num: 1,
-        sar_den: 1,
-        y: vec![y_value; 4],
-        u: vec![128],
-        v: vec![128],
-    }
+    ytb_player::model::Yuv420Frame::new_planar(
+        2,
+        2,
+        8,
+        1,
+        1,
+        false,
+        vec![y_value; 4],
+        vec![128],
+        vec![128],
+    )
 }
 
 #[test]

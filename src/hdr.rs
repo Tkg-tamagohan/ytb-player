@@ -214,7 +214,7 @@ pub fn measure_peak_nits(frame: &Yuv420Frame, metadata: &VideoColorMetadata) -> 
     if !metadata.is_hdr() {
         return None;
     }
-    let normalized_max = frame.max_normalized_sample(&frame.y)?;
+    let normalized_max = frame.max_normalized_luma_strided()?;
     let encoded = normalized_luma(normalized_max, metadata.range, frame.bit_depth);
     match metadata.transfer {
         HdrTransfer::Sdr => None,
@@ -302,16 +302,17 @@ mod tests {
 
     #[test]
     fn pq_peak_measurement_interprets_limited_range() {
-        let frame = Yuv420Frame {
-            width: 2,
-            height: 2,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![235, 128, 128, 128],
-            u: vec![128],
-            v: vec![128],
-        };
+        let frame = Yuv420Frame::new_planar(
+            2,
+            2,
+            8,
+            1,
+            1,
+            false,
+            vec![235, 128, 128, 128],
+            vec![128],
+            vec![128],
+        );
         let metadata = VideoColorMetadata {
             color_space: YuvColorSpace::Bt2020,
             transfer: HdrTransfer::Pq,
@@ -323,16 +324,17 @@ mod tests {
 
     #[test]
     fn hlg_peak_measurement_is_finite() {
-        let frame = Yuv420Frame {
-            width: 2,
-            height: 2,
-            bit_depth: 8,
-            sar_num: 1,
-            sar_den: 1,
-            y: vec![235, 128, 128, 128],
-            u: vec![128],
-            v: vec![128],
-        };
+        let frame = Yuv420Frame::new_planar(
+            2,
+            2,
+            8,
+            1,
+            1,
+            false,
+            vec![235, 128, 128, 128],
+            vec![128],
+            vec![128],
+        );
         let metadata = VideoColorMetadata {
             color_space: YuvColorSpace::Bt2020,
             transfer: HdrTransfer::Hlg,
@@ -345,16 +347,17 @@ mod tests {
     #[test]
     fn p8_hw_010_10bit_limited_white_reaches_pq_peak() {
         let code = 940_u16 << 6;
-        let frame = Yuv420Frame {
-            width: 2,
-            height: 2,
-            bit_depth: 10,
-            sar_num: 1,
-            sar_den: 1,
-            y: code.to_le_bytes().repeat(4),
-            u: vec![0, 128],
-            v: vec![0, 128],
-        };
+        let frame = Yuv420Frame::new_planar(
+            2,
+            2,
+            10,
+            1,
+            1,
+            true,
+            code.to_le_bytes().repeat(4),
+            vec![0, 128],
+            vec![0, 128],
+        );
         let metadata = VideoColorMetadata {
             color_space: YuvColorSpace::Bt2020,
             transfer: HdrTransfer::Pq,
