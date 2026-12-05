@@ -139,7 +139,9 @@ impl HwDecodeMode {
             "d3d11va-copy" | "dxva2-copy" => Some(Self::D3d11vaCopy),
             "nvdec-copy" | "cuda-copy" => Some(Self::NvdecCopy),
             "vulkan-copy" => Some(Self::VulkanCopy),
-            "d3d11va" | "dxva2" | "nvdec" | "cuda" | "vulkan" => Some(Self::ZeroCopyExperimental),
+            "d3d11va" | "dxva2" | "nvdec" | "cuda" | "vulkan" | "zero-copy-experimental" => {
+                Some(Self::ZeroCopyExperimental)
+            }
             _ => None,
         }
     }
@@ -790,6 +792,13 @@ mod tests {
             };
             assert!(frame.validate().is_err());
         }
+    }
+
+    #[test]
+    fn p8_hw_011_zero_copy_experimental_value_roundtrips() {
+        let mode = HwDecodeMode::parse("zero-copy-experimental").unwrap();
+        assert_eq!(mode, HwDecodeMode::ZeroCopyExperimental);
+        assert_eq!(mode.as_mpv_name(), "zero-copy-experimental");
     }
 
     #[test]

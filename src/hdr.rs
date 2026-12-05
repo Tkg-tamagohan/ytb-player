@@ -131,11 +131,18 @@ impl VideoColorMetadata {
     }
 }
 
-/// 正規化輝度符号（0.0〜1.0）を映像 range に従って展開する。
-pub fn normalized_luma(y: f64, range: VideoColorRange) -> f64 {
+/// 正規化輝度符号（0.0〜1.0）を映像 range と量子化 bit 深度に従って展開する。
+pub fn normalized_luma(y: f64, range: VideoColorRange, bit_depth: u8) -> f64 {
     match range {
         VideoColorRange::Full => y,
-        VideoColorRange::Limited => ((y * 255.0 - 16.0) / 219.0).clamp(0.0, 1.0),
+        VideoColorRange::Limited => {
+            let bit_depth = bit_depth.clamp(8, 16);
+            let quantum = 2_f64.powi(i32::from(bit_depth) - 8);
+            let max_code = 2_f64.powi(i32::from(bit_depth)) - 1.0;
+            let black = 16.0 * quantum / max_code;
+            let white = 235.0 * quantum / max_code;
+            ((y - black) / (white - black)).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -172,7 +179,7 @@ pub fn measure_peak_nits(frame: &Yuv420Frame, metadata: &VideoColorMetadata) -> 
         return None;
     }
     let normalized_max = frame.max_normalized_sample(&frame.y)?;
-    let encoded = normalized_luma(normalized_max, metadata.range);
+    let encoded = normalized_luma(normalized_max, metadata.range, frame.bit_depth);
     match metadata.transfer {
         HdrTransfer::Sdr => None,
         HdrTransfer::Pq => Some(pq_eotf_nits(encoded)),
@@ -289,6 +296,29 @@ mod tests {
         };
         let peak = measure_peak_nits(&frame, &metadata).unwrap();
         assert!(peak.is_finite() && peak > 0.0, "peak={peak}");
+    }
+
+    #[test]
+    fn p8_hw_010_10bit_limited_white_reaches_pq_peak() {
+        let code = 940_u16 << 6;
+        let frame = Yuv420Frame {
+            width: 2,
+            height: 2,
+            bit_depth: 10,
+            y: code.to_le_bytes().repeat(4),
+            u: vec![0, 128],
+            v: vec![0, 128],
+        };
+        let metadata = VideoColorMetadata {
+            color_space: YuvColorSpace::Bt2020,
+            transfer: HdrTransfer::Pq,
+            ..VideoColorMetadata::default()
+        };
+        let peak = measure_peak_nits(&frame, &metadata).unwrap();
+        assert!(
+            (9900.0..=10_000.0).contains(&peak),
+            "10bit limited range の基準白を約 10000 nit として測定すること: {peak}"
+        );
     }
 
     #[test]
