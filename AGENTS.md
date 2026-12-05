@@ -16,7 +16,7 @@
 
 ## アーキテクチャとライセンスの恒久ルール
 
-1. **3 層一方向モジュール依存**：`src/` 配下の依存方向は「上位層（`main`, `lib`, `cli`, `ipc`, `session`）→ ドメイン層（`demux`, `decode`, `clock`, `audio`, `render`, `subtitle`, `window`, `ytdl`, `ffmpeg`）→ 下位共有層（`model`, `protocol`, `ringbuf`, `error`）」の一方向のみとする。下位共有層からの逆参照、ドメイン層から上位層への逆参照、および同一層内を含む 2 ノード以上の循環依存を禁止する（`scripts/check_consistency.py` で機械検証する）。
+1. **3 層一方向モジュール依存**：`src/` 配下の依存方向は「上位層（`main`, `lib`, `cli`, `ipc`, `session`）→ ドメイン層（`demux`, `decode`, `clock`, `audio`, `render`, `subtitle`, `window`, `ytdl`, `ffmpeg`, `hdr`）→ 下位共有層（`model`, `protocol`, `ringbuf`, `error`）」の一方向のみとする。下位共有層からの逆参照、ドメイン層から上位層への逆参照、および同一層内を含む 2 ノード以上の循環依存を禁止する（`scripts/check_consistency.py` で機械検証する）。
 2. **LGPLv2.1+ 動的リンク厳守**：FFmpeg は必ず LGPL 版共有ライブラリ（動的リンク）を使用し、`--enable-gpl` や `--enable-nonfree` を含むビルドをリンク・同梱してはならない。FFmpeg をソースからビルドする処理を CI やスクリプトに入れてはならない。
 3. **ヘッドレス自動テスト必須**：クラウド Linux VM（物理 GPU・物理スピーカー不在）でも CI で全ロジックを自動検証できるよう、GPU 描画はソフトウェアアダプタ（Lavapipe 等）とオフスクリーンテクスチャ読み戻しで検証し、音声出力とマスタークロックは実デバイス不要のモックシンク（`NullAudioSink`）と実デバイスの双方をトレイトまたは設定で切り替え可能にする。
 4. **Windows cp932 配慮**：Python スクリプトでのファイル読み書きは常に `encoding="utf-8"` を明示し、標準出力は ASCII のみとするか UTF-8 環境前提を崩さない。

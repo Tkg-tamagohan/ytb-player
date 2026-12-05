@@ -13,6 +13,7 @@ pub mod ipc;
 pub mod model;
 pub mod protocol;
 pub mod render;
+pub mod ringbuf;
 pub mod session;
 pub mod subtitle;
 pub mod window;
