@@ -378,6 +378,7 @@ pub enum OutputSampleFormat {
     F32,
     I16,
     U16,
+    I32,
 }
 
 /// インターリーブ済み f32 PCM の音声トラック。
@@ -405,6 +406,9 @@ pub struct PlaybackControl {
     pub volume: f64,
     pub stop: bool,
     pub speed: f64,
+    /// 出力デバイス切替でストリームだけを再構築するための世代。
+    /// 再生停止を意味しないため、音声 decode と AudioClock は継続する。
+    pub output_epoch: u64,
 }
 
 impl PlaybackControl {
@@ -414,6 +418,7 @@ impl PlaybackControl {
             volume,
             stop: false,
             speed: 1.0,
+            output_epoch: 0,
         }
     }
 }
