@@ -910,6 +910,13 @@ impl VideoPlaybackShared {
         self.error.lock().expect("video error poisoned").clone()
     }
 
+    /// 非表示窓では redraw が走らないため、保留されたコマ送り枠と
+    /// 期限到来した通常キューを続けて消費し、復帰時へ残す最新表示だけを返す。
+    pub fn take_latest_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
+        let first = self.take_due_frame(master_seconds)?;
+        Some(self.take_due_frame(master_seconds).unwrap_or(first))
+    }
+
     /// 音声マスタークロックに追いついた最新フレームを取り出す。
     /// 表示できなかった古いフレーム数を dropped_frames へ加算する。
     /// コマ送りで差し込まれたフレームはマスタークロックより優先される。
@@ -1603,6 +1610,54 @@ mod tests {
             copy_plane(&frame, 0, 4, 2, 8, 1),
             vec![1, 2, 3, 4, 5, 6, 7, 8]
         );
+    }
+
+    #[test]
+    fn p9d_hidden_001_latest_due_frame_collapses_step_and_queue() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata::default(),
+            1024,
+        );
+        shared.present_step_frame(test_timed_frame(0.05));
+        shared.push_frame(test_timed_frame(0.0));
+        shared.push_frame(test_timed_frame(0.1));
+
+        let frame = shared
+            .take_latest_due_frame(0.2)
+            .expect("step と期限到来 queue から最新フレームを取得できる");
+        assert_eq!(frame.pts_seconds, 0.1);
+        assert!(!shared.has_step_frame());
+        assert_eq!(shared.queue_len(), 0);
+    }
+
+    #[test]
+    fn p9d_hidden_002_latest_due_frame_keeps_step_when_queue_is_not_due() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 10.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata::default(),
+            1024,
+        );
+        shared.present_step_frame(test_timed_frame(0.05));
+        shared.push_frame(test_timed_frame(1.0));
+
+        let frame = shared
+            .take_latest_due_frame(0.2)
+            .expect("期限未到達 queue だけのときは step フレームを取得できる");
+        assert_eq!(frame.pts_seconds, 0.05);
+        assert_eq!(shared.queue_len(), 1);
     }
 
     #[test]

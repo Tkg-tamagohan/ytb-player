@@ -1031,6 +1031,15 @@ impl PlayerWindowApp {
         None
     }
 
+    fn sync_current_frame_generation(&mut self, generation: u64) {
+        if self.current_generation != Some(generation) {
+            self.current_generation = Some(generation);
+            if self.current_frame.take().is_some() {
+                self.surface_cleared = false;
+            }
+        }
+    }
+
     fn redraw(&mut self) {
         if self.link.is_shutdown()
             || self.renderer.is_none()
@@ -1051,12 +1060,7 @@ impl PlayerWindowApp {
             }
             return;
         };
-        if self.current_generation != Some(generation) {
-            self.current_generation = Some(generation);
-            if self.current_frame.take().is_some() {
-                self.surface_cleared = false;
-            }
-        }
+        self.sync_current_frame_generation(generation);
         if let Some(error) = video.error() {
             tracing::warn!(%error, "映像 decode スレッドでエラー");
         }
@@ -1218,7 +1222,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             return;
         }
         self.apply_window_state(event_loop);
-        let (video, audio, _) = self.link.playback();
+        let (video, audio, generation) = self.link.playback();
         let playing = video.is_some() && !self.link.playback_paused();
         let speed = audio
             .as_ref()
@@ -1235,7 +1239,10 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         });
         if hidden && playing {
             if let Some(video) = video.as_ref() {
-                let _ = video.take_due_frame(master_seconds);
+                self.sync_current_frame_generation(generation);
+                if let Some(frame) = video.take_latest_due_frame(master_seconds) {
+                    self.current_frame = Some(frame);
+                }
             }
         }
         let step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
@@ -1449,6 +1456,34 @@ mod tests {
         let revision = link.window_control_revision();
         assert!(link.sync_window_mode_if_revision(true, false, revision));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn p9d_window_005_generation_sync_discards_stale_frame() {
+        let link = Arc::new(WindowPlaybackLink::new());
+        let mut app = PlayerWindowApp::new(link, "test".to_string(), None);
+        let frame = TimedYuv420Frame::new(
+            0.0,
+            crate::model::Yuv420Frame::new_planar(
+                2,
+                2,
+                8,
+                1,
+                1,
+                false,
+                vec![0; 4],
+                vec![128; 1],
+                vec![128; 1],
+            ),
+        );
+        app.current_frame = Some(frame);
+        app.surface_cleared = true;
+
+        app.sync_current_frame_generation(7);
+
+        assert_eq!(app.current_generation, Some(7));
+        assert!(app.current_frame.is_none());
+        assert!(!app.surface_cleared);
     }
 
     #[test]
