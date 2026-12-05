@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+
+use crate::ringbuf::SpscPcmRingBuffer;
 
 /// FFmpeg へ渡す 1 入力の場所、HTTP ヘッダ、lavf オプション。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,36 +164,28 @@ impl HwDecodeMode {
 }
 
 /// PCM キューへの追加がキャンセルまたは形式不正で中断されたことを示す。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamingPcmPushError;
+pub type StreamingPcmPushError = crate::ringbuf::SpscPcmWriteError;
 
 /// 分離音声ストリーム decode 用の有界 PCM キュー。
 /// 音声出力側が消費した分だけ decoder が先へ進めるようにする。
 pub struct StreamingPcmBuffer {
     spec: AudioSpec,
-    capacity_values: usize,
-    queue: Mutex<VecDeque<f32>>,
-    space_available: Condvar,
+    ring: SpscPcmRingBuffer,
     eof: AtomicBool,
     error: Mutex<Option<String>>,
-    produced_frames: AtomicU64,
-    consumed_frames: AtomicU64,
 }
 
 impl StreamingPcmBuffer {
     pub fn new(spec: AudioSpec, capacity_seconds: f64) -> Self {
         let capacity_frames = (f64::from(spec.sample_rate) * capacity_seconds.max(1.0)) as usize;
+        let capacity_values = capacity_frames
+            .saturating_mul(usize::from(spec.channels))
+            .max(1);
         Self {
             spec,
-            capacity_values: capacity_frames
-                .saturating_mul(usize::from(spec.channels))
-                .max(1),
-            queue: Mutex::new(VecDeque::new()),
-            space_available: Condvar::new(),
+            ring: SpscPcmRingBuffer::new(capacity_values, usize::from(spec.channels)),
             eof: AtomicBool::new(false),
             error: Mutex::new(None),
-            produced_frames: AtomicU64::new(0),
-            consumed_frames: AtomicU64::new(0),
         }
     }
 
@@ -211,65 +204,19 @@ impl StreamingPcmBuffer {
         }
         let channels = usize::from(self.spec.channels);
         if channels == 0 || !samples.len().is_multiple_of(channels) {
-            return Err(StreamingPcmPushError);
+            return Err(crate::ringbuf::SpscPcmWriteError);
         }
-        let mut offset = 0;
-        while offset < samples.len() {
-            if should_cancel() {
-                return Err(StreamingPcmPushError);
-            }
-            let mut queue = self.queue.lock().expect("streaming pcm queue poisoned");
-            while queue.len() >= self.capacity_values {
-                if should_cancel() {
-                    return Err(StreamingPcmPushError);
-                }
-                let timeout = Duration::from_millis(5);
-                let (guard, _) = self
-                    .space_available
-                    .wait_timeout(queue, timeout)
-                    .expect("streaming pcm queue poisoned");
-                queue = guard;
-            }
-            let writable = (self.capacity_values - queue.len()) / channels * channels;
-            let count = writable.min(samples.len() - offset);
-            if count == 0 {
-                drop(queue);
-                std::thread::yield_now();
-                continue;
-            }
-            queue.extend(samples[offset..offset + count].iter().copied());
-            offset += count;
-            self.produced_frames
-                .fetch_add((count / channels) as u64, Ordering::AcqRel);
-        }
-        Ok(())
+        self.ring.push_samples(samples, should_cancel)
     }
 
     /// 最大 `max_frames` フレームを取り出し、`write` へインターリーブ順で渡す。
     /// 返り値は実際に取り出したフレーム数。
-    pub fn pop_frames(&self, max_frames: usize, mut write: impl FnMut(usize, f32)) -> usize {
+    pub fn pop_frames(&self, max_frames: usize, write: impl FnMut(usize, f32)) -> usize {
         let channels = usize::from(self.spec.channels);
         if channels == 0 || max_frames == 0 {
             return 0;
         }
-        let mut queue = self.queue.lock().expect("streaming pcm queue poisoned");
-        let mut frames = 0;
-        let mut value_index = 0;
-        while frames < max_frames && queue.len() >= channels {
-            for _ in 0..channels {
-                if let Some(sample) = queue.pop_front() {
-                    write(value_index, sample);
-                    value_index += 1;
-                }
-            }
-            frames += 1;
-        }
-        if frames > 0 {
-            self.consumed_frames
-                .fetch_add(frames as u64, Ordering::AcqRel);
-            self.space_available.notify_all();
-        }
-        frames
+        self.ring.pop_frames(max_frames, write)
     }
 
     pub fn discard_frames(&self, max_frames: u64) -> u64 {
@@ -277,51 +224,30 @@ impl StreamingPcmBuffer {
         if channels == 0 {
             return 0;
         }
-        let values =
-            usize::try_from(max_frames.saturating_mul(channels as u64)).unwrap_or(usize::MAX);
-        let mut queue = self.queue.lock().expect("streaming pcm queue poisoned");
-        let count = values.min(queue.len());
-        queue.drain(..count);
-        let frames = count / channels;
-        if frames > 0 {
-            self.consumed_frames
-                .fetch_add(frames as u64, Ordering::AcqRel);
-            self.space_available.notify_all();
-        }
-        frames as u64
+        self.ring.discard_frames(max_frames)
     }
 
     pub fn clear(&self) {
-        self.queue
-            .lock()
-            .expect("streaming pcm queue poisoned")
-            .clear();
+        self.ring.clear();
         self.eof.store(false, Ordering::Release);
         *self.error.lock().expect("streaming pcm error poisoned") = None;
-        self.produced_frames.store(0, Ordering::Release);
-        self.consumed_frames.store(0, Ordering::Release);
-        self.space_available.notify_all();
     }
 
     pub fn buffered_frames(&self) -> usize {
-        self.queue
-            .lock()
-            .expect("streaming pcm queue poisoned")
-            .len()
-            / usize::from(self.spec.channels).max(1)
+        self.ring.buffered_frames()
     }
 
     pub fn produced_frames(&self) -> u64 {
-        self.produced_frames.load(Ordering::Acquire)
+        self.ring.produced_frames()
     }
 
     pub fn consumed_frames(&self) -> u64 {
-        self.consumed_frames.load(Ordering::Acquire)
+        self.ring.consumed_frames()
     }
 
     pub fn set_eof(&self) {
         self.eof.store(true, Ordering::Release);
-        self.space_available.notify_all();
+        self.ring.wake_waiters();
     }
 
     pub fn is_eof(&self) -> bool {
@@ -330,7 +256,7 @@ impl StreamingPcmBuffer {
 
     pub fn set_error(&self, error: String) {
         *self.error.lock().expect("streaming pcm error poisoned") = Some(error);
-        self.space_available.notify_all();
+        self.ring.wake_waiters();
     }
 
     pub fn error(&self) -> Option<String> {
@@ -340,8 +266,12 @@ impl StreamingPcmBuffer {
             .clone()
     }
 
+    pub fn close(&self) {
+        self.ring.close();
+    }
+
     pub fn wake_waiters(&self) {
-        self.space_available.notify_all();
+        self.ring.wake_waiters();
     }
 }
 

@@ -587,6 +587,12 @@ where
     wait_file_loaded(&mut reader, &mut events).await;
     send_command(
         &mut writer,
+        json!({"command":["set_property","pause",false],"request_id":29}),
+    )
+    .await;
+    assert_eq!(wait_response(&mut reader, 29).await["error"], "success");
+    send_command(
+        &mut writer,
         json!({"command":["get_property","time-pos"],"request_id":7}),
     )
     .await;

@@ -8,10 +8,10 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
-use crate::decode::{decode_audio_file, StreamingAudioDecodeHandle};
-use crate::demux::probe_stream_types;
+use crate::decode::StreamingAudioDecodeHandle;
+use crate::demux::probe_stream_types_input_with_cancel;
 use crate::error::is_http_forbidden_message;
-use crate::ffmpeg::{probe_video_file, VideoPlaybackHandle};
+use crate::ffmpeg::VideoPlaybackHandle;
 use crate::hdr::{HdrTransfer, ToneMapping, YuvColorSpace};
 use crate::model::{AudioTrack, HwDecodeMode, PlaybackControl, StreamManifest};
 use crate::protocol::{
@@ -95,6 +95,7 @@ struct SessionCore {
     speed: f64,
     audio_device: String,
     eof_reached: bool,
+    paused_for_cache: bool,
     generation: u64,
     last_time_pos: Option<f64>,
     fallback_base: f64,
@@ -205,6 +206,7 @@ impl PlayerSession {
                 speed,
                 audio_device,
                 eof_reached: false,
+                paused_for_cache: false,
                 generation: 0,
                 last_time_pos: None,
                 fallback_base: 0.0,
@@ -612,7 +614,8 @@ impl PlayerSession {
         if had_file {
             self.emit_events(vec![SessionEvent::Broadcast(end_file_event("stop"))]);
         }
-        self.spawn_load(generation, url.to_string(), start, false);
+        let resume_paused = self.core.lock().expect("session core poisoned").pause;
+        self.spawn_load(generation, url.to_string(), start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
     }
 
@@ -756,6 +759,7 @@ impl PlayerSession {
         }
         let video = media.video;
         let video_shared = video.as_ref().map(|handle| handle.shared());
+        let effective_paused;
         {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.generation != generation {
@@ -774,7 +778,10 @@ impl PlayerSession {
                 }
                 return;
             }
-            core.pause = resume_paused;
+            effective_paused = core.pause;
+            if let Some(playback) = &playback {
+                playback.set_paused(effective_paused);
+            }
             core.eof_reached = false;
             if let Some(device) = effective_audio_device {
                 core.audio_device = device;
@@ -785,6 +792,7 @@ impl PlayerSession {
             core.sink_handle = sink_handle;
             core.streaming_audio = streaming_audio;
             core.video = video;
+            core.paused_for_cache = paused_for_cache(&core);
             let previous_sid = core.sid;
             core.subtitles = media.subtitles.clone();
             core.sid = match previous_sid {
@@ -805,9 +813,7 @@ impl PlayerSession {
             media.duration,
             generation,
         );
-        if resume_paused {
-            self.window_link.set_paused(true);
-        }
+        self.window_link.set_paused(effective_paused);
         let initial_speed = self.current_speed();
         if (initial_speed - 1.0).abs() > f64::EPSILON {
             self.window_link.set_speed(initial_speed);
@@ -822,6 +828,7 @@ impl PlayerSession {
             "time-pos",
             "pause",
             "eof-reached",
+            "paused-for-cache",
             "media-title",
             "video-params",
             "video-out-params",
@@ -1169,6 +1176,7 @@ impl PlayerSession {
             core.duration = None;
             core.title = None;
             core.eof_reached = false;
+            core.paused_for_cache = false;
             core.last_time_pos = None;
             core.seek_in_progress = false;
             (playback, handle, streaming_audio, video, core.generation)
@@ -1211,7 +1219,7 @@ impl PlayerSession {
             "eof-reached" => Some(Value::Bool(core.eof_reached)),
             "audio-device" => Some(Value::String(core.audio_device.clone())),
             "speed" => Some(serde_json::json!(core.speed)),
-            "paused-for-cache" => Some(Value::Bool(false)),
+            "paused-for-cache" => Some(Value::Bool(paused_for_cache(&core))),
             "media-title" => core
                 .title
                 .as_ref()
@@ -1604,6 +1612,21 @@ impl PlayerSession {
         self.window_link.wake();
         let notify_value = self.property_value(property).unwrap_or(value);
         let mut events = self.observer_events(property, notify_value);
+        if property == "pause" {
+            let cache_update = {
+                let mut core = self.core.lock().expect("session core poisoned");
+                let cache_paused = paused_for_cache(&core);
+                if cache_paused != core.paused_for_cache {
+                    core.paused_for_cache = cache_paused;
+                    Some(Value::Bool(cache_paused))
+                } else {
+                    None
+                }
+            };
+            if let Some(value) = cache_update {
+                events.extend(self.observer_events("paused-for-cache", value));
+            }
+        }
         if property == "sid" {
             if let Some(track_list) = self.property_value("track-list") {
                 events.extend(self.observer_events("track-list", track_list));
@@ -1981,6 +2004,8 @@ impl PlayerSession {
     fn emit_time_position_if_changed(self: &Arc<Self>) {
         let mut video_eof_generation = None;
         let mut retry_source = None;
+        let mut cache_event = None;
+        let mut headless_video = None;
         let position = {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.seek_in_progress {
@@ -2045,17 +2070,36 @@ impl PlayerSession {
             if video_eof && !core.eof_reached {
                 video_eof_generation = Some(core.generation);
             }
+            if self.window_link.window_id().is_none() {
+                headless_video = core.video.clone();
+            }
+            let cache_paused = paused_for_cache(&core);
+            if cache_paused != core.paused_for_cache {
+                core.paused_for_cache = cache_paused;
+                cache_event = Some(Value::Bool(cache_paused));
+            }
             if core
                 .last_time_pos
                 .is_some_and(|last| (last - position).abs() < 0.01)
                 && video_eof_generation.is_none()
+                && cache_event.is_none()
             {
                 return;
             }
             core.last_time_pos = Some(position);
             position
         };
-        let events = self.observer_events("time-pos", serde_json::json!(position));
+        if let Some(video) = headless_video {
+            // IPC only モードには映像 surface がなく、窓側で表示キューを消費しない。
+            // フォールバッククロックへ追いついたフレームだけをここで消費し、
+            // EOF 判定が未表示キューの回復しない滞留を待ち続けないようにする。
+            let _ = video.shared().take_due_frame(position);
+        }
+        let mut events = Vec::new();
+        if let Some(value) = cache_event {
+            events.extend(self.observer_events("paused-for-cache", value));
+        }
+        events.extend(self.observer_events("time-pos", serde_json::json!(position)));
         self.emit_events(events);
         if let Some(generation) = video_eof_generation {
             self.on_eof(generation, None);
@@ -2149,12 +2193,23 @@ fn video_eof_reached(core: &SessionCore) -> bool {
     let Some(video) = core.video.as_ref() else {
         return false;
     };
-    match core.duration {
-        Some(duration) if duration.is_finite() && duration > 0.0 => {
-            fallback_position(core) >= duration
-        }
-        _ => video.shared().is_eof() && video.shared().queue_len() == 0,
+    video.shared().is_eof() && video.shared().queue_len() == 0
+}
+
+fn paused_for_cache(core: &SessionCore) -> bool {
+    if core.pause || core.eof_reached || core.seek_in_progress {
+        return false;
     }
+    let audio_starved = core
+        .playback
+        .as_ref()
+        .and_then(|playback| playback.streaming_buffer())
+        .is_some_and(|stream| !stream.is_eof() && stream.buffered_frames() == 0);
+    let video_starved = core
+        .video
+        .as_ref()
+        .is_some_and(|video| !video.shared().is_eof() && video.shared().queue_len() == 0);
+    audio_starved || video_starved
 }
 
 fn position_notifier_active(paused: bool, loaded: bool) -> bool {
@@ -2178,32 +2233,42 @@ fn load_media_file(
     path: &Path,
     output_spec: crate::model::AudioSpec,
     start: f64,
+    cancel: Option<Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
-    let (has_audio, has_video) = probe_stream_types(path)?;
+    let input = crate::model::MediaInput::local(path);
+    let (has_audio, has_video) = probe_stream_types_input_with_cancel(&input, cancel.clone())?;
     if !has_audio && !has_video {
         return Err(crate::error::YtbError::InvalidInput(format!(
             "音声ストリームと映像ストリームがありません: {}",
             path.display()
         )));
     }
-    let audio_track = if has_audio {
-        Some(decode_audio_file(path, output_spec)?)
+    let streaming_audio = if has_audio {
+        Some(Arc::new(StreamingAudioDecodeHandle::start_with_cancel(
+            input.clone(),
+            output_spec,
+            start,
+            cancel.clone(),
+        )?))
     } else {
         None
     };
     let video_probe = if has_video {
-        Some(probe_video_file(path)?)
+        Some(crate::ffmpeg::probe_video_input_with_cancel(
+            &input,
+            cancel.clone(),
+        )?)
     } else {
         None
     };
     let video = if has_video {
         Some(Arc::new(
             VideoPlaybackHandle::start_input_with_cancel_and_cache_capacity(
-                crate::model::MediaInput::local(path),
+                input,
                 start,
-                None,
+                cancel,
                 hwdec,
                 cache_capacity_bytes,
             )?,
@@ -2211,27 +2276,28 @@ fn load_media_file(
     } else {
         None
     };
-    let audio_duration = audio_track
+    let audio_duration = streaming_audio
         .as_ref()
-        .map(|track| track.duration)
+        .map(|handle| handle.duration_seconds())
         .unwrap_or(0.0);
     let video_duration = video_probe
         .as_ref()
         .map(|probe| probe.duration_seconds)
         .unwrap_or(0.0);
-    let title = audio_track
-        .as_ref()
-        .map(|track| track.title.clone())
-        .filter(|title| !title.is_empty())
-        .or_else(|| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(str::to_string)
-        })
+    let title = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_string)
         .unwrap_or_default();
+    let audio_track = streaming_audio.as_ref().map(|handle| AudioTrack {
+        spec: handle.output_spec(),
+        samples: Vec::new(),
+        duration: audio_duration,
+        title: title.clone(),
+    });
     Ok(LoadedMedia {
         audio_track,
-        streaming_audio: None,
+        streaming_audio,
         video,
         duration: audio_duration.max(video_duration),
         title,
@@ -2259,6 +2325,7 @@ fn load_media_target_with_diagnostics(
                 Path::new(url),
                 output_spec,
                 start,
+                cancel,
                 hwdec,
                 cache_capacity_bytes,
             ),
@@ -2437,8 +2504,8 @@ fn load_stream_manifest(
             .map(Arc::new)
         })
         .transpose()?;
-    let audio_track = streaming_audio.as_ref().map(|_| AudioTrack {
-        spec: output_spec,
+    let audio_track = streaming_audio.as_ref().map(|handle| AudioTrack {
+        spec: handle.output_spec(),
         samples: Vec::new(),
         duration: manifest.duration_seconds,
         title: manifest.title.clone(),
@@ -3408,6 +3475,7 @@ mod tests {
             video: None,
             subtitles: Vec::new(),
         };
+        session.core.lock().expect("session core poisoned").pause = true;
         session.finish_media_load(0, media, 0.0, true, Vec::new());
         assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
         let core = session.core.lock().expect("session core poisoned");
@@ -3535,5 +3603,166 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), notified.as_mut())
             .await
             .expect("事前通知を Lost Wakeup 無しで受け取れること");
+    }
+
+    fn generate_av_video(path: &Path) {
+        let output = std::process::Command::new(ffmpeg_executable())
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=10:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(path)
+            .output()
+            .expect("ffmpeg を起動できること");
+        assert!(
+            output.status.success(),
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn p9e_load_001_local_video_uses_bounded_streaming_audio_without_memory_expansion() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("av.mkv");
+        generate_av_video(&input);
+        let media = load_media_file(
+            &input,
+            crate::model::AudioSpec::null_default(),
+            0.0,
+            None,
+            HwDecodeMode::No,
+            crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
+        )
+        .unwrap();
+        let streaming = media
+            .streaming_audio
+            .as_ref()
+            .expect("ローカル映像の音声が streaming decode であること");
+        let track = media.audio_track.expect("音声トラックがあること");
+        assert!(
+            track.samples.is_empty(),
+            "本番経路で全量メモリ展開しないこと"
+        );
+        assert_eq!(track.spec, streaming.output_spec());
+        assert!(streaming.duration_seconds() > 0.0);
+        streaming.stop();
+        if let Some(video) = media.video {
+            video.stop();
+        }
+    }
+
+    #[test]
+    fn p9e_pause_001_pause_set_during_delayed_load_survives_file_loaded() {
+        let session = session();
+        let track = AudioTrack {
+            spec: crate::model::AudioSpec::null_default(),
+            samples: vec![0.0; 96],
+            duration: 0.001,
+            title: "delayed-pause".to_string(),
+        };
+        let media = LoadedMedia {
+            duration: track.duration,
+            title: track.title.clone(),
+            audio_track: Some(track),
+            streaming_audio: None,
+            video: None,
+            subtitles: Vec::new(),
+        };
+        session.core.lock().expect("session core poisoned").pause = true;
+        session.finish_media_load(0, media, 0.0, false, Vec::new());
+        assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(core.pause);
+        assert!(core.playback.as_ref().expect("playback").control().paused);
+    }
+
+    #[test]
+    fn p9e_cache_001_paused_for_cache_transition_is_observable() {
+        let session = session();
+        let mut events = session.subscribe();
+        let observe = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("observe_property"),
+                    Value::from(55),
+                    Value::from("paused-for-cache"),
+                ],
+                request_id: Some(55),
+            },
+        );
+        assert_eq!(observe.response.error, "success");
+        let spec = crate::model::AudioSpec::null_default();
+        let buffer = Arc::new(crate::model::StreamingPcmBuffer::new(spec, 1.0));
+        let track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: 1.0,
+            title: "cache".to_string(),
+        };
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            Arc::clone(&buffer),
+        );
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.playback = Some(playback);
+            core.duration = Some(1.0);
+        }
+        session.emit_time_position_if_changed();
+        let mut saw_true = false;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Targeted { value, .. } = event {
+                saw_true |= value.get("name").and_then(Value::as_str) == Some("paused-for-cache")
+                    && value.get("data") == Some(&Value::Bool(true));
+            }
+        }
+        assert!(saw_true, "バッファ枯渇開始の通知があること");
+        buffer
+            .push_samples(&vec![0.0; usize::from(spec.channels)], || false)
+            .unwrap();
+        session.emit_time_position_if_changed();
+        let mut saw_false = false;
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Targeted { value, .. } = event {
+                saw_false |= value.get("name").and_then(Value::as_str) == Some("paused-for-cache")
+                    && value.get("data") == Some(&Value::Bool(false));
+            }
+        }
+        assert!(saw_false, "バッファ回復の通知があること");
+    }
+
+    #[test]
+    fn p9e_eof_001_video_only_wall_clock_duration_alone_does_not_emit_eof() {
+        let (temp, session) = session_with_sar_video();
+        let _keep_temp = temp;
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.fallback_base = 0.5;
+            core.fallback_started = Instant::now();
+            assert!(fallback_position(&core) >= 0.5);
+            assert!(
+                !video_eof_reached(&core),
+                "デコーダ EOF と未表示キュー空がそろうまでは EOF にしない"
+            );
+        }
+        session.stop_current_playback(false);
     }
 }
