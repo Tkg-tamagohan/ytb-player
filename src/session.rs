@@ -292,10 +292,22 @@ impl PlayerSession {
         let session = Arc::clone(self);
         let mut shutdown = self.shutdown_receiver();
         tokio::spawn(async move {
+            let mut position_task = None;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        session.emit_time_position_if_changed();
+                        // current_thread ランタイムでは decoder join やループシークが
+                        // イベントループを止めないよう、位置監視だけ blocking pool へ逃がす。
+                        // 前回が残っている間は追加せず、長時間停止時のタスク滞留も防ぐ。
+                        if position_task
+                            .as_ref()
+                            .is_none_or(tokio::task::JoinHandle::is_finished)
+                        {
+                            let position_session = Arc::clone(&session);
+                            position_task = Some(tokio::task::spawn_blocking(move || {
+                                position_session.emit_time_position_if_changed();
+                            }));
+                        }
                         session.emit_window_notifications();
                     }
                     changed = shutdown.changed() => {
@@ -531,10 +543,11 @@ impl PlayerSession {
                 Some(cancel),
                 hwdec,
             );
-            session.emit_ytdl_log_messages(&diagnostics);
             match result {
-                Ok(media) => session.finish_media_load(generation, media, start, resume_paused),
-                Err(error) => session.fail_load(generation, error.to_string()),
+                Ok(media) => {
+                    session.finish_media_load(generation, media, start, resume_paused, diagnostics)
+                }
+                Err(error) => session.fail_load(generation, error.to_string(), diagnostics),
             }
         });
     }
@@ -549,7 +562,7 @@ impl PlayerSession {
             video: None,
             subtitles: Vec::new(),
         };
-        self.finish_media_load(generation, media, start, false);
+        self.finish_media_load(generation, media, start, false, Vec::new());
     }
 
     fn finish_media_load(
@@ -558,6 +571,7 @@ impl PlayerSession {
         media: LoadedMedia,
         start: f64,
         resume_paused: bool,
+        diagnostics: Vec<YtdlDiagnostic>,
     ) {
         let _operation = self
             .playback_operation
@@ -566,6 +580,7 @@ impl PlayerSession {
         if !self.is_current_generation(generation) {
             return;
         }
+        self.emit_ytdl_log_messages(&diagnostics);
         let mut playback = None;
         let mut sink_handle = None;
         let mut effective_audio_device = None;
@@ -609,7 +624,7 @@ impl PlayerSession {
                     effective_audio_device = Some(actual_audio_device);
                 }
                 Err(error) => {
-                    self.fail_load(generation, error.to_string());
+                    self.fail_load_locked(generation, error.to_string(), &[]);
                     return;
                 }
             }
@@ -700,12 +715,22 @@ impl PlayerSession {
         }
     }
 
-    fn fail_load(&self, generation: u64, error: String) {
+    fn fail_load(&self, generation: u64, error: String, diagnostics: Vec<YtdlDiagnostic>) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        self.fail_load_locked(generation, error, &diagnostics);
+    }
+
+    fn fail_load_locked(&self, generation: u64, error: String, diagnostics: &[YtdlDiagnostic]) {
         if !self.is_current_generation(generation) {
             return;
         }
         tracing::warn!(%error, "loadfile に失敗");
-        self.emit_events(vec![SessionEvent::Broadcast(end_file_event("error"))]);
+        let mut events = self.ytdl_log_events(diagnostics);
+        events.push(SessionEvent::Broadcast(end_file_event("error")));
+        self.emit_events(events);
     }
 
     fn on_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
@@ -2701,6 +2726,42 @@ mod tests {
         assert!(!should_resolve_with_ytdl("C:/media/av.mp4", true));
     }
 
+    #[test]
+    fn p9_ytdl_101_stale_generation_does_not_emit_diagnostics_or_end_file() {
+        let session = session();
+        let mut events = session.subscribe();
+        let outcome = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![Value::from("request_log_messages"), Value::from("error")],
+                request_id: Some(1),
+            },
+        );
+        assert_eq!(outcome.response.error, "success");
+        let stale_generation = session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .generation;
+        session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .generation += 1;
+        session.fail_load(
+            stale_generation,
+            "old load failed".to_string(),
+            vec![YtdlDiagnostic {
+                level: "error".to_string(),
+                text: "ERROR: stale\n".to_string(),
+            }],
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "旧世代の loadfile イベントが配信されました"
+        );
+    }
+
     struct SequenceResolver {
         outcomes: Mutex<VecDeque<Result<StreamManifest, crate::error::YtbError>>>,
         calls: AtomicUsize,
@@ -2912,7 +2973,7 @@ mod tests {
             video: None,
             subtitles: Vec::new(),
         };
-        session.finish_media_load(0, media, 0.0, true);
+        session.finish_media_load(0, media, 0.0, true, Vec::new());
         assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
         let core = session.core.lock().expect("session core poisoned");
         assert!(core.pause);

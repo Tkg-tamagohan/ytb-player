@@ -68,7 +68,7 @@ fn spawn_player(endpoint: &Path, extra_args: &[String]) -> ChildGuard {
         .env("YTB_PLAYER_AUDIO", "null")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     ChildGuard(command.spawn().expect("ytb-player を起動できること"))
 }
 
@@ -201,6 +201,15 @@ async fn p9_cli_102_yt_browser_startup_combination_is_accepted() {
     let response = wait_response(&mut reader, &mut events, 11).await;
     assert_eq!(response["error"], "success");
     assert_child_exits(&mut child);
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.0.stderr.take() {
+        use std::io::Read as _;
+        stderr.read_to_string(&mut stderr_text).unwrap();
+    }
+    assert!(
+        !stderr_text.contains("warning:"),
+        "起動互換オプションの警告が stderr に出ています: {stderr_text}"
+    );
     assert!(log_file.exists(), "log file が作成されること");
     let log_text = std::fs::read_to_string(&log_file).unwrap();
     assert!(log_text.contains("loadfile"), "log={log_text}");
