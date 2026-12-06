@@ -694,6 +694,15 @@ fn run_streaming_audio_decoder(
                 output_blocked.store(false, Ordering::Release);
                 Ok(())
             }
+            DemuxEvent::Reconnect {
+                discard_before_seconds,
+            } => {
+                prepared.core.decoder.flush();
+                trim = AudioTrimState::new(discard_before_seconds);
+                decoder_eof = false;
+                output_blocked.store(false, Ordering::Release);
+                Ok(())
+            }
             DemuxEvent::Eof => {
                 if decoder_eof {
                     Ok(())

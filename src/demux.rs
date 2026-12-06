@@ -165,6 +165,9 @@ pub enum DemuxEvent {
         generation: u64,
         cache_leading_frames: bool,
     },
+    Reconnect {
+        discard_before_seconds: f64,
+    },
     Eof,
     Error(String),
 }
@@ -371,7 +374,6 @@ struct DemuxThreadState {
     forward_capacity_bytes: usize,
     video_time_base: Option<ffmpeg::Rational>,
     audio_time_base: Option<ffmpeg::Rational>,
-    generation: Arc<AtomicU64>,
     last_seek_target_seconds: Mutex<f64>,
     stream_positions: Mutex<(Option<f64>, Option<f64>)>,
 }
@@ -488,7 +490,6 @@ impl SharedPacketDemuxer {
             forward_capacity_bytes,
             video_time_base: video.as_ref().map(|stream| stream.time_base),
             audio_time_base: audio.as_ref().map(|stream| stream.time_base),
-            generation: Arc::clone(&generation),
             last_seek_target_seconds: Mutex::new(0.0),
             stream_positions: Mutex::new((None, None)),
         };
@@ -545,15 +546,21 @@ impl SharedPacketDemuxer {
         }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.control_tx
-            .send(DemuxControl::Seek {
-                target_seconds,
-                generation,
-                cache_leading_frames,
-                ack: ack_tx,
-            })
-            .map_err(|_| YtbError::InvalidInput("demuxer 制御チャネルが閉じています".into()))?;
+        // worker が制御を先に処理し終えてから interrupt が立つと、
+        // 解除不能なスリープループに残る。通知は必ず制御投入より先に行う。
         self.interrupt.store(true, Ordering::Release);
+        if let Err(error) = self.control_tx.send(DemuxControl::Seek {
+            target_seconds,
+            generation,
+            cache_leading_frames,
+            ack: ack_tx,
+        }) {
+            self.interrupt.store(false, Ordering::Release);
+            let _ = error;
+            return Err(YtbError::InvalidInput(
+                "demuxer 制御チャネルが閉じています".into(),
+            ));
+        }
         self.memory.wake();
         for stream in &self.streams {
             stream.wake();
@@ -683,6 +690,17 @@ fn reset_positions_for_seek(state: &DemuxThreadState, target_seconds: f64) {
         .expect("stream positions poisoned") = (None, None);
 }
 
+fn broadcast_reconnect(state: &DemuxThreadState, discard_before_seconds: f64) {
+    for (_, queue) in [&state.video_stream, &state.audio_stream]
+        .into_iter()
+        .flatten()
+    {
+        queue.push_control(DemuxEvent::Reconnect {
+            discard_before_seconds,
+        });
+    }
+}
+
 fn process_control(
     ictx: &mut Input,
     state: &DemuxThreadState,
@@ -784,6 +802,8 @@ fn run_demux_thread(
         if state.cancel.load(Ordering::Acquire) {
             return;
         }
+        // 制御処理と競合して残った interrupt はここで必ず解除する。
+        state.interrupt.store(false, Ordering::Release);
         if state.interrupt.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(1));
             continue;
@@ -885,20 +905,18 @@ fn run_demux_thread(
                 match reopen_input(&state) {
                     Ok(mut reopened) => {
                         state.interrupt.store(false, Ordering::Release);
-                        // 先読み位置へ巻き戻すと decoder 未消費 packet を読み飛ばし、
-                        // 終端で再接続を繰り返す。最後の明示 seek 位置から再構成する。
-                        let resume_target = *state
-                            .last_seek_target_seconds
-                            .lock()
-                            .expect("last seek target poisoned");
+                        let resume_target = latest_position;
                         match perform_seek(&mut reopened, state.origin_seconds, resume_target) {
                             Ok(()) => {
                                 // decoder 内の連続した圧縮状態は再接続後の packet と
                                 // 整合しないため、通常 seek と同じ flush event を配信する。
-                                let generation =
-                                    state.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                                reset_positions_for_seek(&state, resume_target);
-                                clear_and_broadcast_seek(&state, resume_target, generation, false);
+                                // 既存 packet queue と decode 済み出力は保持し、
+                                // decoder の圧縮状態だけを再接続境界で flush する。
+                                *state
+                                    .stream_positions
+                                    .lock()
+                                    .expect("stream positions poisoned") = (None, None);
+                                broadcast_reconnect(&state, resume_target);
                                 ictx = reopened;
                                 eprintln!(
                                     "入力が切断されたため {resume_target:.3} 秒から再接続しました"

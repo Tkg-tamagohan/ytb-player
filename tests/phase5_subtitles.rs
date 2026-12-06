@@ -482,6 +482,16 @@ where
 
     send_command(
         &mut writer,
+        json!({"command":["seek",0.2,"absolute"],"request_id":6}),
+    )
+    .await;
+    assert_eq!(
+        wait_response(&mut reader, &mut events, 6).await["error"],
+        "success"
+    );
+
+    send_command(
+        &mut writer,
         json!({"command":["screenshot-to-file",screenshot_dir.join("bad.png").to_string_lossy(),123],"request_id":98}),
     )
     .await;

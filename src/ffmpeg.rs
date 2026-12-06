@@ -1425,6 +1425,7 @@ fn run_video_decoder(
     let mut generation = initial_generation;
     let mut decoder_eof = false;
     let mut cache_leading_frames = false;
+    let mut reconnect_discard_before_seconds = None;
     loop {
         if cancel.load(Ordering::Acquire) {
             return;
@@ -1466,6 +1467,7 @@ fn run_video_decoder(
                             &mut seek_edge,
                             cache_leading_frames,
                             generation,
+                            reconnect_discard_before_seconds,
                             &mut hardware_output_started,
                         )
                     });
@@ -1489,12 +1491,23 @@ fn run_video_decoder(
                         .decode_write
                         .lock()
                         .expect("video decode generation poisoned");
-                    if *write != u64::MAX {
+                    if *write != u64::MAX && next_generation > *write {
                         *write = next_generation;
                     }
                 }
                 decoder_eof = false;
                 cache_leading_frames = next_cache_leading_frames;
+                reconnect_discard_before_seconds = None;
+                pending_hardware_packets.clear();
+                pending_hardware_bytes = 0;
+                Ok(())
+            }
+            DemuxEvent::Reconnect {
+                discard_before_seconds,
+            } => {
+                prepared.decoder.flush();
+                decoder_eof = false;
+                reconnect_discard_before_seconds = Some(discard_before_seconds);
                 pending_hardware_packets.clear();
                 pending_hardware_bytes = 0;
                 Ok(())
@@ -1518,6 +1531,7 @@ fn run_video_decoder(
                                 &mut seek_edge,
                                 cache_leading_frames,
                                 generation,
+                                reconnect_discard_before_seconds,
                                 &mut hardware_output_started,
                             )
                         })
@@ -1582,6 +1596,7 @@ fn run_video_decoder(
                                             &mut seek_edge,
                                             cache_leading_frames,
                                             generation,
+                                            reconnect_discard_before_seconds,
                                             &mut hardware_output_started,
                                         )
                                     });
@@ -1608,6 +1623,7 @@ fn run_video_decoder(
                                             &mut seek_edge,
                                             cache_leading_frames,
                                             generation,
+                                            reconnect_discard_before_seconds,
                                             &mut hardware_output_started,
                                         )
                                     });
@@ -1674,6 +1690,7 @@ fn drain_video_frames(
     seek_edge: &mut SeekEdgeFrame,
     cache_leading_frames: bool,
     generation: u64,
+    reconnect_discard_before_seconds: Option<f64>,
     hardware_output_started: &mut bool,
 ) -> Result<(), YtbError> {
     loop {
@@ -1697,6 +1714,11 @@ fn drain_video_frames(
                 let Some(pts_seconds) = pts_seconds else {
                     continue;
                 };
+                if reconnect_discard_before_seconds
+                    .is_some_and(|threshold| pts_seconds <= threshold)
+                {
+                    continue;
+                }
                 let prior_metadata = shared.color_metadata();
                 let mut frame_metadata = color_metadata_from_frame(&decoded, prior_metadata);
                 let (mastering, max_cll, max_fall) = frame_hdr_side_data(&decoded);
