@@ -567,10 +567,40 @@ fn find_hardware_decoder(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn vaapi_runtime_libraries_present() -> bool {
+    const LIB_DIRS: &[&str] = &[
+        "/lib",
+        "/usr/lib",
+        "/lib64",
+        "/usr/lib64",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ];
+    let has_library = |name: &str| {
+        LIB_DIRS
+            .iter()
+            .any(|dir| std::path::Path::new(dir).join(name).exists())
+    };
+    has_library("libva.so.2") && has_library("libva-drm.so.2")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn vaapi_runtime_libraries_present() -> bool {
+    true
+}
+
 fn open_hardware_decoder(
     parameters: ffmpeg::codec::Parameters,
     backend: HardwareCopyBackend,
 ) -> Result<ffmpeg::decoder::Video, YtbError> {
+    if matches!(backend, HardwareCopyBackend::Vaapi) && !vaapi_runtime_libraries_present() {
+        return Err(YtbError::Ffmpeg(
+            "vaapi-copy に必要な libva/libva-drm が見つかりません".to_string(),
+        ));
+    }
     let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
     let Some((codec, pixel_format)) = find_hardware_decoder(context.id(), backend.device_type())
     else {

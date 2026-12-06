@@ -590,7 +590,7 @@ fn process_control(
                 && state.duration_seconds > 0.0
                 && target_seconds > state.duration_seconds
             {
-                (state.duration_seconds - 0.001).max(0.0)
+                (state.duration_seconds - 0.1).max(0.0)
             } else {
                 target_seconds
             };

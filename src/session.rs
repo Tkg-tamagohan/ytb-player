@@ -3150,6 +3150,7 @@ mod tests {
 
     #[test]
     fn p9c_input_002_comma_and_dot_events_drive_silent_frame_steps() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let (_temp, session) = session_with_sar_video();
         session
             .window_link
@@ -3180,6 +3181,7 @@ mod tests {
 
     #[test]
     fn p9c_shot_001_concurrent_screenshots_reuse_renderer_and_write_valid_png() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let (temp, session) = session_with_sar_video();
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
@@ -3222,6 +3224,7 @@ mod tests {
 
     #[test]
     fn p9c_sar_001_video_params_and_video_out_params_report_display_aspect() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let (_temp, session) = session_with_sar_video();
         for property in ["video-params", "video-out-params"] {
             let value = session.property_value(property).expect(property);
@@ -4100,6 +4103,7 @@ mod tests {
 
     #[test]
     fn p9e_eof_001_video_only_wall_clock_duration_alone_does_not_emit_eof() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let (temp, session) = session_with_sar_video();
         let _keep_temp = temp;
         {
@@ -4117,6 +4121,7 @@ mod tests {
 
     #[test]
     fn p9e_eof_002_headless_consumer_drains_late_frames_after_duration_clamp() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let (temp, session) = session_with_sar_video();
         let _keep_temp = temp;
         {
@@ -4149,6 +4154,7 @@ mod tests {
 
     #[test]
     fn p9e_eof_003_tail_frame_pts_beyond_duration_is_consumed_before_eof() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let (temp, session) = session_with_sar_video();
         let _keep_temp = temp;
         {
