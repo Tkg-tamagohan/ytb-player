@@ -972,6 +972,7 @@ impl PlayerSession {
             (playback, position, core.seek_seq)
         };
         let mut events = Vec::new();
+        let mut cache_event = None;
         {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.generation != generation
@@ -996,6 +997,14 @@ impl PlayerSession {
                 core.fallback_started = Instant::now();
             }
             core.last_time_pos = Some(position);
+            let cache_paused = paused_for_cache(&core);
+            if cache_paused != core.paused_for_cache {
+                core.paused_for_cache = cache_paused;
+                cache_event = Some(Value::Bool(cache_paused));
+            }
+        }
+        if let Some(value) = cache_event {
+            events.extend(self.observer_events("paused-for-cache", value));
         }
         if self.keep_open {
             if let Some(playback) = &playback {
@@ -1147,7 +1156,7 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let (playback, mut handle, streaming_audio, video, generation) = {
+        let (playback, mut handle, streaming_audio, video, generation, stopped_cache_state) = {
             let mut core = self.core.lock().expect("session core poisoned");
             if expected_generation.is_some_and(|expected| core.generation != expected) {
                 return None;
@@ -1176,11 +1185,20 @@ impl PlayerSession {
             core.duration = None;
             core.title = None;
             core.eof_reached = false;
+            let cache_was_paused = core.paused_for_cache;
             core.paused_for_cache = false;
             core.last_time_pos = None;
             core.seek_in_progress = false;
-            (playback, handle, streaming_audio, video, core.generation)
+            (
+                playback,
+                handle,
+                streaming_audio,
+                video,
+                core.generation,
+                cache_was_paused,
+            )
         };
+        let cache_was_paused = stopped_cache_state;
         self.window_link.clear_playback(generation);
         if let Some(playback) = &playback {
             playback.request_stop();
@@ -1193,6 +1211,9 @@ impl PlayerSession {
         }
         if let Some(video) = &video {
             video.stop();
+        }
+        if cache_was_paused {
+            self.emit_events(self.observer_events("paused-for-cache", Value::Bool(false)));
         }
         Some((playback.is_some() || video.is_some(), generation))
     }
@@ -1423,14 +1444,17 @@ impl PlayerSession {
         let target = duration
             .filter(|duration| duration.is_finite() && *duration > 0.0)
             .map_or(seconds, |duration| seconds.min(duration));
-        {
+        let cache_was_paused = {
             let mut core = self.core.lock().expect("session core poisoned");
             core.seek_seq = core.seek_seq.wrapping_add(1);
             core.seek_in_progress = true;
             if let Some(playback) = &playback {
                 playback.begin_seek();
             }
-        }
+            let cache_was_paused = core.paused_for_cache;
+            core.paused_for_cache = false;
+            cache_was_paused
+        };
         if let Some(streaming) = &streaming_audio {
             if let Err(error) = streaming.seek(target) {
                 tracing::warn!(%error, "音声ストリームのシークに失敗");
@@ -1463,6 +1487,9 @@ impl PlayerSession {
         }
         self.window_link.notify_seek(target, generation);
         let mut events = Vec::new();
+        if cache_was_paused {
+            events.extend(self.observer_events("paused-for-cache", Value::Bool(false)));
+        }
         events.extend(self.observer_events("eof-reached", Value::Bool(false)));
         events.extend(self.observer_events("time-pos", serde_json::json!(target)));
         self.notify_state_change();
@@ -1859,10 +1886,16 @@ impl PlayerSession {
         }
         let mut events = Vec::new();
         if !was_paused {
-            {
+            let cache_was_paused = {
                 let mut core = self.core.lock().expect("session core poisoned");
                 core.fallback_base = fallback_position(&core);
                 core.pause = true;
+                let cache_was_paused = core.paused_for_cache;
+                core.paused_for_cache = false;
+                cache_was_paused
+            };
+            if cache_was_paused {
+                events.extend(self.observer_events("paused-for-cache", Value::Bool(false)));
             }
             self.window_link.set_paused(true);
             if let Some(playback) = &playback {
@@ -2005,7 +2038,6 @@ impl PlayerSession {
         let mut video_eof_generation = None;
         let mut retry_source = None;
         let mut cache_event = None;
-        let mut headless_video = None;
         let position = {
             let mut core = self.core.lock().expect("session core poisoned");
             if core.seek_in_progress {
@@ -2046,7 +2078,15 @@ impl PlayerSession {
             let position = if let Some(playback) = &core.playback {
                 playback.position_seconds()
             } else if core.video.is_some() {
-                fallback_position(&core)
+                let unclamped = fallback_position_unclamped(&core);
+                if !self.window_link.is_window_mode() {
+                    if let Some(video) = core.video.clone() {
+                        // IPC only モードには映像 surface がないため、表示キューはここで消費する。
+                        // duration クランプ前の時刻を使い、末尾 PTS が duration を超える入力も取り出す。
+                        let _ = video.shared().take_due_frame(unclamped);
+                    }
+                }
+                clamp_media_position(unclamped, core.duration)
             } else {
                 return;
             };
@@ -2070,9 +2110,6 @@ impl PlayerSession {
             if video_eof && !core.eof_reached {
                 video_eof_generation = Some(core.generation);
             }
-            if self.window_link.window_id().is_none() {
-                headless_video = core.video.clone();
-            }
             let cache_paused = paused_for_cache(&core);
             if cache_paused != core.paused_for_cache {
                 core.paused_for_cache = cache_paused;
@@ -2089,12 +2126,6 @@ impl PlayerSession {
             core.last_time_pos = Some(position);
             position
         };
-        if let Some(video) = headless_video {
-            // IPC only モードには映像 surface がなく、窓側で表示キューを消費しない。
-            // フォールバッククロックへ追いついたフレームだけをここで消費し、
-            // EOF 判定が未表示キューの回復しない滞留を待ち続けないようにする。
-            let _ = video.shared().take_due_frame(position);
-        }
         let mut events = Vec::new();
         if let Some(value) = cache_event {
             events.extend(self.observer_events("paused-for-cache", value));
@@ -2216,17 +2247,24 @@ fn position_notifier_active(paused: bool, loaded: bool) -> bool {
     !paused && loaded
 }
 
-fn fallback_position(core: &SessionCore) -> f64 {
+fn fallback_position_unclamped(core: &SessionCore) -> f64 {
     let elapsed = if core.pause {
         0.0
     } else {
         core.fallback_started.elapsed().as_secs_f64() * core.speed.max(0.0)
     };
-    let position = core.fallback_base + elapsed;
-    match core.duration {
+    core.fallback_base + elapsed
+}
+
+fn clamp_media_position(position: f64, duration: Option<f64>) -> f64 {
+    match duration {
         Some(duration) if duration.is_finite() && duration > 0.0 => position.min(duration),
         _ => position,
     }
+}
+
+fn fallback_position(core: &SessionCore) -> f64 {
+    clamp_media_position(fallback_position_unclamped(core), core.duration)
 }
 
 fn load_media_file(
@@ -3763,6 +3801,70 @@ mod tests {
                 "デコーダ EOF と未表示キュー空がそろうまでは EOF にしない"
             );
         }
+        session.stop_current_playback(false);
+    }
+
+    #[test]
+    fn p9e_eof_002_headless_consumer_drains_late_frames_after_duration_clamp() {
+        let (temp, session) = session_with_sar_video();
+        let _keep_temp = temp;
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.fallback_base = 0.5;
+            core.fallback_started = Instant::now();
+        }
+        session.emit_time_position_if_changed();
+        let video = {
+            let core = session.core.lock().expect("session core poisoned");
+            core.video.clone().expect("video")
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !video.shared().is_eof() {
+            assert!(
+                Instant::now() < deadline,
+                "video decoder が EOF へ達すること"
+            );
+            std::thread::yield_now();
+        }
+        session.emit_time_position_if_changed();
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(
+            core.eof_reached,
+            "duration 到達後も後到着フレームを消費して EOF へ進むこと"
+        );
+        drop(core);
+        session.stop_current_playback(false);
+    }
+
+    #[test]
+    fn p9e_eof_003_tail_frame_pts_beyond_duration_is_consumed_before_eof() {
+        let (temp, session) = session_with_sar_video();
+        let _keep_temp = temp;
+        {
+            let mut core = session.core.lock().expect("session core poisoned");
+            core.duration = Some(0.35);
+            core.fallback_base = 0.41;
+            core.fallback_started = Instant::now();
+        }
+        let video = {
+            let core = session.core.lock().expect("session core poisoned");
+            core.video.clone().expect("video")
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !video.shared().is_eof() {
+            assert!(
+                Instant::now() < deadline,
+                "video decoder が EOF へ達すること"
+            );
+            std::thread::yield_now();
+        }
+        session.emit_time_position_if_changed();
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(
+            core.eof_reached,
+            "duration を超える末尾 PTS も未クランプ時刻で消費できること"
+        );
+        drop(core);
         session.stop_current_playback(false);
     }
 }

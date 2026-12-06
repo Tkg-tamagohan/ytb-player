@@ -162,6 +162,7 @@ pub struct WindowPlaybackLink {
     window_control: Mutex<WindowControlState>,
     window_control_revision: AtomicU64,
     window_id: Mutex<Option<u64>>,
+    window_mode: AtomicBool,
     window_notifications: Mutex<Vec<(&'static str, WindowPropertyValue)>>,
     shutdown: AtomicBool,
     tone_mapping: Mutex<ToneMapping>,
@@ -184,6 +185,7 @@ impl WindowPlaybackLink {
             window_control: Mutex::new(WindowControlState::default()),
             window_control_revision: AtomicU64::new(0),
             window_id: Mutex::new(None),
+            window_mode: AtomicBool::new(false),
             window_notifications: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
             tone_mapping: Mutex::new(ToneMapping::Clip),
@@ -402,13 +404,12 @@ impl WindowPlaybackLink {
             .lock()
             .expect("window playback state poisoned")
             .fallback_clock
-            .map(|(instant, base, paused, duration, speed)| {
-                let position = if paused {
+            .map(|(instant, base, paused, _duration, speed)| {
+                if paused {
                     base
                 } else {
                     base + instant.elapsed().as_secs_f64() * speed.max(0.0)
-                };
-                clamp_media_seconds(position, duration)
+                }
             })
             .unwrap_or(0.0)
     }
@@ -583,6 +584,14 @@ impl WindowPlaybackLink {
 
     pub fn window_id(&self) -> Option<u64> {
         *self.window_id.lock().expect("window id poisoned")
+    }
+
+    pub fn set_window_mode(&self, enabled: bool) {
+        self.window_mode.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_window_mode(&self) -> bool {
+        self.window_mode.load(Ordering::Acquire)
     }
 
     pub fn request_shutdown(&self) {

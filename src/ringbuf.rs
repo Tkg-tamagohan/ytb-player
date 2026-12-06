@@ -69,7 +69,10 @@ impl SpscPcmRingBuffer {
         if samples.is_empty() {
             return Ok(());
         }
-        if self.channels == 0 || !samples.len().is_multiple_of(self.channels) {
+        if self.channels == 0
+            || self.channels > MAX_FRAME_CHANNELS
+            || !samples.len().is_multiple_of(self.channels)
+        {
             return Err(SpscPcmWriteError);
         }
         let mut producer_gate = self.producer_gate.lock().expect("pcm ring gate poisoned");

@@ -34,6 +34,8 @@ struct AudioDecoderCore {
     output_spec: AudioSpec,
     output_layout: ChannelLayout,
     input_layout: ChannelLayout,
+    input_channels: u16,
+    extract_front_channels: bool,
     input_rate: u32,
     stream_time_base: ffmpeg::Rational,
     stream_start_time: i64,
@@ -76,6 +78,10 @@ fn effective_channel_layouts(
     (input_layout, output_layout, output_spec)
 }
 
+fn input_layout_needs_front_extraction(decoder_layout: ChannelLayout, input_channels: u16) -> bool {
+    decoder_layout.is_empty() && ChannelLayout::default(i32::from(input_channels)).is_empty()
+}
+
 impl PreparedAudioDecoder {
     fn new(
         ictx: ffmpeg::format::context::Input,
@@ -93,6 +99,8 @@ impl PreparedAudioDecoder {
                 "音声ストリームの sample rate または channel 数が不正です".to_string(),
             ));
         }
+        let extract_front_channels =
+            input_layout_needs_front_extraction(decoder.channel_layout(), input_channels);
         let (input_layout, output_layout, output_spec) =
             effective_channel_layouts(decoder.channel_layout(), input_channels, output_spec);
         let output_format = Sample::F32(SampleType::Packed);
@@ -109,6 +117,8 @@ impl PreparedAudioDecoder {
                 output_spec,
                 output_layout,
                 input_layout,
+                input_channels,
+                extract_front_channels,
                 input_rate,
                 stream_time_base,
                 stream_start_time,
@@ -240,12 +250,17 @@ fn drain_decoder(
         let mut decoded = Audio::empty();
         match core.decoder.receive_frame(&mut decoded) {
             Ok(()) => {
-                if decoded.channel_layout().is_empty() {
-                    decoded.set_channel_layout(core.input_layout);
-                }
                 if decoded.rate() == 0 {
                     decoded.set_rate(core.input_rate);
                 }
+                let decoded = if core.extract_front_channels {
+                    extract_front_channel_frame(&decoded, core.input_channels)?
+                } else {
+                    if decoded.channel_layout().is_empty() {
+                        decoded.set_channel_layout(core.input_layout);
+                    }
+                    decoded
+                };
                 let chunk = resample_frame(&decoded, core)?;
                 let chunk = trim.trim_chunk(&decoded, chunk, core);
                 if !chunk.is_empty() {
@@ -259,6 +274,56 @@ fn drain_decoder(
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// レイアウトを持たない多チャンネル入力から FL/FR 相当の先頭 2ch だけを抽出する。
+/// 空レイアウトの planar フレームは ffmpeg-next の plane API がチャンネル数を得られないため、
+/// 元フレームの extended_data だけを unsafe で参照し、新規確保した 2ch フレームへコピーする。
+fn extract_front_channel_frame(decoded: &Audio, input_channels: u16) -> Result<Audio, YtbError> {
+    let input_channels = usize::from(input_channels);
+    if input_channels < 2 || decoded.samples() == 0 {
+        return Err(YtbError::InvalidInput(
+            "レイアウト不明な多チャンネル音声を stereo へ抽出できません".into(),
+        ));
+    }
+    let sample_bytes = decoded.format().bytes();
+    if sample_bytes == 0 {
+        return Err(YtbError::InvalidInput(
+            "レイアウト不明な音声 sample format を stereo へ抽出できません".into(),
+        ));
+    }
+    let samples = decoded.samples();
+    let mut extracted = Audio::new(decoded.format(), samples, ChannelLayout::STEREO);
+    extracted.set_rate(decoded.rate());
+    extracted.set_pts(decoded.pts());
+    let channel_bytes = samples * sample_bytes;
+    unsafe {
+        let source_frame = decoded.as_ptr();
+        let source_data = (*source_frame).extended_data;
+        if decoded.is_packed() {
+            let source_len = samples * input_channels * sample_bytes;
+            let source = std::slice::from_raw_parts(*source_data, source_len);
+            let destination = extracted.data_mut(0);
+            for sample_index in 0..samples {
+                let source_offset = sample_index * input_channels * sample_bytes;
+                let destination_offset = sample_index * 2 * sample_bytes;
+                destination[destination_offset..destination_offset + 2 * sample_bytes]
+                    .copy_from_slice(&source[source_offset..source_offset + 2 * sample_bytes]);
+            }
+        } else {
+            for channel in 0..2 {
+                let plane = *source_data.add(channel);
+                if plane.is_null() {
+                    return Err(YtbError::InvalidInput(
+                        "レイアウト不明な planar 音声の plane が不足しています".into(),
+                    ));
+                }
+                let source = std::slice::from_raw_parts(plane, channel_bytes);
+                extracted.data_mut(channel)[..channel_bytes].copy_from_slice(source);
+            }
+        }
+    }
+    Ok(extracted)
 }
 
 fn resample_frame(decoded: &Audio, core: &mut AudioDecoderCore) -> Result<Vec<f32>, YtbError> {
@@ -598,5 +663,26 @@ mod tests {
         assert_eq!(output_spec.channels, 2);
         assert_eq!(input_layout, ChannelLayout::STEREO);
         assert_eq!(output_layout, ChannelLayout::STEREO);
+    }
+
+    #[test]
+    fn p9e_dec_003_unspecified_nine_channel_input_extracts_only_front_pair() {
+        let layout = unsafe {
+            let mut layout: ffmpeg::ffi::AVChannelLayout = std::mem::zeroed();
+            layout.order = ffmpeg::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC;
+            layout.nb_channels = 9;
+            ChannelLayout::from(layout)
+        };
+        assert!(layout.is_empty());
+        let mut frame = Audio::new(Sample::F32(SampleType::Packed), 2, layout);
+        let samples = frame.plane_mut::<f32>(0);
+        for sample_index in 0..2 {
+            for channel in 0..9 {
+                samples[sample_index * 9 + channel] = 100.0 + channel as f32;
+            }
+        }
+        let extracted = extract_front_channel_frame(&frame, 9).expect("front extraction");
+        let extracted_samples = extracted.plane::<f32>(0);
+        assert_eq!(extracted_samples, &[100.0, 101.0, 100.0, 101.0]);
     }
 }
