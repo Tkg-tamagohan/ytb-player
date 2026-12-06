@@ -517,6 +517,12 @@ fn validate_resolved_manifest_urls(manifest: &StreamManifest) -> Result<(), YtbE
 /// load-manifest は yt-dlp を介さないため、ここで URL スキームと
 /// HTTP ヘッダの制御文字を厳格に拒否する。
 pub fn validate_stream_manifest_security(manifest: &StreamManifest) -> Result<(), YtbError> {
+    const MAX_MANIFEST_SUBTITLE_TRACKS: usize = 128;
+    if manifest.subtitles.len() > MAX_MANIFEST_SUBTITLE_TRACKS {
+        return Err(YtbError::InvalidInput(format!(
+            "字幕トラック数が上限 {MAX_MANIFEST_SUBTITLE_TRACKS} を超えています"
+        )));
+    }
     for source in [&manifest.video, &manifest.audio].into_iter().flatten() {
         validate_http_url(&source.url, "ストリーム")?;
         validate_http_headers(&source.headers)?;

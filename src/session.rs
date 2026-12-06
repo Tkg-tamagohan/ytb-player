@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
+use crate::demux::DemuxStreamInfo;
 use crate::demux::{SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES};
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::VideoPlaybackHandle;
@@ -724,12 +725,18 @@ impl PlayerSession {
         if command.len() < 2 || command.len() > 3 {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
-        if let Some(mode) = command.get(2).and_then(Value::as_str) {
-            if mode != "replace" {
+        if let Some(mode) = command.get(2) {
+            if mode.as_str() != Some("replace") {
                 return outcome(CommandResponse::invalid_parameter(request_id));
             }
         }
         let (had_file, generation) = self.stop_current_playback_for_load("load-manifest");
+        {
+            // load-manifest は replace だけを受け付けるため、前動画の字幕選択を残さない。
+            let mut core = self.core.lock().expect("session core poisoned");
+            core.subtitles.clear();
+            core.sid = SidSelection::Auto;
+        }
         let mut events = Vec::new();
         if had_file {
             events.push(SessionEvent::Broadcast(end_file_event("stop")));
@@ -2118,26 +2125,47 @@ impl PlayerSession {
             .filter(|frame| (frame.pts_seconds - target).abs() <= tolerance);
         if direction > 0 {
             if let Some(frame) = video.shared().take_forward_step_frame(target) {
-                let position = frame.pts_seconds;
-                {
-                    let mut core = self.core.lock().expect("session core poisoned");
-                    core.eof_reached = false;
-                    core.last_time_pos = Some(position);
-                    core.fallback_base = position;
-                    core.fallback_started = Instant::now();
-                }
+                let frame_position = frame.pts_seconds;
+                let mut audio_ready = true;
                 if let Some(playback) = &playback {
-                    playback.finish_seek(position);
+                    if let Some(stream) = playback.streaming_buffer() {
+                        let sample_rate = f64::from(stream.spec().sample_rate);
+                        let delta_frames =
+                            ((frame_position - position).max(0.0) * sample_rate).round() as u64;
+                        if delta_frames > 0 {
+                            if stream.buffered_frames() as u64 >= delta_frames {
+                                stream.discard_frames(delta_frames);
+                            } else {
+                                // 音声キューにコマ送り分が残っていない場合は、古い PCM を
+                                // 再開後に再生しないよう通常 seek パイプラインへ退避する。
+                                audio_ready = false;
+                            }
+                        }
+                    }
                 }
-                self.window_link.notify_seek(position, generation);
-                events.extend(self.observer_events("time-pos", serde_json::json!(position)));
-                video.shared().present_step_frame(frame);
-                self.notify_state_change();
-                return CommandOutcome {
-                    response: CommandResponse::success(None, request_id),
-                    events,
-                    shutdown: false,
-                };
+                if audio_ready {
+                    {
+                        let mut core = self.core.lock().expect("session core poisoned");
+                        core.eof_reached = false;
+                        core.last_time_pos = Some(frame_position);
+                        core.fallback_base = frame_position;
+                        core.fallback_started = Instant::now();
+                    }
+                    if let Some(playback) = &playback {
+                        playback.finish_seek(frame_position);
+                    }
+                    self.window_link.notify_seek(frame_position, generation);
+                    events.extend(
+                        self.observer_events("time-pos", serde_json::json!(frame_position)),
+                    );
+                    video.shared().present_step_frame(frame);
+                    self.notify_state_change();
+                    return CommandOutcome {
+                        response: CommandResponse::success(None, request_id),
+                        events,
+                        shutdown: false,
+                    };
+                }
             }
         }
         let seek_outcome = self.seek_to_locked(target, request_id, true);
@@ -2511,6 +2539,9 @@ fn load_media_file(
     }
     let duration_probe = opened.duration_seconds;
     let demuxer = opened.demuxer;
+    if start > 0.0 {
+        demuxer.seek(start)?;
+    }
     let streaming_audio = opened
         .audio
         .map(|stream| {
@@ -2520,6 +2551,7 @@ fn load_media_file(
                 output_spec,
                 start,
                 duration_probe,
+                None,
             )
             .map(Arc::new)
         })
@@ -2534,6 +2566,7 @@ fn load_media_file(
                 hwdec,
                 cache_capacity_bytes,
                 forward_capacity_bytes,
+                None,
             )
             .map(Arc::new)
         })
@@ -2755,7 +2788,9 @@ fn load_stream_manifest(
         .as_ref()
         .map(|source| source.to_media_input(&ytdl_options.lavf_options));
     let same_media_input = match (&video_input, &audio_input) {
-        (Some(video), Some(audio)) => video.location == audio.location,
+        (Some(video), Some(audio)) => {
+            video.location == audio.location && video.headers == audio.headers
+        }
         _ => false,
     };
     let mut demux_video = None;
@@ -2815,6 +2850,35 @@ fn load_stream_manifest(
     } else {
         None
     };
+    if start > 0.0 {
+        if let Some(demuxer) = &shared_demuxer_for_both {
+            demuxer.seek(start)?;
+        } else {
+            if let Some((demuxer, _)) = &demux_video {
+                demuxer.seek(start)?;
+            }
+            if let Some((Some(demuxer), _)) = &demux_audio {
+                demuxer.seek(start)?;
+            }
+        }
+    }
+    let live_pts_origin = if manifest.duration_seconds <= 0.0 && probed_duration <= 0.0 {
+        let video_start = demux_video
+            .as_ref()
+            .and_then(|(_, stream)| stream.as_ref())
+            .map(DemuxStreamInfo::start_seconds);
+        let audio_start = demux_audio
+            .as_ref()
+            .map(|(_, stream)| stream.start_seconds());
+        match (video_start, audio_start) {
+            (Some(video), Some(audio)) => Some(video.max(audio)),
+            (Some(video), None) => Some(video),
+            (None, Some(audio)) => Some(audio),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
     let video = demux_video
         .and_then(|(demuxer, stream)| {
             stream.map(|stream| {
@@ -2825,6 +2889,7 @@ fn load_stream_manifest(
                     hwdec,
                     cache_capacity_bytes,
                     forward_capacity_bytes,
+                    live_pts_origin,
                 )
                 .map(Arc::new)
             })
@@ -2840,22 +2905,23 @@ fn load_stream_manifest(
                     output_spec,
                     start,
                     probed_duration,
+                    live_pts_origin,
                 )
                 .map(Arc::new),
             )
         })
         .transpose()?;
-    let audio_track = streaming_audio.as_ref().map(|handle| AudioTrack {
-        spec: handle.output_spec(),
-        samples: Vec::new(),
-        duration: manifest.duration_seconds,
-        title: manifest.title.clone(),
-    });
     let duration = if manifest.duration_seconds.is_finite() && manifest.duration_seconds > 0.0 {
         manifest.duration_seconds
     } else {
         probed_duration.max(0.0)
     };
+    let audio_track = streaming_audio.as_ref().map(|handle| AudioTrack {
+        spec: handle.output_spec(),
+        samples: Vec::new(),
+        duration,
+        title: manifest.title.clone(),
+    });
     let subtitles = subtitle_tracks_from_streams(&manifest.subtitles);
     Ok(LoadedMedia {
         audio_track,

@@ -1221,8 +1221,17 @@ impl VideoPlaybackHandle {
         cache_capacity_bytes: usize,
         forward_capacity_bytes: usize,
     ) -> Result<Self, YtbError> {
-        let opened = SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?;
+        let opened = SharedPacketDemuxer::open_with_selection(
+            input,
+            cancel,
+            forward_capacity_bytes,
+            true,
+            false,
+        )?;
         let stream = opened.video.ok_or(ffmpeg::Error::StreamNotFound)?;
+        if start_seconds > 0.0 {
+            opened.demuxer.seek(start_seconds)?;
+        }
         Self::start_shared(
             opened.demuxer,
             stream,
@@ -1230,6 +1239,7 @@ impl VideoPlaybackHandle {
             hwdec,
             cache_capacity_bytes,
             forward_capacity_bytes,
+            None,
         )
     }
 
@@ -1242,6 +1252,7 @@ impl VideoPlaybackHandle {
         hwdec: HwDecodeMode,
         cache_capacity_bytes: usize,
         forward_capacity_bytes: usize,
+        pts_origin_seconds: Option<f64>,
     ) -> Result<Self, YtbError> {
         let packet_stream = demuxer
             .video_stream()
@@ -1264,7 +1275,7 @@ impl VideoPlaybackHandle {
             hardware_copy,
             parameters: stream.parameters.clone(),
             time_base: stream.time_base,
-            pts_origin_seconds: demuxer.origin_seconds(),
+            pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
         };
         let handle = Self {
             demuxer,
@@ -1280,9 +1291,6 @@ impl VideoPlaybackHandle {
             stopped: AtomicBool::new(false),
             hardware_copy,
         };
-        if start_seconds > 0.0 {
-            handle.seek(start_seconds);
-        }
         handle.spawn_decoder(prepared, start_seconds);
         Ok(handle)
     }
@@ -1476,6 +1484,7 @@ fn run_video_decoder(
                 timeline.start_seconds = target_seconds;
                 seek_edge = SeekEdgeFrame::default();
                 generation = next_generation;
+                shared.set_decode_generation(next_generation);
                 decoder_eof = false;
                 cache_leading_frames = next_cache_leading_frames;
                 pending_hardware_packets.clear();

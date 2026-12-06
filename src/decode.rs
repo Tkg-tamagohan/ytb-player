@@ -430,14 +430,24 @@ impl StreamingAudioDecodeHandle {
         external_cancel: Option<Arc<AtomicBool>>,
         forward_capacity_bytes: usize,
     ) -> Result<Self, YtbError> {
-        let opened = SharedPacketDemuxer::open(input, external_cancel, forward_capacity_bytes)?;
+        let opened = SharedPacketDemuxer::open_with_selection(
+            input,
+            external_cancel,
+            forward_capacity_bytes,
+            false,
+            true,
+        )?;
         let stream = opened.audio.ok_or(ffmpeg::Error::StreamNotFound)?;
+        if start_seconds > 0.0 {
+            opened.demuxer.seek(start_seconds)?;
+        }
         Self::start_shared(
             opened.demuxer,
             stream,
             output_spec,
             start_seconds,
             opened.duration_seconds,
+            None,
         )
     }
 
@@ -449,6 +459,7 @@ impl StreamingAudioDecodeHandle {
         output_spec: AudioSpec,
         start_seconds: f64,
         duration_seconds: f64,
+        pts_origin_seconds: Option<f64>,
     ) -> Result<Self, YtbError> {
         let packet_stream = demuxer
             .audio_stream()
@@ -460,7 +471,7 @@ impl StreamingAudioDecodeHandle {
             decoder,
             output_spec,
             stream.time_base,
-            demuxer.origin_seconds(),
+            pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
         )?;
         let output_spec = prepared.core.output_spec;
         let duration_seconds = if duration_seconds > 0.0 {
@@ -486,9 +497,6 @@ impl StreamingAudioDecodeHandle {
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
         };
-        if start_seconds > 0.0 {
-            handle.demuxer.seek(start_seconds)?;
-        }
         handle.spawn_prepared_decoder(prepared, start_seconds);
         Ok(handle)
     }

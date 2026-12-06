@@ -10,7 +10,7 @@ use ffmpeg::media::Type;
 use ffmpeg::Packet;
 use ffmpeg_next as ffmpeg;
 
-use crate::error::YtbError;
+use crate::error::{is_http_forbidden_message, YtbError};
 use crate::model::{normalized_sample_aspect_ratio, MediaInput};
 
 pub const DEFAULT_DEMUXER_MAX_BYTES: usize = 48 * 1024 * 1024;
@@ -182,14 +182,21 @@ impl SharedPacketMemory {
         }
     }
 
-    fn acquire(&self, bytes: usize, cancel: &AtomicBool, interrupt: &AtomicBool) -> bool {
+    fn acquire(
+        &self,
+        bytes: usize,
+        cancel: &AtomicBool,
+        interrupt: &AtomicBool,
+        overflow_capacity: Option<usize>,
+    ) -> bool {
         let mut guard = self.state.lock().expect("packet memory poisoned");
         loop {
             if cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
                 return false;
             }
             let (used, capacity) = *guard;
-            if used + bytes <= capacity || (used == 0 && bytes > capacity) {
+            let effective_capacity = overflow_capacity.unwrap_or(capacity).max(capacity);
+            if used + bytes <= effective_capacity || (used == 0 && bytes > effective_capacity) {
                 *guard = (used + bytes, capacity);
                 return true;
             }
@@ -242,9 +249,18 @@ impl DemuxPacketStream {
         }
     }
 
-    fn push_packet(&self, packet: Packet, cancel: &AtomicBool, interrupt: &AtomicBool) -> bool {
+    fn push_packet(
+        &self,
+        packet: Packet,
+        cancel: &AtomicBool,
+        interrupt: &AtomicBool,
+        overflow_capacity: Option<usize>,
+    ) -> bool {
         let bytes = packet.size();
-        if !self.memory.acquire(bytes, cancel, interrupt) {
+        if !self
+            .memory
+            .acquire(bytes, cancel, interrupt, overflow_capacity)
+        {
             return false;
         }
         let mut inner = self.inner.lock().expect("packet queue poisoned");
@@ -278,6 +294,14 @@ impl DemuxPacketStream {
             }
         }
         self.memory.release(released);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("packet queue poisoned")
+            .events
+            .is_empty()
     }
 
     pub fn pop(&self) -> Option<DemuxEvent> {
@@ -344,6 +368,12 @@ struct DemuxThreadState {
     audio_stream: Option<(usize, Arc<DemuxPacketStream>)>,
     origin_seconds: f64,
     duration_seconds: f64,
+    forward_capacity_bytes: usize,
+    video_time_base: Option<ffmpeg::Rational>,
+    audio_time_base: Option<ffmpeg::Rational>,
+    generation: Arc<AtomicU64>,
+    last_seek_target_seconds: Mutex<f64>,
+    stream_positions: Mutex<(Option<f64>, Option<f64>)>,
 }
 
 /// 単一 Input 接続を維持し、映像・音声 packet queue へ振り分ける常駐 demuxer。
@@ -366,18 +396,36 @@ impl SharedPacketDemuxer {
         external_cancel: Option<Arc<AtomicBool>>,
         forward_capacity_bytes: usize,
     ) -> Result<OpenedDemuxer, YtbError> {
+        Self::open_with_selection(input, external_cancel, forward_capacity_bytes, true, true)
+    }
+
+    /// 必要なストリームだけを購読する入力オープン。片側 decoder だけを使う
+    /// 経路で未消費キューへ packet を蓄積しないようにする。
+    pub fn open_with_selection(
+        input: MediaInput,
+        external_cancel: Option<Arc<AtomicBool>>,
+        forward_capacity_bytes: usize,
+        want_video: bool,
+        want_audio: bool,
+    ) -> Result<OpenedDemuxer, YtbError> {
         let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let interrupt = Arc::new(AtomicBool::new(false));
         let ictx =
             open_media_input_with_interrupts(&input, Arc::clone(&cancel), Arc::clone(&interrupt))?;
-        let video = ictx
-            .streams()
-            .best(Type::Video)
-            .map(|stream| DemuxStreamInfo::from_stream(&stream));
-        let audio = ictx
-            .streams()
-            .best(Type::Audio)
-            .map(|stream| DemuxStreamInfo::from_stream(&stream));
+        let video = want_video
+            .then(|| {
+                ictx.streams()
+                    .best(Type::Video)
+                    .map(|stream| DemuxStreamInfo::from_stream(&stream))
+            })
+            .flatten();
+        let audio = want_audio
+            .then(|| {
+                ictx.streams()
+                    .best(Type::Audio)
+                    .map(|stream| DemuxStreamInfo::from_stream(&stream))
+            })
+            .flatten();
         let duration_seconds = if ictx.duration() > 0 {
             ictx.duration() as f64 / AV_TIME_BASE_SECONDS
         } else {
@@ -395,7 +443,11 @@ impl SharedPacketDemuxer {
             .into_iter()
             .flatten()
             .map(DemuxStreamInfo::start_seconds)
-            .reduce(f64::min)
+            .reduce(if duration_seconds > 0.0 {
+                f64::min
+            } else {
+                f64::max
+            })
             .unwrap_or(0.0);
         let memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
         let video_queue = video.as_ref().map(|stream| {
@@ -433,6 +485,12 @@ impl SharedPacketDemuxer {
             audio_stream,
             origin_seconds,
             duration_seconds,
+            forward_capacity_bytes,
+            video_time_base: video.as_ref().map(|stream| stream.time_base),
+            audio_time_base: audio.as_ref().map(|stream| stream.time_base),
+            generation: Arc::clone(&generation),
+            last_seek_target_seconds: Mutex::new(0.0),
+            stream_positions: Mutex::new((None, None)),
         };
         let join = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
         let demuxer = Arc::new(Self {
@@ -570,6 +628,61 @@ fn clear_and_broadcast_seek(
     }
 }
 
+fn note_packet_position(state: &DemuxThreadState, stream_index: usize, packet: &Packet) {
+    let timestamp = packet.pts().or_else(|| packet.dts());
+    let Some(timestamp) = timestamp else {
+        return;
+    };
+    let mut positions = state
+        .stream_positions
+        .lock()
+        .expect("stream positions poisoned");
+    if state
+        .video_stream
+        .as_ref()
+        .is_some_and(|(index, _)| *index == stream_index)
+    {
+        if let Some(time_base) = state.video_time_base {
+            positions.0 = Some(timestamp as f64 * f64::from(time_base) - state.origin_seconds);
+        }
+    } else if state
+        .audio_stream
+        .as_ref()
+        .is_some_and(|(index, _)| *index == stream_index)
+    {
+        if let Some(time_base) = state.audio_time_base {
+            positions.1 = Some(timestamp as f64 * f64::from(time_base) - state.origin_seconds);
+        }
+    }
+}
+
+fn resume_position_after_reopen(state: &DemuxThreadState) -> f64 {
+    let positions = state
+        .stream_positions
+        .lock()
+        .expect("stream positions poisoned");
+    match *positions {
+        (Some(video), Some(audio)) => video.min(audio),
+        (Some(video), None) => video,
+        (None, Some(audio)) => audio,
+        (None, None) => *state
+            .last_seek_target_seconds
+            .lock()
+            .expect("last seek target poisoned"),
+    }
+}
+
+fn reset_positions_for_seek(state: &DemuxThreadState, target_seconds: f64) {
+    *state
+        .last_seek_target_seconds
+        .lock()
+        .expect("last seek target poisoned") = target_seconds;
+    *state
+        .stream_positions
+        .lock()
+        .expect("stream positions poisoned") = (None, None);
+}
+
 fn process_control(
     ictx: &mut Input,
     state: &DemuxThreadState,
@@ -613,6 +726,7 @@ fn process_control(
             }
             if result.is_ok() {
                 *eof = false;
+                reset_positions_for_seek(state, target_seconds);
                 clear_and_broadcast_seek(state, target_seconds, generation, cache_leading_frames);
             } else if let Err(error) = &result {
                 for (_, queue) in [&state.video_stream, &state.audio_stream]
@@ -693,8 +807,37 @@ fn run_demux_thread(
                     None
                 };
                 if let Some(queue) = target {
-                    if !queue.push_packet(packet, &state.cancel, &state.interrupt)
-                        && state.cancel.load(Ordering::Acquire)
+                    note_packet_position(&state, index, &packet);
+                    // 片側キューのバックプレッシャで他方ストリームを読めなくなる
+                    // 循環待ちを避ける。相手キューが空の間だけ通常上限の 4 倍まで
+                    // 読み進め、音声 clock が進めば映像キュー側の解放へ繋げる。
+                    let other_starving = if state.video_stream.as_ref().is_some_and(
+                        |(stream_index, target_queue)| {
+                            *stream_index == index && Arc::ptr_eq(target_queue, queue)
+                        },
+                    ) {
+                        state
+                            .audio_stream
+                            .as_ref()
+                            .is_some_and(|(_, audio_queue)| audio_queue.is_empty())
+                    } else {
+                        state
+                            .video_stream
+                            .as_ref()
+                            .is_some_and(|(_, video_queue)| video_queue.is_empty())
+                    };
+                    let overflow_capacity = other_starving.then(|| {
+                        state
+                            .forward_capacity_bytes
+                            .saturating_mul(4)
+                            .max(state.forward_capacity_bytes)
+                    });
+                    if !queue.push_packet(
+                        packet,
+                        &state.cancel,
+                        &state.interrupt,
+                        overflow_capacity,
+                    ) && state.cancel.load(Ordering::Acquire)
                     {
                         return;
                     }
@@ -710,18 +853,45 @@ fn run_demux_thread(
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
+                let error_text = error.to_string();
+                if is_http_forbidden_message(&error_text) {
+                    // 403 は自動再解決の判定材料なので、固定文言へ上書きせず停止する。
+                    broadcast_error(&state, error_text);
+                    eof = true;
+                    continue;
+                }
                 match reopen_input(&state) {
-                    Ok(reopened) => {
-                        ictx = reopened;
-                        broadcast_error(
-                            &state,
-                            "入力が切断されたため再オープンしました".to_string(),
-                        );
+                    Ok(mut reopened) => {
+                        state.interrupt.store(false, Ordering::Release);
+                        let resume_target = resume_position_after_reopen(&state).max(0.0);
+                        match perform_seek(&mut reopened, state.origin_seconds, resume_target) {
+                            Ok(()) => {
+                                // decoder 内の連続した圧縮状態は再接続後の packet と
+                                // 整合しないため、通常 seek と同じ flush event を配信する。
+                                let generation =
+                                    state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                                reset_positions_for_seek(&state, resume_target);
+                                clear_and_broadcast_seek(&state, resume_target, generation, false);
+                                ictx = reopened;
+                                eprintln!(
+                                    "入力が切断されたため {resume_target:.3} 秒から再接続しました"
+                                );
+                            }
+                            Err(seek_error) => {
+                                broadcast_error(
+                                    &state,
+                                    format!(
+                                        "入力読み取りに失敗: {error_text}; 再接続後の位置復帰に失敗: {seek_error}"
+                                    ),
+                                );
+                                eof = true;
+                            }
+                        }
                     }
                     Err(reopen_error) => {
                         broadcast_error(
                             &state,
-                            format!("入力読み取りに失敗: {error}; {reopen_error}"),
+                            format!("入力読み取りに失敗: {error_text}; {reopen_error}"),
                         );
                         eof = true;
                     }
