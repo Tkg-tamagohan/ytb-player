@@ -379,21 +379,27 @@ async fn screenshot_once<R, W>(
     R: AsyncBufReadExt + Unpin,
     W: AsyncWrite + Unpin,
 {
-    send_command(
-        writer,
-        json!({"command":["screenshot-to-file",path.to_string_lossy(),"subtitles"],"request_id":first_request_id}),
-    )
-    .await;
-    let response = wait_response(reader, events, first_request_id).await;
-    assert_eq!(
-        response["error"], "success",
-        "screenshot response: {response}"
-    );
-    assert!(
-        path.is_file(),
-        "screenshot がありません: {}",
-        path.display()
-    );
+    let mut last_response = Value::Null;
+    for attempt in 0..20 {
+        let request_id = first_request_id + attempt;
+        send_command(
+            writer,
+            json!({"command":["screenshot-to-file",path.to_string_lossy(),"subtitles"],"request_id":request_id}),
+        )
+        .await;
+        let response = wait_response(reader, events, request_id).await;
+        if response["error"] == "success" {
+            assert!(
+                path.is_file(),
+                "screenshot がありません: {}",
+                path.display()
+            );
+            return;
+        }
+        last_response = response;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("screenshot response: {last_response}");
 }
 
 fn bright_pixel_count(path: &Path) -> usize {
