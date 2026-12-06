@@ -1409,6 +1409,11 @@ fn run_video_decoder(
     let mut scaler_state: Option<(Pixel, u32, u32, ffmpeg::software::scaling::Context)> = None;
     let mut seek_edge = SeekEdgeFrame::default();
     let mut hardware_output_started = false;
+    // HW decoder が初期化には成功しても最初の packet で decode 不可を返す環境では、
+    // 既読 packet を software decoder へ replay しないと映像先頭の keyframe を失う。
+    // 最初の HW 出力が得られるまでの短期間だけ保持し、8 MiB で複製メモリを抑える。
+    let mut pending_hardware_packets = VecDeque::new();
+    let mut pending_hardware_bytes = 0usize;
     let mut generation = initial_generation;
     let mut decoder_eof = false;
     let mut cache_leading_frames = false;
@@ -1427,7 +1432,19 @@ fn run_video_decoder(
                 if decoder_eof {
                     continue;
                 }
-                prepared
+                if prepared.hardware_copy && !hardware_output_started {
+                    let packet_bytes = packet.size();
+                    pending_hardware_packets.push_back((packet.clone(), packet_bytes));
+                    pending_hardware_bytes += packet_bytes;
+                    while pending_hardware_bytes > 8 * 1024 * 1024 {
+                        if let Some((_, dropped_bytes)) = pending_hardware_packets.pop_front() {
+                            pending_hardware_bytes -= dropped_bytes;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let decode_result = prepared
                     .decoder
                     .send_packet(&packet)
                     .map_err(YtbError::from)
@@ -1443,7 +1460,12 @@ fn run_video_decoder(
                             generation,
                             &mut hardware_output_started,
                         )
-                    })
+                    });
+                if hardware_output_started {
+                    pending_hardware_packets.clear();
+                    pending_hardware_bytes = 0;
+                }
+                decode_result
             }
             DemuxEvent::Seek {
                 target_seconds,
@@ -1456,6 +1478,8 @@ fn run_video_decoder(
                 generation = next_generation;
                 decoder_eof = false;
                 cache_leading_frames = next_cache_leading_frames;
+                pending_hardware_packets.clear();
+                pending_hardware_bytes = 0;
                 Ok(())
             }
             DemuxEvent::Eof => {
@@ -1521,6 +1545,37 @@ fn run_video_decoder(
                             prepared.hardware_copy = hardware_copy;
                             scaler_state = None;
                             hardware_output_started = false;
+                            let replay_packets = std::mem::take(&mut pending_hardware_packets);
+                            pending_hardware_bytes = 0;
+                            for (packet, _) in replay_packets {
+                                if cancel.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let replay_result = prepared
+                                    .decoder
+                                    .send_packet(&packet)
+                                    .map_err(YtbError::from)
+                                    .and_then(|()| {
+                                        drain_video_frames(
+                                            &mut prepared.decoder,
+                                            &timeline,
+                                            &shared,
+                                            &cancel,
+                                            &mut scaler_state,
+                                            &mut seek_edge,
+                                            cache_leading_frames,
+                                            generation,
+                                            &mut hardware_output_started,
+                                        )
+                                    });
+                                if let Err(replay_error) = replay_result {
+                                    shared.set_error_for_generation(
+                                        replay_error.to_string(),
+                                        generation,
+                                    );
+                                    break;
+                                }
+                            }
                         }
                         Err(fallback_error) => {
                             shared.set_error_for_generation(fallback_error.to_string(), generation);
