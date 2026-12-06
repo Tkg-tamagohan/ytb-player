@@ -2126,24 +2126,19 @@ impl PlayerSession {
         if direction > 0 {
             if let Some(frame) = video.shared().take_forward_step_frame(target) {
                 let frame_position = frame.pts_seconds;
-                let mut audio_ready = true;
                 if let Some(playback) = &playback {
                     if let Some(stream) = playback.streaming_buffer() {
                         let sample_rate = f64::from(stream.spec().sample_rate);
                         let delta_frames =
                             ((frame_position - position).max(0.0) * sample_rate).round() as u64;
                         if delta_frames > 0 {
-                            if stream.buffered_frames() as u64 >= delta_frames {
-                                stream.discard_frames(delta_frames);
-                            } else {
-                                // 音声キューにコマ送り分が残っていない場合は、古い PCM を
-                                // 再開後に再生しないよう通常 seek パイプラインへ退避する。
-                                audio_ready = false;
-                            }
+                            // 映像が進んだ分だけ滞留 PCM を捨てる。不足分は欠損として
+                            // 扱い、古い音声を現在位置へずらして再生しない。
+                            stream.discard_frames(delta_frames);
                         }
                     }
                 }
-                if audio_ready {
+                {
                     {
                         let mut core = self.core.lock().expect("session core poisoned");
                         core.eof_reached = false;
