@@ -304,11 +304,12 @@ async fn p9_ytdl_101_log_message_precedes_end_file_for_private_video() {
         }
     }
     assert!(ordered_events.len() >= 2, "events={ordered_events:?}");
-    assert_eq!(ordered_events[0]["event"], "log-message");
-    assert_eq!(ordered_events[0]["prefix"], "ytdl_hook");
-    assert_eq!(ordered_events[0]["level"], "error");
+    assert_eq!(ordered_events[0]["event"], "start-file");
+    assert_eq!(ordered_events[1]["event"], "log-message");
+    assert_eq!(ordered_events[1]["prefix"], "ytdl_hook");
+    assert_eq!(ordered_events[1]["level"], "error");
     assert!(
-        ordered_events[0]["text"]
+        ordered_events[1]["text"]
             .as_str()
             .unwrap()
             .contains("Private video"),
@@ -374,5 +375,283 @@ async fn p9_sec_ipc_101_unix_socket_is_owner_private() {
     );
     let stream = connect_ipc(&endpoint).await;
     quit_player(stream).await;
+    assert_child_exits(&mut child);
+}
+
+// Phase 9F: load-manifest と常駐 demux 結合テスト用の最小 HTTP サーバ。
+struct OneShotHttpServer {
+    url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OneShotHttpServer {
+    fn start(body: Vec<u8>) -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let join = std::thread::spawn({
+            let requests = Arc::clone(&requests);
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    };
+                    let body = body.clone();
+                    let requests = Arc::clone(&requests);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+                        let mut request = Vec::new();
+                        let mut chunk = [0_u8; 1024];
+                        while request.len() < 16_384 {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(count) => {
+                                    request.extend_from_slice(&chunk[..count]);
+                                    if request.windows(4).any(|part| part == [13, 10, 13, 10]) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let header = String::from_utf8_lossy(&request).to_string();
+                        requests.lock().unwrap().push(header.clone());
+                        let (status, start, end) = range_response(&header, body.len());
+                        let end = end.min(body.len().saturating_sub(1));
+                        let part = if start < body.len() {
+                            &body[start..=end]
+                        } else {
+                            &[]
+                        };
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
+                            part.len()
+                        ).into_bytes();
+                        if status.starts_with("206") {
+                            response.extend_from_slice(
+                                format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len())
+                                    .as_bytes(),
+                            );
+                        }
+                        response.extend_from_slice(b"\r\n");
+                        response.extend_from_slice(part);
+                        let _ = stream.write_all(&response);
+                    });
+                }
+            }
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}/av.mkv"),
+            requests,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+impl Drop for OneShotHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn range_response(header: &str, body_len: usize) -> (&'static str, usize, usize) {
+    for line in header.lines() {
+        let Some(value) = line
+            .strip_prefix("Range:")
+            .or_else(|| line.strip_prefix("range:"))
+        else {
+            continue;
+        };
+        let Some(range) = value.trim().strip_prefix("bytes=") else {
+            continue;
+        };
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let start = start.parse().unwrap_or(0);
+        let end = if end.is_empty() {
+            body_len.saturating_sub(1)
+        } else {
+            end.parse().unwrap_or_else(|_| body_len.saturating_sub(1))
+        };
+        return ("206 Partial Content", start, end);
+    }
+    ("200 OK", 0, body_len.saturating_sub(1))
+}
+
+fn ffmpeg_executable() -> PathBuf {
+    let root = std::env::var("FFMPEG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(".ffmpeg-cache")
+                .join(if cfg!(windows) { "windows" } else { "linux" })
+                .join("ffmpeg")
+        });
+    root.join("bin").join(if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    })
+}
+
+fn generate_av_mkv(path: &Path) {
+    let output = Command::new(ffmpeg_executable())
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x48:rate=10:duration=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.2",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "12",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn wait_event<R>(reader: &mut R, events: &mut Vec<Value>, name: &str) -> Value
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    if let Some(index) = events.iter().position(|value| value["event"] == name) {
+        return events.remove(index);
+    }
+    for _ in 0..100 {
+        let value = read_json_line(reader).await;
+        if value["event"] == name {
+            return value;
+        }
+        events.push(value);
+    }
+    panic!("{name} event がありません");
+}
+
+#[tokio::test]
+async fn p9f_manifest_001_same_url_manifest_uses_single_connection_and_persistent_seeks() {
+    let temp = tempfile::tempdir().unwrap();
+    let media = temp.path().join("av.mkv");
+    generate_av_mkv(&media);
+    let server = OneShotHttpServer::start(std::fs::read(&media).unwrap());
+    let endpoint = endpoint(temp.path(), "phase9f-manifest");
+    let mut child = spawn_player(&endpoint, &[]);
+    let stream = connect_ipc(&endpoint).await;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut events = Vec::new();
+    let manifest = json!({
+        "video": {"url": server.url, "headers": {}},
+        "audio": {"url": server.url, "headers": {}},
+        "duration_seconds": 1.2
+    });
+    let manifest_json = serde_json::to_string(&manifest).unwrap();
+    send_command(
+        &mut writer,
+        json!({"command":["load-manifest", manifest_json, "replace"],"request_id":100}),
+    )
+    .await;
+    let response = wait_response(&mut reader, &mut events, 100).await;
+    assert_eq!(response["error"], "success");
+    let file_loaded = wait_event(&mut reader, &mut events, "file-loaded").await;
+    assert_eq!(file_loaded["event"], "file-loaded");
+    assert!(
+        events.iter().any(|value| value["event"] == "start-file"),
+        "start-file が file-loaded より先に観測できること: {events:?}"
+    );
+    assert_eq!(
+        server.request_count(),
+        1,
+        "同一 URL では HTTP 接続が二重化しないこと"
+    );
+
+    for (request_id, seconds) in [(101, 0.2), (102, 0.6), (103, 0.1)] {
+        send_command(
+            &mut writer,
+            json!({"command":["seek",seconds,"absolute"],"request_id":request_id}),
+        )
+        .await;
+        let response = wait_response(&mut reader, &mut events, request_id).await;
+        assert_eq!(response["error"], "success");
+    }
+    send_command(
+        &mut writer,
+        json!({"command":["frame-step"],"request_id":104}),
+    )
+    .await;
+    let response = wait_response(&mut reader, &mut events, 104).await;
+    assert_eq!(response["error"], "success");
+    send_command(&mut writer, json!({"command":["quit"],"request_id":105})).await;
+    let response = wait_response(&mut reader, &mut events, 105).await;
+    assert_eq!(response["error"], "success");
+    assert_child_exits(&mut child);
+}
+
+#[tokio::test]
+async fn p9f_manifest_002_rejects_file_scheme_and_control_character_headers() {
+    let temp = tempfile::tempdir().unwrap();
+    let endpoint = endpoint(temp.path(), "phase9f-manifest-security");
+    let mut child = spawn_player(&endpoint, &[]);
+    let stream = connect_ipc(&endpoint).await;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut events = Vec::new();
+    for (request_id, manifest) in [
+        (
+            110,
+            json!({"video":{"url":"file:///tmp/passwd","headers":{}}}),
+        ),
+        (
+            111,
+            json!({"video":{"url":"http://127.0.0.1/never","headers":{"X-Test":"ok\r\nInjected: yes"}}}),
+        ),
+    ] {
+        send_command(
+            &mut writer,
+            json!({"command":["load-manifest", manifest, "replace"],"request_id":request_id}),
+        )
+        .await;
+        let response = wait_response(&mut reader, &mut events, request_id).await;
+        assert_eq!(response["error"], "invalid parameter");
+        let end_file = wait_event(&mut reader, &mut events, "end-file").await;
+        assert_eq!(end_file["reason"], "error");
+    }
+    send_command(&mut writer, json!({"command":["quit"],"request_id":112})).await;
+    let response = wait_response(&mut reader, &mut events, 112).await;
+    assert_eq!(response["error"], "success");
     assert_child_exits(&mut child);
 }

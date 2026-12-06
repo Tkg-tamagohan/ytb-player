@@ -8,6 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use ytb_player::ffmpeg::{probe_video_file, VideoPlaybackHandle};
 use ytb_player::render::render_yuv420_offscreen;
 
+static PLAYBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct ChildGuard(std::process::Child);
 
 impl Drop for ChildGuard {
@@ -95,7 +97,7 @@ fn generate_webm_video(path: &Path) {
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         if condition() {
             return;
@@ -107,6 +109,7 @@ fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
 
 #[test]
 fn p2_dec_001_mp4_video_is_decoded_to_timed_yuv420_frames() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -147,6 +150,7 @@ fn p2_dec_001_mp4_video_is_decoded_to_timed_yuv420_frames() {
 
 #[test]
 fn p2_dec_002_webm_video_is_decoded_to_timed_yuv420_frames() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("video.webm");
     generate_webm_video(&input);
@@ -164,6 +168,7 @@ fn p2_dec_002_webm_video_is_decoded_to_timed_yuv420_frames() {
 
 #[test]
 fn p2_seek_001_video_decoder_restarts_after_absolute_seek() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -188,6 +193,7 @@ fn p2_seek_001_video_decoder_restarts_after_absolute_seek() {
 
 #[test]
 fn p2_sync_001_late_video_frames_are_dropped_without_audio_dependency() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -210,6 +216,7 @@ fn p2_sync_001_late_video_frames_are_dropped_without_audio_dependency() {
 
 #[test]
 fn p2_seek_002_parallel_seek_and_stop_do_not_restart_decoder() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -237,6 +244,7 @@ fn p2_seek_002_parallel_seek_and_stop_do_not_restart_decoder() {
 
 #[test]
 fn p2_seek_003_seek_past_end_keeps_final_video_frame() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -673,7 +681,9 @@ where
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn p2_ipc_001_video_params_and_absolute_seek_are_available_over_ipc() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let media = temp.path().join("av.mp4");
     generate_mp4_av(&media);

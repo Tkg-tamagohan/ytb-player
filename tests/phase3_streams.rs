@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ytb_player::decode::StreamingAudioDecodeHandle;
 use ytb_player::demux::open_media_input;
+use ytb_player::ffmpeg::VideoPlaybackHandle;
 use ytb_player::model::{AudioSpec, MediaInput};
 
 struct HttpServer {
@@ -291,4 +292,75 @@ fn p3_retry_003_ffmpeg_http_403_is_classified_for_reresolution() {
     drop(error);
     stop.store(true, Ordering::Release);
     let _ = join.join();
+}
+
+fn ffmpeg_executable() -> std::path::PathBuf {
+    let root = std::env::var("FFMPEG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(".ffmpeg-cache")
+                .join(if cfg!(windows) { "windows" } else { "linux" })
+                .join("ffmpeg")
+        });
+    root.join("bin").join(if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    })
+}
+
+fn generate_av_mkv(path: &std::path::Path) {
+    let output = std::process::Command::new(ffmpeg_executable())
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x48:rate=10:duration=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.2",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "12",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn p9f_demux_001_initial_video_playback_uses_single_http_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let media = temp.path().join("av.mkv");
+    generate_av_mkv(&media);
+    let server = HttpServer::start(std::fs::read(&media).unwrap());
+    let input = MediaInput::remote(server.url.clone(), BTreeMap::new(), BTreeMap::new());
+    let handle =
+        VideoPlaybackHandle::start_input(input, 0.0, ytb_player::model::HwDecodeMode::No).unwrap();
+    let shared = handle.shared();
+    wait_until(
+        || shared.queue_len() > 0 || shared.error().is_some(),
+        "HTTP 映像入力からフレームが decode されません",
+    );
+    assert_eq!(shared.error(), None);
+    handle.stop();
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "初回オープンでは HTTP 接続が 1 回だけであること: {requests:?}"
+    );
 }

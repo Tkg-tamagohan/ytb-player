@@ -8,25 +8,13 @@ use ffmpeg::util::frame::Audio;
 use ffmpeg::ChannelLayout;
 use ffmpeg_next as ffmpeg;
 
-use crate::demux::open_media_input_with_cancel;
+use crate::demux::{
+    DemuxEvent, DemuxPacketStream, DemuxStreamInfo, SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES,
+};
 use crate::error::YtbError;
 use crate::model::{AudioSpec, MediaInput, StreamingPcmBuffer};
 
 const STREAMING_PCM_CAPACITY_SECONDS: f64 = 12.0;
-const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
-
-fn seek_timestamp_seconds(
-    seconds: f64,
-    time_base: ffmpeg::Rational,
-    stream_start_time: i64,
-) -> i64 {
-    let start_seconds = if stream_start_time == ffmpeg::ffi::AV_NOPTS_VALUE {
-        0.0
-    } else {
-        stream_start_time as f64 * f64::from(time_base)
-    };
-    ((seconds + start_seconds).max(0.0) * AV_TIME_BASE_SECONDS) as i64
-}
 
 struct AudioDecoderCore {
     decoder: ffmpeg::decoder::Audio,
@@ -37,13 +25,10 @@ struct AudioDecoderCore {
     extract_front_channels: bool,
     input_rate: u32,
     stream_time_base: ffmpeg::Rational,
-    stream_start_time: i64,
-    stream_duration: i64,
+    pts_origin_seconds: f64,
 }
 
 struct PreparedAudioDecoder {
-    ictx: ffmpeg::format::context::Input,
-    stream_index: usize,
     core: AudioDecoderCore,
 }
 
@@ -83,13 +68,10 @@ fn input_layout_needs_front_extraction(decoder_layout: ChannelLayout, input_chan
 
 impl PreparedAudioDecoder {
     fn new(
-        ictx: ffmpeg::format::context::Input,
-        stream_index: usize,
         decoder: ffmpeg::decoder::Audio,
         output_spec: AudioSpec,
         stream_time_base: ffmpeg::Rational,
-        stream_start_time: i64,
-        stream_duration: i64,
+        pts_origin_seconds: f64,
     ) -> Result<Self, YtbError> {
         let input_rate = decoder.rate();
         let input_channels = decoder.channels();
@@ -108,8 +90,6 @@ impl PreparedAudioDecoder {
             (output_format, output_layout, output_spec.sample_rate),
         )?;
         Ok(Self {
-            ictx,
-            stream_index,
             core: AudioDecoderCore {
                 decoder,
                 resampler,
@@ -119,34 +99,9 @@ impl PreparedAudioDecoder {
                 extract_front_channels,
                 input_rate,
                 stream_time_base,
-                stream_start_time,
-                stream_duration,
+                pts_origin_seconds,
             },
         })
-    }
-
-    fn media_duration_seconds(&self) -> f64 {
-        if self.ictx.duration() > 0 {
-            return self.ictx.duration() as f64 / AV_TIME_BASE_SECONDS;
-        }
-        if self.core.stream_duration > 0 {
-            return self.core.stream_duration as f64 * f64::from(self.core.stream_time_base);
-        }
-        0.0
-    }
-
-    fn seek(&mut self, seconds: f64) -> Result<(), YtbError> {
-        if seconds <= 0.0 {
-            return Ok(());
-        }
-        let timestamp = seek_timestamp_seconds(
-            seconds,
-            self.core.stream_time_base,
-            self.core.stream_start_time,
-        );
-        self.ictx.seek(timestamp, ..)?;
-        self.core.decoder.flush();
-        Ok(())
     }
 }
 
@@ -201,43 +156,15 @@ fn normalized_audio_pts_seconds(decoded: &Audio, core: &AudioDecoderCore) -> Opt
     decoded
         .timestamp()
         .or_else(|| decoded.pts())
-        .map(|pts| normalized_pts_seconds(pts, core.stream_time_base, core.stream_start_time))
+        .map(|pts| normalized_pts_seconds(pts, core.stream_time_base, core.pts_origin_seconds))
 }
 
-fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, stream_start_time: i64) -> f64 {
-    let raw = pts as f64 * f64::from(time_base);
-    if stream_start_time == ffmpeg::ffi::AV_NOPTS_VALUE {
-        raw
-    } else {
-        raw - stream_start_time as f64 * f64::from(time_base)
-    }
+fn normalized_pts_seconds(pts: i64, time_base: ffmpeg::Rational, pts_origin_seconds: f64) -> f64 {
+    pts as f64 * f64::from(time_base) - pts_origin_seconds
 }
 
-fn decode_prepared_audio_with_cancel(
-    prepared: &mut PreparedAudioDecoder,
-    start_seconds: f64,
-    cancel: &Arc<AtomicBool>,
-    output: &mut dyn FnMut(Vec<f32>) -> Result<(), YtbError>,
-) -> Result<(), YtbError> {
-    let mut trim = AudioTrimState::new(start_seconds);
-    let stream_index = prepared.stream_index;
-    for (stream, packet) in prepared.ictx.packets() {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if stream.index() != stream_index {
-            continue;
-        }
-        prepared.core.decoder.send_packet(&packet)?;
-        drain_decoder(&mut prepared.core, &mut trim, output)?;
-    }
-    if cancel.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    prepared.core.decoder.send_eof()?;
-    drain_decoder(&mut prepared.core, &mut trim, output)?;
-    flush_resampler(&mut prepared.core, output)
-}
+// audio decoder は demuxer が返す ordered packet stream だけを消費する。
+// Input の seek / reconnect は demux 層の責務であり、この層では保持しない。
 
 fn drain_decoder(
     core: &mut AudioDecoderCore,
@@ -460,10 +387,12 @@ impl Drop for AudioFinishNotifier {
 
 /// 音声 URL を逐次 demux/decode し、有界 PCM キューへ供給するハンドル。
 pub struct StreamingAudioDecodeHandle {
-    input: MediaInput,
+    demuxer: Arc<SharedPacketDemuxer>,
+    packet_stream: Arc<DemuxPacketStream>,
     output_spec: AudioSpec,
     duration_seconds: f64,
     buffer: Arc<StreamingPcmBuffer>,
+    output_blocked: Arc<AtomicBool>,
     task: Mutex<Option<StreamingDecodeTask>>,
     operation: Mutex<()>,
     stopped: AtomicBool,
@@ -485,25 +414,90 @@ impl StreamingAudioDecodeHandle {
         start_seconds: f64,
         external_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, YtbError> {
-        let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let prepared =
-            open_streaming_audio_decoder(&input, output_spec, start_seconds, Arc::clone(&cancel))?;
+        Self::start_with_cancel_and_capacity(
+            input,
+            output_spec,
+            start_seconds,
+            external_cancel,
+            DEFAULT_DEMUXER_MAX_BYTES,
+        )
+    }
+
+    pub fn start_with_cancel_and_capacity(
+        input: MediaInput,
+        output_spec: AudioSpec,
+        start_seconds: f64,
+        external_cancel: Option<Arc<AtomicBool>>,
+        forward_capacity_bytes: usize,
+    ) -> Result<Self, YtbError> {
+        let opened = SharedPacketDemuxer::open_with_selection(
+            input,
+            external_cancel,
+            forward_capacity_bytes,
+            false,
+            true,
+        )?;
+        let stream = opened.audio.ok_or(ffmpeg::Error::StreamNotFound)?;
+        if start_seconds > 0.0 {
+            opened.demuxer.seek(start_seconds)?;
+        }
+        Self::start_shared(
+            opened.demuxer,
+            stream,
+            output_spec,
+            start_seconds,
+            opened.duration_seconds,
+            None,
+        )
+    }
+
+    /// 既存 demuxer の音声ストリームへ decoder worker を接続する。
+    /// 同一 URL の映像・音声はこのコンストラクタで 1 本の Input を共有する。
+    pub fn start_shared(
+        demuxer: Arc<SharedPacketDemuxer>,
+        stream: DemuxStreamInfo,
+        output_spec: AudioSpec,
+        start_seconds: f64,
+        duration_seconds: f64,
+        pts_origin_seconds: Option<f64>,
+    ) -> Result<Self, YtbError> {
+        let packet_stream = demuxer
+            .audio_stream()
+            .ok_or(ffmpeg::Error::StreamNotFound)?;
+        let context_decoder =
+            ffmpeg::codec::context::Context::from_parameters(stream.parameters.clone())?;
+        let decoder = context_decoder.decoder().audio()?;
+        let prepared = PreparedAudioDecoder::new(
+            decoder,
+            output_spec,
+            stream.time_base,
+            pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
+        )?;
         let output_spec = prepared.core.output_spec;
-        let duration_seconds = prepared.media_duration_seconds();
+        let duration_seconds = if duration_seconds > 0.0 {
+            duration_seconds
+        } else if stream.duration > 0 {
+            stream.duration as f64 * f64::from(stream.time_base)
+        } else {
+            0.0
+        };
         let buffer = Arc::new(StreamingPcmBuffer::new(
             output_spec,
             STREAMING_PCM_CAPACITY_SECONDS,
         ));
+        let output_blocked = Arc::new(AtomicBool::new(start_seconds > 0.0));
         let handle = Self {
-            input,
+            demuxer,
+            packet_stream,
             output_spec,
             duration_seconds,
             buffer,
+            output_blocked,
             task: Mutex::new(None),
             operation: Mutex::new(()),
             stopped: AtomicBool::new(false),
         };
-        handle.spawn_prepared_decoder(prepared, start_seconds, cancel);
+        handle.spawn_prepared_decoder(prepared, start_seconds);
         Ok(handle)
     }
 
@@ -524,72 +518,63 @@ impl StreamingAudioDecodeHandle {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.stop_task();
-        self.buffer.clear();
-        if self.stopped.load(Ordering::Acquire) {
-            return Ok(());
+        self.prepare_seek_buffers();
+        match self.demuxer.seek(seconds) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.buffer.set_error(error.to_string());
+                Err(error)
+            }
         }
-        self.spawn_seek_decoder(seconds);
-        Ok(())
+    }
+
+    /// 同一 demuxer を映像側が既に seek 済みの場合の音声側状態更新。
+    /// demux queue には映像側 seek が broadcast 済みなので、ここでは再 seek しない。
+    pub fn seek_on_shared_demuxer(&self) {
+        let _operation = self.operation.lock().expect("audio operation poisoned");
+        if !self.stopped.load(Ordering::Acquire) {
+            self.prepare_seek_buffers();
+        }
+    }
+
+    fn prepare_seek_buffers(&self) {
+        self.output_blocked.store(true, Ordering::Release);
+        self.buffer.clear();
+    }
+
+    pub(crate) fn demuxer_ptr(&self) -> *const SharedPacketDemuxer {
+        Arc::as_ptr(&self.demuxer)
     }
 
     pub fn stop(&self) {
         let _operation = self.operation.lock().expect("audio operation poisoned");
         self.stopped.store(true, Ordering::Release);
+        self.output_blocked.store(true, Ordering::Release);
         self.buffer.close();
         self.stop_task();
         self.buffer.wake_waiters();
     }
 
-    fn spawn_prepared_decoder(
-        &self,
-        prepared: PreparedAudioDecoder,
-        start_seconds: f64,
-        cancel: Arc<AtomicBool>,
-    ) {
-        let (finish_sender, finished) = mpsc::sync_channel(1);
-        let join = thread::spawn({
-            let buffer = Arc::clone(&self.buffer);
-            let cancel = Arc::clone(&cancel);
-            move || {
-                let _finish_notifier = AudioFinishNotifier(finish_sender);
-                run_streaming_audio_decoder(prepared, start_seconds, buffer, cancel)
-            }
-        });
-        *self.task.lock().expect("audio decode task poisoned") = Some(StreamingDecodeTask {
-            cancel,
-            join,
-            finished,
-        });
-    }
-
-    fn spawn_seek_decoder(&self, start_seconds: f64) {
+    fn spawn_prepared_decoder(&self, prepared: PreparedAudioDecoder, start_seconds: f64) {
         let cancel = Arc::new(AtomicBool::new(false));
         let (finish_sender, finished) = mpsc::sync_channel(1);
         let join = thread::spawn({
-            let input = self.input.clone();
-            let output_spec = self.output_spec;
             let buffer = Arc::clone(&self.buffer);
             let cancel = Arc::clone(&cancel);
-            let task_cancel = Arc::clone(&cancel);
+            let packet_stream = Arc::clone(&self.packet_stream);
+            let output_blocked = Arc::clone(&self.output_blocked);
+            let demux_generation = self.demuxer.generation();
             move || {
                 let _finish_notifier = AudioFinishNotifier(finish_sender);
-                let prepared = open_streaming_audio_decoder(
-                    &input,
-                    output_spec,
+                run_streaming_audio_decoder(
+                    prepared,
                     start_seconds,
-                    Arc::clone(&task_cancel),
-                );
-                match prepared {
-                    Ok(prepared) => {
-                        run_streaming_audio_decoder(prepared, start_seconds, buffer, task_cancel)
-                    }
-                    Err(error) => {
-                        if !task_cancel.load(Ordering::Acquire) {
-                            buffer.set_error(error.to_string());
-                        }
-                    }
-                }
+                    packet_stream,
+                    buffer,
+                    cancel,
+                    output_blocked,
+                    demux_generation,
+                )
             }
         });
         *self.task.lock().expect("audio decode task poisoned") = Some(StreamingDecodeTask {
@@ -603,6 +588,7 @@ impl StreamingAudioDecodeHandle {
         let task = self.task.lock().expect("audio decode task poisoned").take();
         if let Some(task) = task {
             task.cancel.store(true, Ordering::Release);
+            self.packet_stream.close();
             self.buffer.wake_waiters();
             join_streaming_decode_task(task);
         }
@@ -630,65 +616,181 @@ fn join_streaming_decode_task_with_timeout(task: StreamingDecodeTask, timeout: D
     }
 }
 
-fn open_streaming_audio_decoder(
-    input: &MediaInput,
-    output_spec: AudioSpec,
-    start_seconds: f64,
-    cancel: Arc<AtomicBool>,
-) -> Result<PreparedAudioDecoder, YtbError> {
-    let ictx = open_media_input_with_cancel(input, cancel)?;
-    let stream = ictx
-        .streams()
-        .best(ffmpeg::media::Type::Audio)
-        .ok_or(ffmpeg::Error::StreamNotFound)?;
-    let stream_index = stream.index();
-    let stream_time_base = stream.time_base();
-    let stream_start_time = stream.start_time();
-    let stream_duration = stream.duration();
-    let context_decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
-    let decoder = context_decoder.decoder().audio()?;
-    let mut prepared = PreparedAudioDecoder::new(
-        ictx,
-        stream_index,
-        decoder,
-        output_spec,
-        stream_time_base,
-        stream_start_time,
-        stream_duration,
-    )?;
-    prepared.seek(start_seconds)?;
-    Ok(prepared)
-}
-
 fn run_streaming_audio_decoder(
     mut prepared: PreparedAudioDecoder,
     start_seconds: f64,
+    packet_stream: Arc<DemuxPacketStream>,
     buffer: Arc<StreamingPcmBuffer>,
     cancel: Arc<AtomicBool>,
+    output_blocked: Arc<AtomicBool>,
+    demux_generation: Arc<std::sync::atomic::AtomicU64>,
 ) {
-    let result =
-        decode_prepared_audio_with_cancel(&mut prepared, start_seconds, &cancel, &mut |chunk| {
-            if buffer
-                .push_samples(&chunk, || cancel.load(Ordering::Acquire))
-                .is_err()
-            {
-                if cancel.load(Ordering::Acquire) {
-                    Ok(())
-                } else {
-                    Err(YtbError::InvalidInput(
-                        "streaming PCM キューへの書き込みに失敗しました".to_string(),
-                    ))
+    let mut trim = AudioTrimState::new(start_seconds);
+    let mut local_generation = demux_generation.load(Ordering::Acquire);
+    let mut decoder_eof = false;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(event) = packet_stream.pop() else {
+            return;
+        };
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let result = match event {
+            DemuxEvent::Packet(packet) => {
+                if decoder_eof
+                    || output_blocked.load(Ordering::Acquire)
+                    || local_generation != demux_generation.load(Ordering::Acquire)
+                {
+                    continue;
                 }
-            } else {
+                prepared
+                    .core
+                    .decoder
+                    .send_packet(&packet)
+                    .map_err(YtbError::from)
+                    .and_then(|()| {
+                        drain_decoder(&mut prepared.core, &mut trim, &mut |chunk| {
+                            if output_blocked.load(Ordering::Acquire)
+                                || local_generation != demux_generation.load(Ordering::Acquire)
+                            {
+                                return Ok(());
+                            }
+                            if buffer
+                                .push_samples(&chunk, || {
+                                    cancel.load(Ordering::Acquire)
+                                        || output_blocked.load(Ordering::Acquire)
+                                })
+                                .is_err()
+                            {
+                                if cancel.load(Ordering::Acquire)
+                                    || output_blocked.load(Ordering::Acquire)
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(YtbError::InvalidInput(
+                                        "streaming PCM キューへの書き込みに失敗しました"
+                                            .to_string(),
+                                    ))
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    })
+            }
+            DemuxEvent::Seek {
+                target_seconds,
+                generation,
+                cache_leading_frames: _,
+            } => {
+                prepared.core.decoder.flush();
+                trim = AudioTrimState::new(target_seconds);
+                local_generation = generation;
+                decoder_eof = false;
+                buffer.clear();
+                output_blocked.store(false, Ordering::Release);
                 Ok(())
             }
-        });
-    if cancel.load(Ordering::Acquire) {
-        return;
-    }
-    match result {
-        Ok(()) => buffer.set_eof(),
-        Err(error) => buffer.set_error(error.to_string()),
+            DemuxEvent::Reconnect {
+                discard_before_seconds,
+            } => {
+                prepared.core.decoder.flush();
+                trim = AudioTrimState::new(discard_before_seconds);
+                decoder_eof = false;
+                output_blocked.store(false, Ordering::Release);
+                Ok(())
+            }
+            DemuxEvent::Eof => {
+                if decoder_eof {
+                    Ok(())
+                } else {
+                    decoder_eof = true;
+                    prepared
+                        .core
+                        .decoder
+                        .send_eof()
+                        .map_err(YtbError::from)
+                        .and_then(|()| {
+                            drain_decoder(&mut prepared.core, &mut trim, &mut |chunk| {
+                                if output_blocked.load(Ordering::Acquire)
+                                    || local_generation != demux_generation.load(Ordering::Acquire)
+                                {
+                                    return Ok(());
+                                }
+                                if buffer
+                                    .push_samples(&chunk, || {
+                                        cancel.load(Ordering::Acquire)
+                                            || output_blocked.load(Ordering::Acquire)
+                                    })
+                                    .is_err()
+                                {
+                                    if cancel.load(Ordering::Acquire)
+                                        || output_blocked.load(Ordering::Acquire)
+                                    {
+                                        Ok(())
+                                    } else {
+                                        Err(YtbError::InvalidInput(
+                                            "streaming PCM キューへの書き込みに失敗しました"
+                                                .to_string(),
+                                        ))
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                        })
+                        .and_then(|()| {
+                            flush_resampler(&mut prepared.core, &mut |chunk| {
+                                if output_blocked.load(Ordering::Acquire)
+                                    || local_generation != demux_generation.load(Ordering::Acquire)
+                                    || chunk.is_empty()
+                                {
+                                    return Ok(());
+                                }
+                                if buffer
+                                    .push_samples(&chunk, || {
+                                        cancel.load(Ordering::Acquire)
+                                            || output_blocked.load(Ordering::Acquire)
+                                    })
+                                    .is_err()
+                                {
+                                    if cancel.load(Ordering::Acquire)
+                                        || output_blocked.load(Ordering::Acquire)
+                                    {
+                                        Ok(())
+                                    } else {
+                                        Err(YtbError::InvalidInput(
+                                            "streaming PCM キューへの書き込みに失敗しました"
+                                                .to_string(),
+                                        ))
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                        })
+                        .map(|()| {
+                            if !output_blocked.load(Ordering::Acquire)
+                                && local_generation == demux_generation.load(Ordering::Acquire)
+                            {
+                                buffer.set_eof();
+                            }
+                        })
+                }
+            }
+            DemuxEvent::Error(error) => {
+                buffer.set_error(error);
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            if !cancel.load(Ordering::Acquire) {
+                buffer.set_error(error.to_string());
+            }
+        }
     }
 }
 
