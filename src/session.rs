@@ -1,26 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::audio::{AudioSink, AudioSinkHandle, PlaybackShared};
 use crate::decode::StreamingAudioDecodeHandle;
-use crate::demux::probe_stream_types_input_with_cancel;
+use crate::demux::{SharedPacketDemuxer, DEFAULT_DEMUXER_MAX_BYTES};
 use crate::error::is_http_forbidden_message;
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::hdr::{HdrTransfer, ToneMapping, YuvColorSpace};
-use crate::model::{AudioTrack, HwDecodeMode, PlaybackControl, StreamManifest};
+use crate::model::{
+    AudioTrack, HwDecodeMode, PlaybackControl, StreamManifest, StreamSource, SubtitleStream,
+};
 use crate::protocol::{
     end_file_event, property_change_event, simple_event, CommandRequest, CommandResponse,
 };
 use crate::render::GpuYuvRenderer;
 use crate::subtitle::{subtitle_tracks_from_streams, SubtitleRenderer, SubtitleTrack};
 use crate::window::{parse_geometry, WindowPlaybackLink, WindowPropertyValue};
-use crate::ytdl::{StreamResolver, YtdlDiagnostic, YtdlOptions, YtdlResolver};
+use crate::ytdl::{
+    validate_stream_manifest_security, StreamResolver, YtdlDiagnostic, YtdlOptions, YtdlResolver,
+};
 
 const OBSERVABLE_PROPERTIES: &[&str] = &[
     "mpv-version",
@@ -79,6 +84,91 @@ struct LoadedMedia {
     duration: f64,
     title: String,
     subtitles: Vec<SubtitleTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpcStreamSource {
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpcSubtitleSource {
+    url: String,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    extension: String,
+    #[serde(default)]
+    automatic: bool,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpcStreamManifest {
+    video: IpcStreamSource,
+    audio: Option<IpcStreamSource>,
+    duration_seconds: Option<f64>,
+    #[serde(default)]
+    subtitles: Vec<IpcSubtitleSource>,
+    #[serde(default)]
+    title: String,
+}
+
+fn ipc_source_to_stream_source(source: IpcStreamSource) -> StreamSource {
+    StreamSource {
+        url: source.url,
+        format_id: String::new(),
+        protocol: String::new(),
+        extension: String::new(),
+        headers: source.headers,
+        codec: String::new(),
+        width: None,
+        height: None,
+        fps: None,
+    }
+}
+
+fn parse_ipc_stream_manifest(value: &Value) -> Result<StreamManifest, String> {
+    let parsed: IpcStreamManifest = if let Some(text) = value.as_str() {
+        serde_json::from_str(text)
+            .map_err(|error| format!("manifest JSON を解釈できません: {error}"))?
+    } else {
+        serde_json::from_value(value.clone())
+            .map_err(|error| format!("manifest JSON を解釈できません: {error}"))?
+    };
+    if !parsed
+        .duration_seconds
+        .is_none_or(|duration| duration.is_finite() && duration >= 0.0)
+    {
+        return Err("duration_seconds は 0 以上の有限値である必要があります".to_string());
+    }
+    let manifest = StreamManifest {
+        original_url: parsed.video.url.clone(),
+        title: parsed.title,
+        duration_seconds: parsed.duration_seconds.unwrap_or(0.0),
+        format_expression: String::new(),
+        selected_format_id: String::new(),
+        video: Some(ipc_source_to_stream_source(parsed.video)),
+        audio: parsed.audio.map(ipc_source_to_stream_source),
+        subtitles: parsed
+            .subtitles
+            .into_iter()
+            .map(|subtitle| SubtitleStream {
+                url: subtitle.url,
+                language: subtitle.language,
+                extension: subtitle.extension,
+                automatic: subtitle.automatic,
+                headers: subtitle.headers,
+            })
+            .collect(),
+        expires_at_unix: None,
+        resolution_args: Vec::new(),
+    };
+    validate_stream_manifest_security(&manifest).map_err(|error| error.to_string())?;
+    Ok(manifest)
 }
 
 struct SessionCore {
@@ -456,6 +546,7 @@ impl PlayerSession {
         };
         match name {
             "loadfile" => self.handle_loadfile(&request.command, request_id),
+            "load-manifest" => self.handle_load_manifest(&request.command, request_id),
             "get_property" => {
                 let Some(property) = request.command.get(1).and_then(Value::as_str) else {
                     return outcome(CommandResponse::invalid_parameter(request_id));
@@ -611,11 +702,49 @@ impl PlayerSession {
             }
         }
         let (had_file, generation) = self.stop_current_playback_for_load(url);
+        let mut events = Vec::new();
         if had_file {
-            self.emit_events(vec![SessionEvent::Broadcast(end_file_event("stop"))]);
+            events.push(SessionEvent::Broadcast(end_file_event("stop")));
         }
+        events.push(SessionEvent::Broadcast(simple_event("start-file")));
+        self.emit_events(events);
         let resume_paused = self.core.lock().expect("session core poisoned").pause;
         self.spawn_load(generation, url.to_string(), start, resume_paused);
+        outcome(CommandResponse::success(None, request_id))
+    }
+
+    fn handle_load_manifest(
+        self: &Arc<Self>,
+        command: &[Value],
+        request_id: Option<u64>,
+    ) -> CommandOutcome {
+        let Some(manifest_value) = command.get(1) else {
+            return outcome(CommandResponse::invalid_parameter(request_id));
+        };
+        if command.len() < 2 || command.len() > 3 {
+            return outcome(CommandResponse::invalid_parameter(request_id));
+        }
+        if let Some(mode) = command.get(2).and_then(Value::as_str) {
+            if mode != "replace" {
+                return outcome(CommandResponse::invalid_parameter(request_id));
+            }
+        }
+        let (had_file, generation) = self.stop_current_playback_for_load("load-manifest");
+        let mut events = Vec::new();
+        if had_file {
+            events.push(SessionEvent::Broadcast(end_file_event("stop")));
+        }
+        events.push(SessionEvent::Broadcast(simple_event("start-file")));
+        self.emit_events(events);
+        let manifest = match parse_ipc_stream_manifest(manifest_value) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.fail_load(generation, error, Vec::new());
+                return outcome(CommandResponse::invalid_parameter(request_id));
+            }
+        };
+        let resume_paused = self.core.lock().expect("session core poisoned").pause;
+        self.spawn_manifest_load(generation, manifest, 0.0, resume_paused);
         outcome(CommandResponse::success(None, request_id))
     }
 
@@ -643,13 +772,16 @@ impl PlayerSession {
         let session = Arc::clone(self);
         let spec = self.sink.spec();
         let (ytdl_options, format_expression) = self.current_ytdl_options();
-        let (hwdec, cache_capacity_bytes) = {
+        let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
             let core = self.core.lock().expect("session core poisoned");
             (
                 core.hwdec,
                 core.demuxer_max_back_bytes
                     .and_then(|value| usize::try_from(value).ok())
                     .unwrap_or(crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES),
+                core.demuxer_max_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(DEFAULT_DEMUXER_MAX_BYTES),
             )
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -670,12 +802,67 @@ impl PlayerSession {
                 Some(cancel),
                 hwdec,
                 cache_capacity_bytes,
+                forward_capacity_bytes,
             );
             match result {
                 Ok(media) => {
                     session.finish_media_load(generation, media, start, resume_paused, diagnostics)
                 }
                 Err(error) => session.fail_load(generation, error.to_string(), diagnostics),
+            }
+        });
+    }
+
+    fn spawn_manifest_load(
+        self: &Arc<Self>,
+        generation: u64,
+        manifest: StreamManifest,
+        start: f64,
+        resume_paused: bool,
+    ) {
+        let _operation = self
+            .playback_operation
+            .lock()
+            .expect("playback operation poisoned");
+        let session = Arc::clone(self);
+        let spec = self.sink.spec();
+        let ytdl_options = self.ytdl_options.clone();
+        let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
+            let core = self.core.lock().expect("session core poisoned");
+            (
+                core.hwdec,
+                core.demuxer_max_back_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES),
+                core.demuxer_max_bytes
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(DEFAULT_DEMUXER_MAX_BYTES),
+            )
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut core = self.core.lock().expect("session core poisoned");
+            if core.generation != generation || *self.shutdown_tx.borrow() {
+                return;
+            }
+            core.active_load_cancel = Some(Arc::clone(&cancel));
+        }
+        tokio::task::spawn_blocking(move || {
+            let result = load_stream_manifest(
+                &manifest,
+                spec,
+                start,
+                &ytdl_options,
+                Some(cancel).as_ref(),
+                hwdec,
+                cache_capacity_bytes,
+                forward_capacity_bytes,
+            );
+            match result {
+                Ok(media) => {
+                    session.finish_media_load(generation, media, start, resume_paused, Vec::new())
+                }
+                Err(error) => session.fail_load(generation, error.to_string(), Vec::new()),
             }
         });
     }
@@ -1455,9 +1642,13 @@ impl PlayerSession {
             core.paused_for_cache = false;
             cache_was_paused
         };
-        if let Some(streaming) = &streaming_audio {
-            if let Err(error) = streaming.seek(target) {
-                tracing::warn!(%error, "音声ストリームのシークに失敗");
+        let shared_demuxer = match (&streaming_audio, &video) {
+            (Some(streaming), Some(video)) => streaming.demuxer_ptr() == video.demuxer_ptr(),
+            _ => false,
+        };
+        if shared_demuxer {
+            if let Some(streaming) = &streaming_audio {
+                streaming.seek_on_shared_demuxer();
             }
         }
         if let Some(video) = &video {
@@ -1465,6 +1656,13 @@ impl PlayerSession {
                 video.seek_keep_cache(target);
             } else {
                 video.seek(target);
+            }
+        }
+        if !shared_demuxer {
+            if let Some(streaming) = &streaming_audio {
+                if let Err(error) = streaming.seek(target) {
+                    tracing::warn!(%error, "音声ストリームのシークに失敗");
+                }
             }
         }
         {
@@ -1840,13 +2038,14 @@ impl PlayerSession {
             .playback_operation
             .lock()
             .expect("playback operation poisoned");
-        let (playback, video, duration, was_paused) = {
+        let (playback, video, duration, was_paused, generation) = {
             let core = self.core.lock().expect("session core poisoned");
             (
                 core.playback.clone(),
                 core.video.clone(),
                 core.duration,
                 core.pause,
+                core.generation,
             )
         };
         let Some(video) = video else {
@@ -1917,6 +2116,30 @@ impl PlayerSession {
             .shared()
             .cache_lookup(target, tolerance)
             .filter(|frame| (frame.pts_seconds - target).abs() <= tolerance);
+        if direction > 0 {
+            if let Some(frame) = video.shared().take_forward_step_frame(target) {
+                let position = frame.pts_seconds;
+                {
+                    let mut core = self.core.lock().expect("session core poisoned");
+                    core.eof_reached = false;
+                    core.last_time_pos = Some(position);
+                    core.fallback_base = position;
+                    core.fallback_started = Instant::now();
+                }
+                if let Some(playback) = &playback {
+                    playback.finish_seek(position);
+                }
+                self.window_link.notify_seek(position, generation);
+                events.extend(self.observer_events("time-pos", serde_json::json!(position)));
+                video.shared().present_step_frame(frame);
+                self.notify_state_change();
+                return CommandOutcome {
+                    response: CommandResponse::success(None, request_id),
+                    events,
+                    shutdown: false,
+                };
+            }
+        }
         let seek_outcome = self.seek_to_locked(target, request_id, true);
         events.extend(seek_outcome.events);
         if let Some(frame) = cache_hit {
@@ -2274,54 +2497,52 @@ fn load_media_file(
     cancel: Option<Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let input = crate::model::MediaInput::local(path);
-    let (has_audio, has_video) = probe_stream_types_input_with_cancel(&input, cancel.clone())?;
+    let opened = SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?;
+    let has_audio = opened.audio.is_some();
+    let has_video = opened.video.is_some();
     if !has_audio && !has_video {
         return Err(crate::error::YtbError::InvalidInput(format!(
             "音声ストリームと映像ストリームがありません: {}",
             path.display()
         )));
     }
-    let streaming_audio = if has_audio {
-        Some(Arc::new(StreamingAudioDecodeHandle::start_with_cancel(
-            input.clone(),
-            output_spec,
-            start,
-            cancel.clone(),
-        )?))
-    } else {
-        None
-    };
-    let video_probe = if has_video {
-        Some(crate::ffmpeg::probe_video_input_with_cancel(
-            &input,
-            cancel.clone(),
-        )?)
-    } else {
-        None
-    };
-    let video = if has_video {
-        Some(Arc::new(
-            VideoPlaybackHandle::start_input_with_cancel_and_cache_capacity(
-                input,
+    let duration_probe = opened.duration_seconds;
+    let demuxer = opened.demuxer;
+    let streaming_audio = opened
+        .audio
+        .map(|stream| {
+            StreamingAudioDecodeHandle::start_shared(
+                Arc::clone(&demuxer),
+                stream,
+                output_spec,
                 start,
-                cancel,
+                duration_probe,
+            )
+            .map(Arc::new)
+        })
+        .transpose()?;
+    let video = opened
+        .video
+        .map(|stream| {
+            VideoPlaybackHandle::start_shared(
+                demuxer,
+                stream,
+                start,
                 hwdec,
                 cache_capacity_bytes,
-            )?,
-        ))
-    } else {
-        None
-    };
+                forward_capacity_bytes,
+            )
+            .map(Arc::new)
+        })
+        .transpose()?;
     let audio_duration = streaming_audio
         .as_ref()
         .map(|handle| handle.duration_seconds())
         .unwrap_or(0.0);
-    let video_duration = video_probe
-        .as_ref()
-        .map(|probe| probe.duration_seconds)
-        .unwrap_or(0.0);
+    let video_duration = if has_video { duration_probe } else { 0.0 };
     let title = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -2353,6 +2574,7 @@ fn load_media_target_with_diagnostics(
     cancel: Option<Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
@@ -2366,6 +2588,7 @@ fn load_media_target_with_diagnostics(
                 cancel,
                 hwdec,
                 cache_capacity_bytes,
+                forward_capacity_bytes,
             ),
             Vec::new(),
         );
@@ -2384,6 +2607,7 @@ fn load_media_target_with_diagnostics(
         cancel.as_ref(),
         hwdec,
         cache_capacity_bytes,
+        forward_capacity_bytes,
     );
     (result, resolver.take_diagnostics())
 }
@@ -2399,6 +2623,7 @@ fn load_media_target_with_resolver(
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
@@ -2410,6 +2635,7 @@ fn load_media_target_with_resolver(
         cancel,
         hwdec,
         cache_capacity_bytes,
+        forward_capacity_bytes,
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -2424,6 +2650,7 @@ fn load_media_target_with_resolver(
                 cancel,
                 hwdec,
                 cache_capacity_bytes,
+                forward_capacity_bytes,
             )
         }
         result => result,
@@ -2441,6 +2668,7 @@ fn load_resolved_media_once(
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -2456,6 +2684,7 @@ fn load_resolved_media_once(
         cancel,
         hwdec,
         cache_capacity_bytes,
+        forward_capacity_bytes,
     )
 }
 
@@ -2501,6 +2730,7 @@ fn youtube_url_kind(url: &str) -> Option<()> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_stream_manifest(
     manifest: &StreamManifest,
     output_spec: crate::model::AudioSpec,
@@ -2509,37 +2739,110 @@ fn load_stream_manifest(
     cancel: Option<&Arc<AtomicBool>>,
     hwdec: HwDecodeMode,
     cache_capacity_bytes: usize,
+    forward_capacity_bytes: usize,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     if !manifest.has_media() {
         return Err(crate::error::YtbError::InvalidInput(
             "StreamManifest に映像と音声のどちらもありません".to_string(),
         ));
     }
-    let video = manifest
+    let video_input = manifest
         .video
         .as_ref()
-        .map(|source| {
-            VideoPlaybackHandle::start_input_with_cancel_and_cache_capacity(
-                source.to_media_input(&ytdl_options.lavf_options),
-                start,
-                cancel.cloned(),
-                hwdec,
-                cache_capacity_bytes,
-            )
-            .map(Arc::new)
-        })
-        .transpose()?;
-    let streaming_audio = manifest
+        .map(|source| source.to_media_input(&ytdl_options.lavf_options));
+    let audio_input = manifest
         .audio
         .as_ref()
-        .map(|source| {
-            StreamingAudioDecodeHandle::start_with_cancel(
-                source.to_media_input(&ytdl_options.lavf_options),
-                output_spec,
-                start,
-                cancel.cloned(),
+        .map(|source| source.to_media_input(&ytdl_options.lavf_options));
+    let same_media_input = match (&video_input, &audio_input) {
+        (Some(video), Some(audio)) => video.location == audio.location,
+        _ => false,
+    };
+    let mut demux_video = None;
+    let mut demux_audio = None;
+    let mut probed_duration = 0.0_f64;
+    if same_media_input {
+        let opened = SharedPacketDemuxer::open(
+            video_input.clone().expect("same input checked"),
+            cancel.cloned(),
+            forward_capacity_bytes,
+        )?;
+        probed_duration = opened.duration_seconds;
+        demux_video = Some((opened.demuxer, opened.video));
+        demux_audio = opened
+            .audio
+            .map(|audio| (None::<Arc<SharedPacketDemuxer>>, audio));
+    } else if video_input.is_some() && audio_input.is_some() {
+        let video_input_thread = video_input.clone().expect("video input checked");
+        let audio_input_thread = audio_input.clone().expect("audio input checked");
+        let video_cancel = cancel.cloned();
+        let audio_cancel = cancel.cloned();
+        let (video_opened, audio_opened) = std::thread::scope(|scope| {
+            let video_open = scope.spawn(|| {
+                SharedPacketDemuxer::open(video_input_thread, video_cancel, forward_capacity_bytes)
+            });
+            let audio_open = scope.spawn(|| {
+                SharedPacketDemuxer::open(audio_input_thread, audio_cancel, forward_capacity_bytes)
+            });
+            (
+                video_open.join().expect("video open thread panicked"),
+                audio_open.join().expect("audio open thread panicked"),
             )
-            .map(Arc::new)
+        });
+        let video_opened = video_opened?;
+        let audio_opened = audio_opened?;
+        probed_duration = video_opened
+            .duration_seconds
+            .max(audio_opened.duration_seconds);
+        demux_video = Some((video_opened.demuxer, video_opened.video));
+        demux_audio = audio_opened
+            .audio
+            .map(|audio| (Some(audio_opened.demuxer), audio));
+    } else if let Some(input) = video_input.clone() {
+        let opened = SharedPacketDemuxer::open(input, cancel.cloned(), forward_capacity_bytes)?;
+        probed_duration = opened.duration_seconds;
+        demux_video = Some((opened.demuxer, opened.video));
+    } else if let Some(input) = audio_input.clone() {
+        let opened = SharedPacketDemuxer::open(input, cancel.cloned(), forward_capacity_bytes)?;
+        probed_duration = opened.duration_seconds;
+        demux_audio = opened.audio.map(|audio| (Some(opened.demuxer), audio));
+    }
+
+    // 同一 URL では video/audio handle が 1 本の demuxer を共有する。
+    // separate streams では上で 2 本の avformat open を並列実行済み。
+    let shared_demuxer_for_both = if same_media_input {
+        demux_video.as_ref().map(|(demuxer, _)| Arc::clone(demuxer))
+    } else {
+        None
+    };
+    let video = demux_video
+        .and_then(|(demuxer, stream)| {
+            stream.map(|stream| {
+                VideoPlaybackHandle::start_shared(
+                    demuxer,
+                    stream,
+                    start,
+                    hwdec,
+                    cache_capacity_bytes,
+                    forward_capacity_bytes,
+                )
+                .map(Arc::new)
+            })
+        })
+        .transpose()?;
+    let streaming_audio = demux_audio
+        .and_then(|(separate_demuxer, stream)| {
+            let demuxer = shared_demuxer_for_both.or(separate_demuxer)?;
+            Some(
+                StreamingAudioDecodeHandle::start_shared(
+                    demuxer,
+                    stream,
+                    output_spec,
+                    start,
+                    probed_duration,
+                )
+                .map(Arc::new),
+            )
         })
         .transpose()?;
     let audio_track = streaming_audio.as_ref().map(|handle| AudioTrack {
@@ -2551,7 +2854,7 @@ fn load_stream_manifest(
     let duration = if manifest.duration_seconds.is_finite() && manifest.duration_seconds > 0.0 {
         manifest.duration_seconds
     } else {
-        0.0
+        probed_duration.max(0.0)
     };
     let subtitles = subtitle_tracks_from_streams(&manifest.subtitles);
     Ok(LoadedMedia {
@@ -2594,6 +2897,8 @@ mod tests {
     use super::*;
     use crate::audio::{AudioSinkHandle, NullAudioSink};
     use crate::error::YtbError;
+
+    static FFMPEG_DECODE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn session() -> Arc<PlayerSession> {
         PlayerSession::new(
@@ -3368,6 +3673,7 @@ mod tests {
 
     #[test]
     fn p3_retry_001_forbidden_stream_is_resolved_exactly_once_more() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let wav = temp.path().join("audio.wav");
         write_test_wav(&wav);
@@ -3390,6 +3696,7 @@ mod tests {
             None,
             HwDecodeMode::No,
             crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
+            DEFAULT_DEMUXER_MAX_BYTES,
         )
         .unwrap();
         assert_eq!(resolver.calls.load(Ordering::Acquire), 2);
@@ -3402,6 +3709,7 @@ mod tests {
 
     #[test]
     fn p3_retry_002_non_forbidden_error_is_not_resolved_again() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let resolver = SequenceResolver {
             outcomes: Mutex::new(VecDeque::from([Err(crate::error::YtbError::Ffmpeg(
                 "network timeout".to_string(),
@@ -3418,6 +3726,7 @@ mod tests {
             None,
             HwDecodeMode::No,
             crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
+            DEFAULT_DEMUXER_MAX_BYTES,
         )
         .is_err());
         assert_eq!(resolver.calls.load(Ordering::Acquire), 1);
@@ -3675,6 +3984,7 @@ mod tests {
 
     #[test]
     fn p9e_load_001_local_video_uses_bounded_streaming_audio_without_memory_expansion() {
+        let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let input = temp.path().join("av.mkv");
         generate_av_video(&input);
@@ -3685,6 +3995,7 @@ mod tests {
             None,
             HwDecodeMode::No,
             crate::ffmpeg::FRAME_CACHE_CAPACITY_BYTES,
+            DEFAULT_DEMUXER_MAX_BYTES,
         )
         .unwrap();
         let streaming = media

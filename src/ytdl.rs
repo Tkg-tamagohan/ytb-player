@@ -510,17 +510,47 @@ fn unquote_mpv_value(value: &str) -> String {
 }
 
 fn validate_resolved_manifest_urls(manifest: &StreamManifest) -> Result<(), YtbError> {
+    validate_stream_manifest_security(manifest)
+}
+
+/// 解決済みマニフェストが FFmpeg へ安全に渡せるかを検証する。
+/// load-manifest は yt-dlp を介さないため、ここで URL スキームと
+/// HTTP ヘッダの制御文字を厳格に拒否する。
+pub fn validate_stream_manifest_security(manifest: &StreamManifest) -> Result<(), YtbError> {
     for source in [&manifest.video, &manifest.audio].into_iter().flatten() {
-        if !(source.url.starts_with("https://") || source.url.starts_with("http://")) {
-            return Err(YtbError::StreamResolution(
-                "yt-dlp が http/https 以外のストリーム URL を返しました".to_string(),
-            ));
-        }
+        validate_http_url(&source.url, "ストリーム")?;
+        validate_http_headers(&source.headers)?;
     }
     for subtitle in &manifest.subtitles {
-        if !(subtitle.url.starts_with("https://") || subtitle.url.starts_with("http://")) {
+        validate_http_url(&subtitle.url, "字幕")?;
+        validate_http_headers(&subtitle.headers)?;
+    }
+    Ok(())
+}
+
+fn validate_http_url(url: &str, label: &str) -> Result<(), YtbError> {
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(char::is_control)
+    {
+        return Err(YtbError::StreamResolution(format!(
+            "{label} URL は制御文字を含まない http/https である必要があります"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_http_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<(), YtbError> {
+    for (name, value) in headers {
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|ch| ch.is_control() || ch == ':' || ch.is_whitespace())
+            || value.chars().any(char::is_control)
+        {
             return Err(YtbError::StreamResolution(
-                "yt-dlp が http/https 以外の字幕 URL を返しました".to_string(),
+                "HTTP ヘッダに不正な制御文字または名前があります".to_string(),
             ));
         }
     }

@@ -129,6 +129,7 @@ pub enum HwDecodeMode {
     D3d11vaCopy,
     NvdecCopy,
     VulkanCopy,
+    VaapiCopy,
     ZeroCopyExperimental,
 }
 
@@ -142,6 +143,8 @@ impl HwDecodeMode {
             "d3d11va-copy" | "dxva2-copy" => Some(Self::D3d11vaCopy),
             "nvdec-copy" | "cuda-copy" => Some(Self::NvdecCopy),
             "vulkan-copy" => Some(Self::VulkanCopy),
+            "vaapi-copy" => Some(Self::VaapiCopy),
+            "vaapi" => Some(Self::VaapiCopy),
             "d3d11va" | "dxva2" | "nvdec" | "cuda" | "vulkan" | "zero-copy-experimental" => {
                 Some(Self::ZeroCopyExperimental)
             }
@@ -158,6 +161,7 @@ impl HwDecodeMode {
             Self::D3d11vaCopy => "d3d11va-copy",
             Self::NvdecCopy => "nvdec-copy",
             Self::VulkanCopy => "vulkan-copy",
+            Self::VaapiCopy => "vaapi-copy",
             Self::ZeroCopyExperimental => "zero-copy-experimental",
         }
     }
@@ -1029,5 +1033,15 @@ mod tests {
         let payload = input.ffmpeg_headers_payload().unwrap();
         assert!(!payload.contains("Injected"));
         assert!(payload.contains("X-Good: ok"));
+    }
+
+    #[test]
+    fn p9f_hwdec_001_vaapi_copy_names_round_trip() {
+        assert_eq!(HwDecodeMode::parse("vaapi"), Some(HwDecodeMode::VaapiCopy));
+        assert_eq!(
+            HwDecodeMode::parse("vaapi-copy"),
+            Some(HwDecodeMode::VaapiCopy)
+        );
+        assert_eq!(HwDecodeMode::VaapiCopy.as_mpv_name(), "vaapi-copy");
     }
 }

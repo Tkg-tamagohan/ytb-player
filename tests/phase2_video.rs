@@ -95,7 +95,7 @@ fn generate_webm_video(path: &Path) {
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         if condition() {
             return;

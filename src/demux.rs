@@ -1,13 +1,20 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ffmpeg::format::context::Input;
 use ffmpeg::media::Type;
+use ffmpeg::Packet;
 use ffmpeg_next as ffmpeg;
 
 use crate::error::YtbError;
-use crate::model::MediaInput;
+use crate::model::{normalized_sample_aspect_ratio, MediaInput};
+
+pub const DEFAULT_DEMUXER_MAX_BYTES: usize = 48 * 1024 * 1024;
+const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 
 /// FFmpeg の入力オプションを構築する。
 /// HTTP ヘッダは signed URL と cookie を保護するためログへ出さず、AVOption へだけ渡す。
@@ -45,6 +52,21 @@ pub fn open_media_input_with_cancel(
     )?)
 }
 
+fn open_media_input_with_interrupts(
+    input: &MediaInput,
+    cancel: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+) -> Result<Input, YtbError> {
+    ffmpeg::init()?;
+    let options = ffmpeg_input_options(input);
+    let path = PathBuf::from(&input.location);
+    Ok(ffmpeg::format::input_with_interrupt_and_dictionary(
+        &path,
+        move || cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire),
+        options,
+    )?)
+}
+
 /// 入力を開き、最適な音声ストリームの index を返す。
 pub fn open_audio_input(input: &MediaInput) -> Result<(Input, usize), YtbError> {
     let ictx = open_media_input(input)?;
@@ -78,4 +100,633 @@ pub fn probe_stream_types_input_with_cancel(
     let has_audio = ictx.streams().best(Type::Audio).is_some();
     let has_video = ictx.streams().best(Type::Video).is_some();
     Ok((has_audio, has_video))
+}
+
+/// demux 対象ストリームの静的情報。Input 所有権移転後も decoder 構築に使う。
+pub struct DemuxStreamInfo {
+    pub index: usize,
+    pub time_base: ffmpeg::Rational,
+    pub start_time: i64,
+    pub duration: i64,
+    pub avg_frame_rate: ffmpeg::Rational,
+    pub frame_rate: ffmpeg::Rational,
+    pub parameters: ffmpeg::codec::Parameters,
+    pub sample_aspect_ratio: (u32, u32),
+}
+
+impl DemuxStreamInfo {
+    fn from_stream(stream: &ffmpeg::format::stream::Stream<'_>) -> Self {
+        Self {
+            index: stream.index(),
+            time_base: stream.time_base(),
+            start_time: stream.start_time(),
+            duration: stream.duration(),
+            avg_frame_rate: stream.avg_frame_rate(),
+            frame_rate: stream.rate(),
+            parameters: stream.parameters(),
+            sample_aspect_ratio: {
+                let stream_sar = unsafe { (*stream.as_ptr()).sample_aspect_ratio };
+                let stream_sar = normalized_sample_aspect_ratio(
+                    u32::try_from(stream_sar.num).unwrap_or(0),
+                    u32::try_from(stream_sar.den).unwrap_or(0),
+                );
+                if stream_sar != (1, 1) {
+                    stream_sar
+                } else {
+                    let parameters = stream.parameters();
+                    let codec_sar = unsafe { (*parameters.as_ptr()).sample_aspect_ratio };
+                    normalized_sample_aspect_ratio(
+                        u32::try_from(codec_sar.num).unwrap_or(0),
+                        u32::try_from(codec_sar.den).unwrap_or(0),
+                    )
+                }
+            },
+        }
+    }
+
+    pub fn start_seconds(&self) -> f64 {
+        timestamp_seconds(self.start_time, self.time_base)
+    }
+}
+
+fn timestamp_seconds(timestamp: i64, time_base: ffmpeg::Rational) -> f64 {
+    if timestamp == ffmpeg::ffi::AV_NOPTS_VALUE {
+        0.0
+    } else {
+        timestamp as f64 * f64::from(time_base)
+    }
+}
+
+/// seek 後の decoder flush や EOF を decoder worker へ届ける ordered event。
+pub enum DemuxEvent {
+    Packet(Packet),
+    Seek {
+        target_seconds: f64,
+        generation: u64,
+        cache_leading_frames: bool,
+    },
+    Eof,
+    Error(String),
+}
+
+struct SharedPacketMemory {
+    state: Mutex<(usize, usize)>,
+    available: Condvar,
+}
+
+impl SharedPacketMemory {
+    fn new(capacity_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new((0, capacity_bytes.max(1))),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, bytes: usize, cancel: &AtomicBool, interrupt: &AtomicBool) -> bool {
+        let mut guard = self.state.lock().expect("packet memory poisoned");
+        loop {
+            if cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
+                return false;
+            }
+            let (used, capacity) = *guard;
+            if used + bytes <= capacity || (used == 0 && bytes > capacity) {
+                *guard = (used + bytes, capacity);
+                return true;
+            }
+            let timeout = Duration::from_millis(2);
+            let (next_guard, _) = self
+                .available
+                .wait_timeout(guard, timeout)
+                .expect("packet memory poisoned");
+            guard = next_guard;
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        {
+            let mut guard = self.state.lock().expect("packet memory poisoned");
+            guard.0 = guard.0.saturating_sub(bytes);
+        }
+        self.available.notify_all();
+    }
+
+    fn wake(&self) {
+        self.available.notify_all();
+    }
+}
+
+struct PacketQueueInner {
+    events: VecDeque<(DemuxEvent, usize)>,
+    closed: bool,
+}
+
+/// 1 ストリーム分の ordered packet queue。制御 event は bytes 上限の対象外。
+pub struct DemuxPacketStream {
+    inner: Mutex<PacketQueueInner>,
+    memory: Arc<SharedPacketMemory>,
+    woke: Condvar,
+}
+
+impl DemuxPacketStream {
+    fn new(memory: Arc<SharedPacketMemory>) -> Self {
+        Self {
+            inner: Mutex::new(PacketQueueInner {
+                events: VecDeque::new(),
+                closed: false,
+            }),
+            memory,
+            woke: Condvar::new(),
+        }
+    }
+
+    fn push_packet(&self, packet: Packet, cancel: &AtomicBool, interrupt: &AtomicBool) -> bool {
+        let bytes = packet.size();
+        if !self.memory.acquire(bytes, cancel, interrupt) {
+            return false;
+        }
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        if inner.closed {
+            drop(inner);
+            self.memory.release(bytes);
+            return false;
+        }
+        inner.events.push_back((DemuxEvent::Packet(packet), bytes));
+        drop(inner);
+        self.woke.notify_one();
+        true
+    }
+
+    fn push_control(&self, event: DemuxEvent) {
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        if inner.closed {
+            return;
+        }
+        inner.events.push_back((event, 0));
+        drop(inner);
+        self.woke.notify_one();
+    }
+
+    fn clear(&self) {
+        let mut released = 0;
+        {
+            let mut inner = self.inner.lock().expect("packet queue poisoned");
+            for (_, bytes) in inner.events.drain(..) {
+                released += bytes;
+            }
+        }
+        self.memory.release(released);
+    }
+
+    pub fn pop(&self) -> Option<DemuxEvent> {
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        loop {
+            if let Some((event, bytes)) = inner.events.pop_front() {
+                drop(inner);
+                self.memory.release(bytes);
+                return Some(event);
+            }
+            if inner.closed {
+                return None;
+            }
+            let timeout = Duration::from_millis(20);
+            let (next_guard, _) = self
+                .woke
+                .wait_timeout(inner, timeout)
+                .expect("packet queue poisoned");
+            inner = next_guard;
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let released = {
+            let mut inner = self.inner.lock().expect("packet queue poisoned");
+            inner.closed = true;
+            inner
+                .events
+                .drain(..)
+                .map(|(_, bytes)| bytes)
+                .sum::<usize>()
+        };
+        self.memory.release(released);
+        self.woke.notify_all();
+    }
+
+    fn wake(&self) {
+        self.woke.notify_all();
+    }
+}
+
+enum DemuxControl {
+    Seek {
+        target_seconds: f64,
+        generation: u64,
+        cache_leading_frames: bool,
+        ack: mpsc::Sender<Result<(), String>>,
+    },
+}
+
+/// 開いた入力、選択ストリーム、常駐 demuxer をまとめたオープン結果。
+pub struct OpenedDemuxer {
+    pub demuxer: Arc<SharedPacketDemuxer>,
+    pub video: Option<DemuxStreamInfo>,
+    pub audio: Option<DemuxStreamInfo>,
+    pub duration_seconds: f64,
+}
+
+struct DemuxThreadState {
+    input: MediaInput,
+    cancel: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+    video_stream: Option<(usize, Arc<DemuxPacketStream>)>,
+    audio_stream: Option<(usize, Arc<DemuxPacketStream>)>,
+    origin_seconds: f64,
+    duration_seconds: f64,
+}
+
+/// 単一 Input 接続を維持し、映像・音声 packet queue へ振り分ける常駐 demuxer。
+pub struct SharedPacketDemuxer {
+    control_tx: mpsc::Sender<DemuxControl>,
+    cancel: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    origin_seconds: f64,
+    memory: Arc<SharedPacketMemory>,
+    video_queue: Option<Arc<DemuxPacketStream>>,
+    audio_queue: Option<Arc<DemuxPacketStream>>,
+    streams: Vec<Arc<DemuxPacketStream>>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SharedPacketDemuxer {
+    pub fn open(
+        input: MediaInput,
+        external_cancel: Option<Arc<AtomicBool>>,
+        forward_capacity_bytes: usize,
+    ) -> Result<OpenedDemuxer, YtbError> {
+        let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let ictx =
+            open_media_input_with_interrupts(&input, Arc::clone(&cancel), Arc::clone(&interrupt))?;
+        let video = ictx
+            .streams()
+            .best(Type::Video)
+            .map(|stream| DemuxStreamInfo::from_stream(&stream));
+        let audio = ictx
+            .streams()
+            .best(Type::Audio)
+            .map(|stream| DemuxStreamInfo::from_stream(&stream));
+        let duration_seconds = if ictx.duration() > 0 {
+            ictx.duration() as f64 / AV_TIME_BASE_SECONDS
+        } else {
+            let video_duration = video
+                .as_ref()
+                .map(|stream| stream.duration as f64 * f64::from(stream.time_base))
+                .unwrap_or(0.0);
+            let audio_duration = audio
+                .as_ref()
+                .map(|stream| stream.duration as f64 * f64::from(stream.time_base))
+                .unwrap_or(0.0);
+            video_duration.max(audio_duration)
+        };
+        let origin_seconds = [video.as_ref(), audio.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(DemuxStreamInfo::start_seconds)
+            .reduce(f64::min)
+            .unwrap_or(0.0);
+        let memory = Arc::new(SharedPacketMemory::new(forward_capacity_bytes));
+        let video_queue = video.as_ref().map(|stream| {
+            (
+                stream.index,
+                Arc::new(DemuxPacketStream::new(Arc::clone(&memory))),
+            )
+        });
+        let audio_queue = audio.as_ref().map(|stream| {
+            (
+                stream.index,
+                Arc::new(DemuxPacketStream::new(Arc::clone(&memory))),
+            )
+        });
+        let video_stream = video_queue
+            .as_ref()
+            .map(|(index, queue)| (*index, Arc::clone(queue)));
+        let audio_stream = audio_queue
+            .as_ref()
+            .map(|(index, queue)| (*index, Arc::clone(queue)));
+        let mut streams = Vec::new();
+        if let Some((_, queue)) = &video_queue {
+            streams.push(Arc::clone(queue));
+        }
+        if let Some((_, queue)) = &audio_queue {
+            streams.push(Arc::clone(queue));
+        }
+        let (control_tx, control_rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let state = DemuxThreadState {
+            input,
+            cancel: Arc::clone(&cancel),
+            interrupt: Arc::clone(&interrupt),
+            video_stream,
+            audio_stream,
+            origin_seconds,
+            duration_seconds,
+        };
+        let join = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
+        let demuxer = Arc::new(Self {
+            control_tx,
+            cancel,
+            interrupt,
+            generation,
+            origin_seconds,
+            memory,
+            video_queue: video_queue.map(|(_, queue)| queue),
+            audio_queue: audio_queue.map(|(_, queue)| queue),
+            streams,
+            join: Mutex::new(Some(join)),
+        });
+        Ok(OpenedDemuxer {
+            demuxer,
+            video,
+            audio,
+            duration_seconds,
+        })
+    }
+
+    pub fn video_stream(&self) -> Option<Arc<DemuxPacketStream>> {
+        self.video_queue.as_ref().map(Arc::clone)
+    }
+
+    pub fn audio_stream(&self) -> Option<Arc<DemuxPacketStream>> {
+        self.audio_queue.as_ref().map(Arc::clone)
+    }
+
+    pub fn generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.generation)
+    }
+
+    pub fn origin_seconds(&self) -> f64 {
+        self.origin_seconds
+    }
+
+    /// 既存接続上で seek し、decoder 側へ ordered flush event を配信する。
+    /// 直近と同じ目標への重複要求は 1 回の demux seek に統合する。
+    pub fn seek(&self, target_seconds: f64) -> Result<u64, YtbError> {
+        self.seek_with_cache_mode(target_seconds, false)
+    }
+
+    pub fn seek_with_cache_mode(
+        &self,
+        target_seconds: f64,
+        cache_leading_frames: bool,
+    ) -> Result<u64, YtbError> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(YtbError::InvalidInput("demuxer は停止済みです".to_string()));
+        }
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.control_tx
+            .send(DemuxControl::Seek {
+                target_seconds,
+                generation,
+                cache_leading_frames,
+                ack: ack_tx,
+            })
+            .map_err(|_| YtbError::InvalidInput("demuxer 制御チャネルが閉じています".into()))?;
+        self.interrupt.store(true, Ordering::Release);
+        self.memory.wake();
+        for stream in &self.streams {
+            stream.wake();
+        }
+        let result = ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| YtbError::InvalidInput("demuxer seek がタイムアウトしました".into()))?;
+        result.map_err(YtbError::InvalidInput)?;
+        Ok(generation)
+    }
+
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.interrupt.store(true, Ordering::Release);
+        self.memory.wake();
+        for stream in &self.streams {
+            stream.close();
+        }
+        let join = self.join.lock().expect("demux join poisoned").take();
+        if let Some(join) = join {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for SharedPacketDemuxer {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.interrupt.store(true, Ordering::Release);
+        self.memory.wake();
+        for stream in &self.streams {
+            stream.close();
+        }
+        if let Some(join) = self.join.lock().expect("demux join poisoned").take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn perform_seek(input: &mut Input, origin_seconds: f64, target_seconds: f64) -> Result<(), String> {
+    let timestamp = ((target_seconds + origin_seconds).max(0.0) * AV_TIME_BASE_SECONDS) as i64;
+    input
+        .seek(timestamp, ..)
+        .map_err(|error| format!("ictx.seek に失敗: {error}"))
+}
+
+fn reopen_input(state: &DemuxThreadState) -> Result<Input, String> {
+    open_media_input_with_interrupts(
+        &state.input,
+        Arc::clone(&state.cancel),
+        Arc::clone(&state.interrupt),
+    )
+    .map_err(|error| format!("入力の再オープンに失敗: {error}"))
+}
+
+fn clear_and_broadcast_seek(
+    state: &DemuxThreadState,
+    target_seconds: f64,
+    generation: u64,
+    cache_leading_frames: bool,
+) {
+    for (_, queue) in [&state.video_stream, &state.audio_stream]
+        .into_iter()
+        .flatten()
+    {
+        queue.clear();
+        queue.push_control(DemuxEvent::Seek {
+            target_seconds,
+            generation,
+            cache_leading_frames,
+        });
+    }
+}
+
+fn process_control(
+    ictx: &mut Input,
+    state: &DemuxThreadState,
+    control: DemuxControl,
+    eof: &mut bool,
+) {
+    match control {
+        DemuxControl::Seek {
+            target_seconds,
+            generation,
+            cache_leading_frames,
+            ack,
+        } => {
+            state.interrupt.store(false, Ordering::Release);
+            // 終端を超えた seek では EOF 直前へ clamp し、最終映像フレームを
+            // decoder drain で提示できるようにする。ライブ等 duration 不明の入力は clamp しない。
+            let seek_target_seconds = if state.duration_seconds.is_finite()
+                && state.duration_seconds > 0.0
+                && target_seconds > state.duration_seconds
+            {
+                (state.duration_seconds - 0.001).max(0.0)
+            } else {
+                target_seconds
+            };
+            let mut result = perform_seek(ictx, state.origin_seconds, seek_target_seconds);
+            if result.is_err() {
+                state.interrupt.store(false, Ordering::Release);
+                match reopen_input(state) {
+                    Ok(mut reopened) => {
+                        state.interrupt.store(false, Ordering::Release);
+                        result =
+                            perform_seek(&mut reopened, state.origin_seconds, seek_target_seconds)
+                                .map(|()| {
+                                    *ictx = reopened;
+                                });
+                    }
+                    Err(error) => {
+                        result = Err(error);
+                    }
+                }
+            }
+            if result.is_ok() {
+                *eof = false;
+                clear_and_broadcast_seek(state, target_seconds, generation, cache_leading_frames);
+            } else if let Err(error) = &result {
+                for (_, queue) in [&state.video_stream, &state.audio_stream]
+                    .into_iter()
+                    .flatten()
+                {
+                    queue.push_control(DemuxEvent::Error(error.clone()));
+                }
+            }
+            let _ = ack.send(result);
+        }
+    }
+}
+
+fn broadcast_eof(state: &DemuxThreadState) {
+    for (_, queue) in [&state.video_stream, &state.audio_stream]
+        .into_iter()
+        .flatten()
+    {
+        queue.push_control(DemuxEvent::Eof);
+    }
+}
+
+fn broadcast_error(state: &DemuxThreadState, error: String) {
+    for (_, queue) in [&state.video_stream, &state.audio_stream]
+        .into_iter()
+        .flatten()
+    {
+        queue.push_control(DemuxEvent::Error(error.clone()));
+    }
+}
+
+fn run_demux_thread(
+    mut ictx: Input,
+    state: DemuxThreadState,
+    control_rx: mpsc::Receiver<DemuxControl>,
+) {
+    let mut eof = false;
+    loop {
+        if state.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if eof {
+            match control_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(control) => process_control(&mut ictx, &state, control, &mut eof),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            continue;
+        }
+        while let Ok(control) = control_rx.try_recv() {
+            process_control(&mut ictx, &state, control, &mut eof);
+        }
+        if state.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if state.interrupt.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let mut packet = Packet::empty();
+        match packet.read(&mut ictx) {
+            Ok(()) => {
+                let index = packet.stream();
+                let target = if state
+                    .video_stream
+                    .as_ref()
+                    .is_some_and(|(stream_index, _)| *stream_index == index)
+                {
+                    state.video_stream.as_ref().map(|(_, queue)| queue)
+                } else if state
+                    .audio_stream
+                    .as_ref()
+                    .is_some_and(|(stream_index, _)| *stream_index == index)
+                {
+                    state.audio_stream.as_ref().map(|(_, queue)| queue)
+                } else {
+                    None
+                };
+                if let Some(queue) = target {
+                    if !queue.push_packet(packet, &state.cancel, &state.interrupt)
+                        && state.cancel.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                }
+            }
+            Err(ffmpeg::Error::Eof) => {
+                eof = true;
+                broadcast_eof(&state);
+            }
+            Err(ffmpeg::Error::InvalidData) => {}
+            Err(error) => {
+                if state.interrupt.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                match reopen_input(&state) {
+                    Ok(reopened) => {
+                        ictx = reopened;
+                        broadcast_error(
+                            &state,
+                            "入力が切断されたため再オープンしました".to_string(),
+                        );
+                    }
+                    Err(reopen_error) => {
+                        broadcast_error(
+                            &state,
+                            format!("入力読み取りに失敗: {error}; {reopen_error}"),
+                        );
+                        eof = true;
+                    }
+                }
+            }
+        }
+    }
 }
