@@ -120,6 +120,7 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
             geometry: options.geometry.clone(),
         });
     let window_link = session.window_link();
+    window_link.set_window_mode(true);
     let endpoint = options.ipc_server.clone();
     let server_session = std::sync::Arc::clone(&session);
     let server_thread = thread::spawn(move || {

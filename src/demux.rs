@@ -63,7 +63,18 @@ pub fn probe_stream_types(path: &Path) -> Result<(bool, bool), YtbError> {
 
 /// 入力に音声ストリームと映像ストリームがあるかを返す。
 pub fn probe_stream_types_input(input: &MediaInput) -> Result<(bool, bool), YtbError> {
-    let ictx = open_media_input(input)?;
+    probe_stream_types_input_with_cancel(input, None)
+}
+
+/// キャンセル可能な入力オープンで音声ストリームと映像ストリームの有無を返す。
+pub fn probe_stream_types_input_with_cancel(
+    input: &MediaInput,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(bool, bool), YtbError> {
+    let ictx = match cancel {
+        Some(cancel) => open_media_input_with_cancel(input, cancel)?,
+        None => open_media_input(input)?,
+    };
     let has_audio = ictx.streams().best(Type::Audio).is_some();
     let has_video = ictx.streams().best(Type::Video).is_some();
     Ok((has_audio, has_video))

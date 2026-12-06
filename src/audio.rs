@@ -771,12 +771,20 @@ fn mapped_input_sample(
         return sum / input_channels as f32;
     }
     if input_channels == 1 {
-        return sample_at(0);
+        // モノラルは FL/FR だけへ同値出力し、FC/LFE/リアへは出さない。
+        return if output_channel <= 1 {
+            sample_at(0)
+        } else {
+            0.0
+        };
     }
-    if output_channel < input_channels {
+    if output_channel < input_channels && output_channel <= 1 {
         return sample_at(output_channel);
     }
-    sample_at(output_channel % input_channels)
+    if input_channels > 2 && output_channel < input_channels {
+        return sample_at(output_channel);
+    }
+    0.0
 }
 
 /// メモリ上の PCM を線形補間で出力デバイス形式へ変換しながら消費する。
@@ -1152,5 +1160,55 @@ mod tests {
         fill_output(&mut data, &playback, 2, 48_000);
         assert_eq!(&data[..2], &[0.25, 0.25]);
         assert_eq!(&data[2..4], &[0.5, 0.5]);
+    }
+
+    #[test]
+    fn p9e_aud_001_stereo_to_surround_outputs_exact_silence_after_front_pair() {
+        let samples = [0.25_f32, -0.5];
+        for output_channels in [6_usize, 8] {
+            for output_channel in 0..output_channels {
+                let sample =
+                    mapped_input_sample(2, output_channels, output_channel, |input_channel| {
+                        samples[input_channel]
+                    });
+                let expected = match output_channel {
+                    0 => 0.25,
+                    1 => -0.5,
+                    _ => 0.0,
+                };
+                assert_eq!(
+                    sample, expected,
+                    "output_channels={output_channels}, output_channel={output_channel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p9e_aud_002_mono_to_surround_never_repeats_into_lfe_or_rears() {
+        let samples = [0.75_f32];
+        for output_channels in [4_usize, 6, 8] {
+            assert_eq!(
+                mapped_input_sample(1, output_channels, 0, |input_channel| {
+                    samples[input_channel]
+                }),
+                0.75
+            );
+            assert_eq!(
+                mapped_input_sample(1, output_channels, 1, |input_channel| {
+                    samples[input_channel]
+                }),
+                0.75
+            );
+            for output_channel in 2..output_channels {
+                assert_eq!(
+                    mapped_input_sample(1, output_channels, output_channel, |input_channel| {
+                        samples[input_channel]
+                    }),
+                    0.0,
+                    "LFE index 3 を含む後続チャンネルは厳密に無音であること"
+                );
+            }
+        }
     }
 }
