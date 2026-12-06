@@ -169,6 +169,12 @@ fn parse_ipc_stream_manifest(value: &Value) -> Result<StreamManifest, String> {
         resolution_args: Vec::new(),
     };
     validate_stream_manifest_security(&manifest).map_err(|error| error.to_string())?;
+    const MAX_IPC_MANIFEST_SUBTITLE_TRACKS: usize = 128;
+    if manifest.subtitles.len() > MAX_IPC_MANIFEST_SUBTITLE_TRACKS {
+        return Err(format!(
+            "字幕トラック数が上限 {MAX_IPC_MANIFEST_SUBTITLE_TRACKS} を超えています"
+        ));
+    }
     Ok(manifest)
 }
 
@@ -2809,10 +2815,22 @@ fn load_stream_manifest(
         let audio_cancel = cancel.cloned();
         let (video_opened, audio_opened) = std::thread::scope(|scope| {
             let video_open = scope.spawn(|| {
-                SharedPacketDemuxer::open(video_input_thread, video_cancel, forward_capacity_bytes)
+                SharedPacketDemuxer::open_with_selection(
+                    video_input_thread,
+                    video_cancel,
+                    forward_capacity_bytes,
+                    true,
+                    false,
+                )
             });
             let audio_open = scope.spawn(|| {
-                SharedPacketDemuxer::open(audio_input_thread, audio_cancel, forward_capacity_bytes)
+                SharedPacketDemuxer::open_with_selection(
+                    audio_input_thread,
+                    audio_cancel,
+                    forward_capacity_bytes,
+                    false,
+                    true,
+                )
             });
             (
                 video_open.join().expect("video open thread panicked"),
@@ -2829,11 +2847,23 @@ fn load_stream_manifest(
             .audio
             .map(|audio| (Some(audio_opened.demuxer), audio));
     } else if let Some(input) = video_input.clone() {
-        let opened = SharedPacketDemuxer::open(input, cancel.cloned(), forward_capacity_bytes)?;
+        let opened = SharedPacketDemuxer::open_with_selection(
+            input,
+            cancel.cloned(),
+            forward_capacity_bytes,
+            true,
+            false,
+        )?;
         probed_duration = opened.duration_seconds;
         demux_video = Some((opened.demuxer, opened.video));
     } else if let Some(input) = audio_input.clone() {
-        let opened = SharedPacketDemuxer::open(input, cancel.cloned(), forward_capacity_bytes)?;
+        let opened = SharedPacketDemuxer::open_with_selection(
+            input,
+            cancel.cloned(),
+            forward_capacity_bytes,
+            false,
+            true,
+        )?;
         probed_duration = opened.duration_seconds;
         demux_audio = opened.audio.map(|audio| (Some(opened.demuxer), audio));
     }

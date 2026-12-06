@@ -765,6 +765,7 @@ fn run_demux_thread(
     control_rx: mpsc::Receiver<DemuxControl>,
 ) {
     let mut eof = false;
+    let mut reconnect_attempts = 0_u32;
     loop {
         if state.cancel.load(Ordering::Acquire) {
             return;
@@ -790,6 +791,7 @@ fn run_demux_thread(
         let mut packet = Packet::empty();
         match packet.read(&mut ictx) {
             Ok(()) => {
+                reconnect_attempts = 0;
                 let index = packet.stream();
                 let target = if state
                     .video_stream
@@ -860,10 +862,35 @@ fn run_demux_thread(
                     eof = true;
                     continue;
                 }
+                let latest_position = resume_position_after_reopen(&state).max(0.0);
+                let near_eof = state.duration_seconds.is_finite()
+                    && state.duration_seconds > 0.0
+                    && latest_position >= (state.duration_seconds - 0.3).max(0.0);
+                if near_eof {
+                    // HTTP サーバによっては最終バイト直後の close が read error として
+                    //  surface する。既に終端まで読めているなら再接続せず EOF として扱う。
+                    eof = true;
+                    broadcast_eof(&state);
+                    continue;
+                }
+                if reconnect_attempts >= 2 {
+                    broadcast_error(
+                        &state,
+                        format!("入力読み取りに失敗: {error_text}; 再接続上限に達しました"),
+                    );
+                    eof = true;
+                    continue;
+                }
+                reconnect_attempts += 1;
                 match reopen_input(&state) {
                     Ok(mut reopened) => {
                         state.interrupt.store(false, Ordering::Release);
-                        let resume_target = resume_position_after_reopen(&state).max(0.0);
+                        // 先読み位置へ巻き戻すと decoder 未消費 packet を読み飛ばし、
+                        // 終端で再接続を繰り返す。最後の明示 seek 位置から再構成する。
+                        let resume_target = *state
+                            .last_seek_target_seconds
+                            .lock()
+                            .expect("last seek target poisoned");
                         match perform_seek(&mut reopened, state.origin_seconds, resume_target) {
                             Ok(()) => {
                                 // decoder 内の連続した圧縮状態は再接続後の packet と

@@ -1484,7 +1484,15 @@ fn run_video_decoder(
                 timeline.start_seconds = target_seconds;
                 seek_edge = SeekEdgeFrame::default();
                 generation = next_generation;
-                shared.set_decode_generation(next_generation);
+                {
+                    let mut write = shared
+                        .decode_write
+                        .lock()
+                        .expect("video decode generation poisoned");
+                    if *write != u64::MAX {
+                        *write = next_generation;
+                    }
+                }
                 decoder_eof = false;
                 cache_leading_frames = next_cache_leading_frames;
                 pending_hardware_packets.clear();
@@ -1585,6 +1593,32 @@ fn run_video_decoder(
                                     break;
                                 }
                             }
+                            if decoder_eof {
+                                let eof_result = prepared
+                                    .decoder
+                                    .send_eof()
+                                    .map_err(YtbError::from)
+                                    .and_then(|()| {
+                                        drain_video_frames(
+                                            &mut prepared.decoder,
+                                            &timeline,
+                                            &shared,
+                                            &cancel,
+                                            &mut scaler_state,
+                                            &mut seek_edge,
+                                            cache_leading_frames,
+                                            generation,
+                                            &mut hardware_output_started,
+                                        )
+                                    });
+                                match eof_result {
+                                    Ok(()) => shared.set_eof_for_generation(generation),
+                                    Err(eof_error) => shared.set_error_for_generation(
+                                        eof_error.to_string(),
+                                        generation,
+                                    ),
+                                }
+                            }
                         }
                         Err(fallback_error) => {
                             shared.set_error_for_generation(fallback_error.to_string(), generation);
@@ -1613,7 +1647,7 @@ struct VideoDecodeTimeline {
 fn is_hardware_frame_format(format: Pixel) -> bool {
     matches!(
         format,
-        Pixel::D3D11 | Pixel::CUDA | Pixel::VULKAN | Pixel::D3D11VA_VLD
+        Pixel::D3D11 | Pixel::CUDA | Pixel::VULKAN | Pixel::D3D11VA_VLD | Pixel::VAAPI
     )
 }
 
