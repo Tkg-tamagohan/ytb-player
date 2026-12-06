@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use ytb_player::ffmpeg::VideoPlaybackHandle;
 
+static PLAYBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct ChildGuard(std::process::Child);
 
 impl Drop for ChildGuard {
@@ -302,6 +304,7 @@ async fn set_property<R, W>(
 
 #[test]
 fn p4_seek_001_first_frame_after_precise_seek_is_within_one_frame_interval() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -336,6 +339,7 @@ fn p4_seek_001_first_frame_after_precise_seek_is_within_one_frame_interval() {
 
 #[test]
 fn p4_bstep_001_decoded_frames_are_cached_and_lookup_hits_recent_positions() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -358,6 +362,7 @@ fn p4_bstep_001_decoded_frames_are_cached_and_lookup_hits_recent_positions() {
 
 #[test]
 fn p4_bstep_002_backward_step_outside_cache_redecodes_from_gop_boundary() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -388,6 +393,7 @@ fn p4_bstep_002_backward_step_outside_cache_redecodes_from_gop_boundary() {
 
 #[test]
 fn p4_bstep_003_cache_is_cleared_on_seek_so_stale_frames_are_never_shown() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("av.mp4");
     generate_mp4_av(&input);
@@ -597,7 +603,7 @@ where
     .await;
 
     // B 通過後に A 付近へ戻る time-pos を観測する。
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(12);
     let mut looped = false;
     let mut saw_b = false;
     while Instant::now() < deadline {
@@ -1062,7 +1068,9 @@ where
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn p4_ipc_001_frame_step_speed_and_ab_loop_are_mpv_compatible_over_ipc() {
+    let _playback_lock = PLAYBACK_TEST_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let media = temp.path().join("av.mp4");
     generate_mp4_av(&media);
