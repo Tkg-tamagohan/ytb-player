@@ -34,7 +34,6 @@ struct AudioDecoderCore {
     output_spec: AudioSpec,
     output_layout: ChannelLayout,
     input_layout: ChannelLayout,
-    input_channels: u16,
     extract_front_channels: bool,
     input_rate: u32,
     stream_time_base: ffmpeg::Rational,
@@ -117,7 +116,6 @@ impl PreparedAudioDecoder {
                 output_spec,
                 output_layout,
                 input_layout,
-                input_channels,
                 extract_front_channels,
                 input_rate,
                 stream_time_base,
@@ -250,11 +248,14 @@ fn drain_decoder(
         let mut decoded = Audio::empty();
         match core.decoder.receive_frame(&mut decoded) {
             Ok(()) => {
+                if decoded.samples() == 0 {
+                    continue;
+                }
                 if decoded.rate() == 0 {
                     decoded.set_rate(core.input_rate);
                 }
                 let decoded = if core.extract_front_channels {
-                    extract_front_channel_frame(&decoded, core.input_channels)?
+                    extract_front_channel_frame(&decoded)?
                 } else {
                     if decoded.channel_layout().is_empty() {
                         decoded.set_channel_layout(core.input_layout);
@@ -279,11 +280,11 @@ fn drain_decoder(
 /// レイアウトを持たない多チャンネル入力から FL/FR 相当の先頭 2ch だけを抽出する。
 /// 空レイアウトの planar フレームは ffmpeg-next の plane API がチャンネル数を得られないため、
 /// 元フレームの extended_data だけを unsafe で参照し、新規確保した 2ch フレームへコピーする。
-fn extract_front_channel_frame(decoded: &Audio, input_channels: u16) -> Result<Audio, YtbError> {
-    let input_channels = usize::from(input_channels);
-    if input_channels < 2 || decoded.samples() == 0 {
+/// コンテナ宣言値ではなく実フレームの ch_layout.nb_channels と linesize を使って境界を検査する。
+fn extract_front_channel_frame(decoded: &Audio) -> Result<Audio, YtbError> {
+    if decoded.samples() == 0 {
         return Err(YtbError::InvalidInput(
-            "レイアウト不明な多チャンネル音声を stereo へ抽出できません".into(),
+            "空の音声フレームを stereo へ抽出できません".into(),
         ));
     }
     let sample_bytes = decoded.format().bytes();
@@ -293,33 +294,89 @@ fn extract_front_channel_frame(decoded: &Audio, input_channels: u16) -> Result<A
         ));
     }
     let samples = decoded.samples();
+    let channel_bytes = samples.checked_mul(sample_bytes).ok_or_else(|| {
+        YtbError::InvalidInput("音声フレームの byte 数が usize に収まりません".into())
+    })?;
     let mut extracted = Audio::new(decoded.format(), samples, ChannelLayout::STEREO);
     extracted.set_rate(decoded.rate());
-    extracted.set_pts(decoded.pts());
-    let channel_bytes = samples * sample_bytes;
+    extracted.set_pts(decoded.timestamp().or_else(|| decoded.pts()));
+
     unsafe {
         let source_frame = decoded.as_ptr();
+        if source_frame.is_null() {
+            return Err(YtbError::InvalidInput(
+                "レイアウト不明な音声フレームの参照が不正です".into(),
+            ));
+        }
+        let frame_channels = usize::try_from((*source_frame).ch_layout.nb_channels).unwrap_or(0);
+        if frame_channels == 0 {
+            return Err(YtbError::InvalidInput(
+                "レイアウト不明な音声フレームのチャンネル数が不正です".into(),
+            ));
+        }
+        let linesize = usize::try_from((*source_frame).linesize[0]).unwrap_or(0);
         let source_data = (*source_frame).extended_data;
+        if source_data.is_null() {
+            return Err(YtbError::InvalidInput(
+                "レイアウト不明な音声フレームの extended_data が不正です".into(),
+            ));
+        }
+
         if decoded.is_packed() {
-            let source_len = samples * input_channels * sample_bytes;
-            let source = std::slice::from_raw_parts(*source_data, source_len);
+            let frame_stride = frame_channels.checked_mul(sample_bytes).ok_or_else(|| {
+                YtbError::InvalidInput("音声フレームの stride が usize に収まりません".into())
+            })?;
+            let source_len = samples.checked_mul(frame_stride).ok_or_else(|| {
+                YtbError::InvalidInput("音声フレームの byte 数が usize に収まりません".into())
+            })?;
+            if linesize < source_len {
+                return Err(YtbError::InvalidInput(
+                    "レイアウト不明な packed 音声の linesize が不足しています".into(),
+                ));
+            }
+            let plane = *source_data;
+            if plane.is_null() {
+                return Err(YtbError::InvalidInput(
+                    "レイアウト不明な packed 音声の plane が不正です".into(),
+                ));
+            }
+            let source = std::slice::from_raw_parts(plane, source_len);
             let destination = extracted.data_mut(0);
             for sample_index in 0..samples {
-                let source_offset = sample_index * input_channels * sample_bytes;
+                let source_offset = sample_index * frame_stride;
                 let destination_offset = sample_index * 2 * sample_bytes;
-                destination[destination_offset..destination_offset + 2 * sample_bytes]
-                    .copy_from_slice(&source[source_offset..source_offset + 2 * sample_bytes]);
+                for output_channel in 0..2 {
+                    let input_channel = if frame_channels == 1 {
+                        0
+                    } else {
+                        output_channel
+                    };
+                    let input_offset = source_offset + input_channel * sample_bytes;
+                    let output_offset = destination_offset + output_channel * sample_bytes;
+                    destination[output_offset..output_offset + sample_bytes]
+                        .copy_from_slice(&source[input_offset..input_offset + sample_bytes]);
+                }
             }
         } else {
-            for channel in 0..2 {
-                let plane = *source_data.add(channel);
+            if linesize < channel_bytes {
+                return Err(YtbError::InvalidInput(
+                    "レイアウト不明な planar 音声の linesize が不足しています".into(),
+                ));
+            }
+            for output_channel in 0..2 {
+                let input_channel = if frame_channels == 1 {
+                    0
+                } else {
+                    output_channel
+                };
+                let plane = *source_data.add(input_channel);
                 if plane.is_null() {
                     return Err(YtbError::InvalidInput(
                         "レイアウト不明な planar 音声の plane が不足しています".into(),
                     ));
                 }
                 let source = std::slice::from_raw_parts(plane, channel_bytes);
-                extracted.data_mut(channel)[..channel_bytes].copy_from_slice(source);
+                extracted.data_mut(output_channel)[..channel_bytes].copy_from_slice(source);
             }
         }
     }
@@ -665,14 +722,18 @@ mod tests {
         assert_eq!(output_layout, ChannelLayout::STEREO);
     }
 
-    #[test]
-    fn p9e_dec_003_unspecified_nine_channel_input_extracts_only_front_pair() {
-        let layout = unsafe {
+    fn unspecified_layout(channels: i32) -> ChannelLayout {
+        unsafe {
             let mut layout: ffmpeg::ffi::AVChannelLayout = std::mem::zeroed();
             layout.order = ffmpeg::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC;
-            layout.nb_channels = 9;
+            layout.nb_channels = channels;
             ChannelLayout::from(layout)
-        };
+        }
+    }
+
+    #[test]
+    fn p9e_dec_003_unspecified_nine_channel_input_extracts_only_front_pair() {
+        let layout = unspecified_layout(9);
         assert!(layout.is_empty());
         let mut frame = Audio::new(Sample::F32(SampleType::Packed), 2, layout);
         let samples = frame.plane_mut::<f32>(0);
@@ -681,8 +742,60 @@ mod tests {
                 samples[sample_index * 9 + channel] = 100.0 + channel as f32;
             }
         }
-        let extracted = extract_front_channel_frame(&frame, 9).expect("front extraction");
+        let extracted = extract_front_channel_frame(&frame).expect("front extraction");
         let extracted_samples = extracted.plane::<f32>(0);
         assert_eq!(extracted_samples, &[100.0, 101.0, 100.0, 101.0]);
+    }
+
+    #[test]
+    fn p9e_dec_004_actual_two_channel_frame_is_copied_within_its_own_stride() {
+        let layout = unspecified_layout(2);
+        let mut frame = Audio::new(Sample::F32(SampleType::Packed), 2, layout);
+        frame
+            .plane_mut::<f32>(0)
+            .copy_from_slice(&[10.0, 11.0, 20.0, 21.0]);
+        let extracted = extract_front_channel_frame(&frame).expect("front extraction");
+        assert_eq!(extracted.plane::<f32>(0), &[10.0, 11.0, 20.0, 21.0]);
+    }
+
+    #[test]
+    fn p9e_dec_005_single_channel_frame_is_duplicated_to_front_pair() {
+        let layout = unspecified_layout(1);
+        let mut frame = Audio::new(Sample::F32(SampleType::Packed), 2, layout);
+        frame.plane_mut::<f32>(0).copy_from_slice(&[10.0, 20.0]);
+        let extracted = extract_front_channel_frame(&frame).expect("front extraction");
+        assert_eq!(extracted.plane::<f32>(0), &[10.0, 10.0, 20.0, 20.0]);
+    }
+
+    #[test]
+    fn p9e_dec_006_planar_input_copies_only_first_two_planes() {
+        let layout = unspecified_layout(9);
+        let mut frame = Audio::new(Sample::F32(SampleType::Planar), 2, layout);
+        frame.plane_mut::<f32>(0).copy_from_slice(&[10.0, 20.0]);
+        frame.plane_mut::<f32>(1).copy_from_slice(&[11.0, 21.0]);
+        let extracted = extract_front_channel_frame(&frame).expect("front extraction");
+        assert_eq!(extracted.plane::<f32>(0), &[10.0, 20.0]);
+        assert_eq!(extracted.plane::<f32>(1), &[11.0, 21.0]);
+    }
+
+    #[test]
+    fn p9e_dec_007_short_packed_linesize_is_rejected_before_slice_creation() {
+        let layout = unspecified_layout(2);
+        let mut frame = Audio::new(Sample::F32(SampleType::Packed), 2, layout);
+        unsafe {
+            (*frame.as_mut_ptr()).linesize[0] = 4;
+        }
+        assert!(extract_front_channel_frame(&frame).is_err());
+    }
+
+    #[test]
+    fn p9e_dec_008_best_effort_timestamp_is_preserved() {
+        let layout = unspecified_layout(2);
+        let mut frame = Audio::new(Sample::F32(SampleType::Packed), 1, layout);
+        unsafe {
+            (*frame.as_mut_ptr()).best_effort_timestamp = 12_345;
+        }
+        let extracted = extract_front_channel_frame(&frame).expect("front extraction");
+        assert_eq!(extracted.pts(), Some(12_345));
     }
 }
